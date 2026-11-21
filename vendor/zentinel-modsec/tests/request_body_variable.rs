@@ -173,7 +173,7 @@ fn rule_remove_by_tag_lifts_every_rule_with_the_tag() {
 fn unique_id_names_each_transaction() {
     let msc = engine(
         "SecRuleEngine On\n\
-         SecRule UNIQUE_ID \"@rx ^([0-9a-f]{32})$\" \"id:1,phase:1,pass,capture,setvar:tx.uid=%{TX.1}\"\n\
+         SecRule UNIQUE_ID \"@rx ^([0-9]+-[0-9a-f]+-[0-9a-f]{16})$\" \"id:1,phase:1,pass,capture,setvar:tx.uid=%{TX.1}\"\n\
          SecRule UNIQUE_ID \"@streq req-42\" \"id:2,phase:1,pass\"\n",
     );
     use zentinel_modsec::variables::Collection;
@@ -181,7 +181,11 @@ fn unique_id_names_each_transaction() {
         let mut tx = msc.new_transaction();
         tx.process_uri("/", "GET", "HTTP/1.1").unwrap();
         tx.process_request_headers().unwrap();
-        assert_eq!(tx.matched_rules(), ["1"], "32 hex digits");
+        assert_eq!(
+            tx.matched_rules(),
+            ["1"],
+            "seconds, microseconds, sequence, hash"
+        );
         tx.tx()
             .get("uid")
             .and_then(|v| v.first().map(|s| s.to_string()))

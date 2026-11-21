@@ -1,16 +1,17 @@
 //! Compiled ruleset for efficient rule matching.
 
 use crate::error::Result;
-use crate::operators::{compile_operator, Operator};
+use crate::operators::{compile_operator, NoMatchOperator, Operator};
 use crate::parser::{
-    Action, Directive, FlowAction, MetadataAction, OperatorName, OperatorSpec, Parser,
+    Action, DataAction, Directive, FlowAction, MetadataAction, OperatorName, OperatorSpec, Parser,
     RuleEngineMode as ParserRuleEngineMode, RuleIdSelector, Selection, UpdateTargetById,
     VariableName, VariableSpec, XmlTarget,
 };
 use crate::transformations::TransformationPipeline;
 
+use super::operand_macro;
 use super::phase::Phase;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// A parsed SecRule ready for execution.
@@ -28,10 +29,26 @@ pub struct CompiledRule {
     pub operator_spec: OperatorSpec,
     /// Whether operator is negated.
     pub operator_negated: bool,
+    /// Whether a numeric operator's argument holds a macro the engine cannot
+    /// resolve. `operator` then never matches and the argument is not
+    /// expanded. Decided at load time, so evaluation only tests this flag.
+    pub operand_unresolvable: bool,
+    /// Whether the operator argument holds a `%{...}` macro to expand at each
+    /// evaluation. Decided at load time, as the argument can be long.
+    pub operand_has_macro: bool,
     /// Transformation pipeline.
     pub transformations: TransformationPipeline,
     /// Actions to execute on match.
     pub actions: Vec<Action>,
+    /// The `tag:` values among `actions`, in the order they were written.
+    /// Collected at load time: once a `ctl:ruleRemoveTargetByTag` has fired,
+    /// every rule evaluated after it is asked for its tags.
+    pub tags: Vec<String>,
+    /// Where a match of this rule resumes when its last flow action is
+    /// `skipAfter`: the marker's position in the rule's phase, or `None` for a
+    /// marker that does not exist. Resolved once every marker is known, so a
+    /// jump does not look the name up.
+    pub skip_after_index: Option<usize>,
     /// Whether this rule is part of a chain.
     pub is_chain: bool,
     /// Index of next rule in chain (if any).
@@ -39,6 +56,11 @@ pub struct CompiledRule {
 }
 
 impl CompiledRule {
+    /// The rule's `tag:` values, in the order they were written.
+    pub fn tags(&self) -> impl Iterator<Item = &str> + Clone {
+        self.tags.iter().map(String::as_str)
+    }
+
     /// Whether the rule runs its operator at every transformation stage
     /// (`multiMatch`) rather than on the transformed value alone.
     pub fn multi_match(&self) -> bool {
@@ -49,9 +71,7 @@ impl CompiledRule {
 
     /// Whether the rule carries this tag (`tag:'...'`), compared exactly.
     pub fn has_tag(&self, tag: &str) -> bool {
-        self.actions
-            .iter()
-            .any(|a| matches!(a, Action::Metadata(MetadataAction::Tag(t)) if t == tag))
+        self.tags.iter().any(|t| t == tag)
     }
 }
 
@@ -118,6 +138,24 @@ impl Rules {
     pub fn count(&self) -> usize {
         self.by_phase.values().map(|v| v.len()).sum()
     }
+
+    /// Set every rule's [`CompiledRule::skip_after_index`] from the markers
+    /// recorded so far.
+    ///
+    /// Called once the whole ruleset is compiled: a marker is declared after
+    /// the rules that jump to it, and a name declared twice resolves to its
+    /// last declaration, as [`marker`](Self::marker) answers at request time.
+    fn resolve_skip_targets(&mut self) {
+        let Self { by_phase, markers } = self;
+        for (phase, rules) in by_phase {
+            for rule in rules {
+                rule.skip_after_index = skip_after_marker(&rule.actions)
+                    .and_then(|name| markers.get(name))
+                    .and_then(|positions| positions.get(phase))
+                    .copied();
+            }
+        }
+    }
 }
 
 impl Default for Rules {
@@ -170,7 +208,7 @@ impl CompiledRuleset {
     }
 
     /// Compile parsed directives into a ruleset.
-    pub fn compile(directives: Vec<Directive>) -> Result<Self> {
+    pub fn compile(mut directives: Vec<Directive>) -> Result<Self> {
         let mut ruleset = Self::new();
         let mut pending_chain: Option<(Phase, usize)> = None;
 
@@ -183,6 +221,10 @@ impl CompiledRuleset {
         // never fired -- is the failure this reporting exists to prevent.
         report_unsupported_controls(&directives);
 
+        // Likewise for setvar into a collection other than TX. The setvar is
+        // taken out of the rule here, so nothing is left to check per request.
+        skip_unsupported_setvars(&mut directives);
+
         // Static removals and SecRuleUpdateTargetById are applied against the
         // whole ruleset, wherever they are declared (like ModSecurity, which
         // consults them when a rule is evaluated). Removals are resolved up
@@ -190,6 +232,7 @@ impl CompiledRuleset {
         // applied after the compile loop.
         let excluded = excluded_rules(&directives);
         let mut target_updates: Vec<UpdateTargetById> = Vec::new();
+        let mut unresolvable_operands: BTreeMap<String, usize> = BTreeMap::new();
 
         for (directive, excluded) in directives.into_iter().zip(excluded) {
             if excluded {
@@ -221,8 +264,17 @@ impl CompiledRuleset {
                     report_unimplemented_variables(&rule.variables, &id);
 
                     let operator_spec = rule.operator.clone();
-                    let (operator, operator_negated) =
-                        compile_operator_reporting(&rule.operator, &id)?;
+                    let operand_unresolvable =
+                        note_unresolvable_operand(&rule.operator, &mut unresolvable_operands);
+                    let (operator, operator_negated) = if operand_unresolvable {
+                        // Negation is kept: before numeric operators read an
+                        // empty argument as 0 this operand was never compared,
+                        // so `!@gt %{env.x}` matched, and it still does.
+                        let never: Arc<dyn Operator> = Arc::new(NoMatchOperator);
+                        (never, rule.operator.negated)
+                    } else {
+                        compile_operator_reporting(&rule.operator, &id)?
+                    };
 
                     let compiled = CompiledRule {
                         id,
@@ -230,8 +282,12 @@ impl CompiledRuleset {
                         variables: rule.variables,
                         operator,
                         operator_negated,
+                        operand_unresolvable,
+                        operand_has_macro: operator_spec.argument.contains("%{"),
                         operator_spec,
                         transformations,
+                        tags: extract_tags(&rule.actions),
+                        skip_after_index: None,
                         actions: rule.actions,
                         is_chain,
                         chain_next: None,
@@ -279,8 +335,12 @@ impl CompiledRuleset {
                         variables: vec![],
                         operator,
                         operator_negated: false,
+                        operand_unresolvable: false,
+                        operand_has_macro: operator_spec.argument.contains("%{"),
                         operator_spec,
                         transformations,
+                        tags: extract_tags(&sec_action.actions),
+                        skip_after_index: None,
                         actions: sec_action.actions,
                         is_chain: false,
                         chain_next: None,
@@ -304,6 +364,8 @@ impl CompiledRuleset {
         }
 
         apply_target_updates(&mut ruleset, &target_updates);
+        ruleset.rules.resolve_skip_targets();
+        report_unresolvable_operands(&unresolvable_operands);
 
         Ok(ruleset)
     }
@@ -332,6 +394,33 @@ impl CompiledRuleset {
 impl Default for CompiledRuleset {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The `tag:` values of a rule's actions, in order.
+fn extract_tags(actions: &[Action]) -> Vec<String> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Metadata(MetadataAction::Tag(tag)) => Some(tag.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The marker a match of these actions skips to, if any.
+///
+/// The last flow action of a rule decides what a match does next (see
+/// `execute_actions_without_metadata`), so an earlier `skipAfter` followed by
+/// `skip` or `chain` names no marker.
+fn skip_after_marker(actions: &[Action]) -> Option<&str> {
+    let last_flow = actions.iter().rev().find_map(|action| match action {
+        Action::Flow(flow) => Some(flow),
+        _ => None,
+    })?;
+    match last_flow {
+        FlowAction::SkipAfter(marker) => Some(marker),
+        _ => None,
     }
 }
 
@@ -569,6 +658,48 @@ fn compile_operator_reporting(
     }
 }
 
+/// Whether a numeric operator's argument holds a macro the engine cannot
+/// resolve, counting each such macro in `seen`.
+///
+/// libmodsecurity would resolve the macro. Here it expands to an empty string,
+/// which a numeric operator reads as 0: `@gt %{env.MAX_LEN}` would compare
+/// against a limit of 0 and match every non-empty value. The rule is left
+/// unable to match instead, and [`report_unresolvable_operands`] says so.
+///
+/// A bare name that is no variable the engine resolves is the same case:
+/// libmodsecurity reads the variable of that name. One it resolves
+/// (`%{REMOTE_PORT}`) is read as libmodsecurity reads it.
+///
+/// A macro that can be resolved but has no value (`%{tx.unset}`) is not this
+/// case: it is 0 in libmodsecurity too.
+fn note_unresolvable_operand(spec: &OperatorSpec, seen: &mut BTreeMap<String, usize>) -> bool {
+    if !spec.name.reads_argument_as_integer() {
+        return false;
+    }
+    // A set, so a rule naming one macro twice is counted once.
+    let macros: BTreeSet<&str> = operand_macro::unresolvable(&spec.argument).collect();
+    for written in &macros {
+        *seen.entry(written.to_string()).or_default() += 1;
+    }
+    !macros.is_empty()
+}
+
+/// Warn once per distinct macro that left a numeric operator unable to match.
+///
+/// Deduplicated by the macro as written, with the number of rules using it,
+/// like [`report_unsupported_controls`]: a ruleset that reads one limit from
+/// `%{env.MAX_LEN}` in many rules has one thing to fix.
+fn report_unresolvable_operands(seen: &BTreeMap<String, usize>) {
+    for (operand, count) in seen {
+        tracing::warn!(
+            macro = %operand,
+            rules_affected = count,
+            "numeric operator argument uses a macro this engine cannot \
+             resolve; the operator will never match"
+        );
+    }
+}
+
 /// Warn once per distinct unsupported `ctl:` directive found in a ruleset.
 ///
 /// Deduplicated by `directive=value`: CRS applies the same `ctl:` to hundreds
@@ -601,6 +732,45 @@ fn report_unsupported_controls(directives: &[Directive]) {
             rules_affected = count,
             reason = %reason,
             "ctl: directive is not implemented and will have no effect"
+        );
+    }
+}
+
+/// Drop every `setvar` that writes outside TX, warning once per collection.
+///
+/// libmodsecurity keeps IP, SESSION, USER, GLOBAL and RESOURCE as persistent
+/// collections; this engine has only TX. A write to another collection used to
+/// land in TX under the same member name, so `setvar:ip.score=1` overwrote
+/// `TX:score`. Rejecting it would make any ruleset that uses a persistent
+/// collection unloadable, so the setvar is removed and the rest of the rule
+/// keeps working.
+///
+/// Deduplicated by collection, like [`report_unsupported_controls`]: a ruleset
+/// that tracks state per IP does so from many rules.
+fn skip_unsupported_setvars(directives: &mut [Directive]) {
+    let mut skipped: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+
+    for directive in directives {
+        let actions = match directive {
+            Directive::SecRule(rule) => &mut rule.actions,
+            Directive::SecAction(action) => &mut action.actions,
+            _ => continue,
+        };
+        actions.retain(|action| match action {
+            Action::Data(DataAction::SetVar(spec)) if spec.collection != "tx" => {
+                *skipped.entry(spec.collection.clone()).or_default() += 1;
+                false
+            }
+            _ => true,
+        });
+    }
+
+    for (collection, count) in skipped {
+        tracing::warn!(
+            collection = %collection,
+            setvars_skipped = count,
+            "setvar writes to a collection this engine does not implement and \
+             was skipped; only TX is supported"
         );
     }
 }
@@ -664,6 +834,46 @@ mod tests {
 
         assert_eq!(ruleset.rules_for_phase(Phase::RequestHeaders).len(), 1);
         assert_eq!(ruleset.rules_for_phase(Phase::RequestBody).len(), 1);
+    }
+
+    #[test]
+    fn test_tags_are_collected_in_order() {
+        let rules = r#"
+            SecRule REQUEST_URI "@contains /admin" "id:1,phase:1,pass,tag:'b',msg:'m',tag:'a',chain"
+                SecRule REQUEST_METHOD "@streq GET" "tag:'link'"
+            SecAction "id:2,phase:1,pass"
+        "#;
+        let ruleset = CompiledRuleset::from_string(rules).unwrap();
+        let rules = ruleset.rules_for_phase(Phase::RequestHeaders);
+        assert_eq!(rules[0].tags().collect::<Vec<_>>(), ["b", "a"]);
+        assert_eq!(rules[1].tags().collect::<Vec<_>>(), ["link"]);
+        assert_eq!(rules[2].tags().count(), 0);
+    }
+
+    #[test]
+    fn test_skip_after_index_is_the_marker_position_in_the_rule_phase() {
+        let rules = r#"
+            SecAction "id:1,phase:1,pass,skipAfter:M"
+            SecAction "id:2,phase:2,pass,skipAfter:M"
+            SecAction "id:3,phase:2,pass,skipAfter:NOWHERE"
+            SecAction "id:4,phase:2,pass,skipAfter:M,skip:1"
+            SecAction "id:5,phase:2,pass"
+            SecMarker M
+        "#;
+        let ruleset = CompiledRuleset::from_string(rules).unwrap();
+        let phase1 = ruleset.rules_for_phase(Phase::RequestHeaders);
+        let phase2 = ruleset.rules_for_phase(Phase::RequestBody);
+        assert_eq!(phase1[0].skip_after_index, Some(1));
+        assert_eq!(phase2[0].skip_after_index, Some(4));
+        assert_eq!(
+            phase2[0].skip_after_index,
+            ruleset.marker("M", Phase::RequestBody)
+        );
+        // An unknown marker, a `skipAfter` that is not the last flow action,
+        // and a rule without one.
+        assert_eq!(phase2[1].skip_after_index, None);
+        assert_eq!(phase2[2].skip_after_index, None);
+        assert_eq!(phase2[3].skip_after_index, None);
     }
 
     #[test]

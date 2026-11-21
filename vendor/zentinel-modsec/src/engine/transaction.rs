@@ -1,21 +1,26 @@
 //! Transaction processing for ModSecurity.
 
+use std::borrow::Cow;
+use std::fmt;
 use std::sync::Arc;
 
 use super::chain::ChainState;
 use super::control::{CtlDirective, TransactionControls};
 use super::intervention::{Intervention, RuleMessage};
+use super::operand_macro::{self, OperandMacro};
 use super::phase::Phase;
 use super::ruleset::{CompiledRule, CompiledRuleset, RuleEngineMode};
 use super::scoring::ANOMALY_SCORE;
 use crate::actions::{
-    execute_actions, ActionResult, DisruptiveOutcome, FlowOutcome, SetVarOp as RuleSetVar,
-    SetVarOperation,
+    execute_actions_without_metadata, logs_message, rule_metadata, ActionResult, DisruptiveOutcome,
+    FlowOutcome, SetVarOp as RuleSetVar, SetVarOperation,
 };
 use crate::error::Result;
 use crate::operators::{compile_operator, Operator};
-use crate::parser::{Action, DataAction, OperatorSpec};
-use crate::variables::{Collection, RequestData, ResponseData, TxCollection, VariableResolver};
+use crate::parser::{Action, DataAction, OperatorSpec, VariableName};
+use crate::variables::{
+    Collection, RequestData, ResolvedName, ResponseData, TxCollection, VariableResolver,
+};
 
 /// Whether a lowercased Content-Type denotes a JSON body.
 ///
@@ -54,24 +59,6 @@ fn processor_for(ct_lower: &str) -> &'static str {
     } else {
         ""
     }
-}
-
-/// A transaction identifier for `UNIQUE_ID` when the caller gives none: 32
-/// hex digits, from the time, a process-wide counter and the standard
-/// library's randomly keyed hasher. Unique, not secret.
-fn generate_unique_id() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    let keyed = std::collections::hash_map::RandomState::new();
-    let mut h = keyed.build_hasher();
-    h.write_u64(n);
-    h.write_u64(nanos);
-    format!("{:016x}{:016x}", nanos ^ n.rotate_left(32), h.finish())
 }
 
 /// A ModSecurity transaction for processing a single request.
@@ -121,6 +108,23 @@ struct MatchedVariable {
     name: String,
     value: String,
     portion: Option<String>,
+}
+
+/// The name of a value a rule tests, rendered only when the value matches.
+enum TargetName<'a> {
+    /// A resolved variable value.
+    Value(ResolvedName<'a>),
+    /// The count of a `&VARIABLE` target.
+    Count(VariableName),
+}
+
+impl fmt::Display for TargetName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Value(name) => name.fmt(f),
+            Self::Count(variable) => write!(f, "&{variable:?}"),
+        }
+    }
 }
 
 /// One variable value a rule's operator matched.
@@ -228,6 +232,36 @@ impl Transaction {
         }
     }
 
+    /// The identifier of this transaction, backing `UNIQUE_ID`.
+    ///
+    /// Generated when the transaction is created; see
+    /// [`set_unique_id`](Self::set_unique_id) to use the embedding
+    /// application's own request ID instead.
+    pub fn unique_id(&self) -> &str {
+        &self.request.unique_id
+    }
+
+    /// Replace the generated `UNIQUE_ID` with the caller's own request ID,
+    /// so that rule logs and the application's logs share one identifier.
+    ///
+    /// Call it before processing the request: rules already evaluated have
+    /// seen the previous value. An empty `id` is ignored.
+    ///
+    /// # Security
+    ///
+    /// The ID must not be under the client's control: do not pass a request
+    /// header such as `X-Request-ID` taken as received. CRS derives its
+    /// sampling decision from `UNIQUE_ID` (rule 901410), so with
+    /// `tx.sampling_percentage` below 100 a client that chooses the ID can
+    /// pick values that fall outside the sample and skip the CRS entirely.
+    /// Use an ID the application or proxy generated itself, and that differs
+    /// between requests.
+    pub fn set_unique_id(&mut self, id: &str) {
+        if !id.is_empty() {
+            self.request.unique_id = id.to_string();
+        }
+    }
+
     /// Set the client address, backing `REMOTE_ADDR` and `REMOTE_PORT`.
     ///
     /// Without this there is no way for a caller to populate them, so every
@@ -236,13 +270,6 @@ impl Transaction {
     pub fn set_client_addr(&mut self, ip: &str, port: u16) {
         self.request.client_ip = ip.to_string();
         self.request.client_port = port;
-    }
-
-    /// Set `UNIQUE_ID`, the transaction's identifier: the embedding
-    /// application's request ID, so a rule's log line and the application's
-    /// name the same request. Without it a generated one stands.
-    pub fn set_unique_id(&mut self, id: &str) {
-        self.request.unique_id = id.to_string();
     }
 
     /// Set the local address, backing `SERVER_ADDR` and `SERVER_PORT`.
@@ -566,13 +593,17 @@ impl Transaction {
         let mut chain_state = ChainState::new();
         // A chain is one logical rule: the starter's actions fire only when
         // every link matches, so they are held here until the chain completes.
-        let mut pending_chain_actions: Option<ActionResult> = None;
+        // Held with the starter itself, whose metadata an intervention reports.
+        let mut pending_chain_actions: Option<(ActionResult, &CompiledRule)> = None;
         let mut pending_chain_id: Option<String> = None;
         // What each link matched, held with the starter's id: a chain that
         // fails part-way did not match, so it leaves nothing in matched_data.
         let mut pending_chain_data: Vec<MatchedData> = Vec::new();
         let mut skip_count: u32 = 0;
-        let mut skip_after: Option<String> = None;
+        // Set by a matched `skipAfter`: where to resume, which is `None` when
+        // the marker does not exist. Resolved at load time
+        // (`CompiledRule::skip_after_index`).
+        let mut skip_after: Option<Option<usize>> = None;
 
         let mut idx = 0;
         while idx < rules.len() {
@@ -584,17 +615,19 @@ impl Transaction {
             }
 
             // Handle skipAfter
-            if let Some(ref marker) = skip_after {
-                if let Some(marker_idx) = self.ruleset.marker(marker, phase) {
-                    if marker_idx > idx {
+            if let Some(target) = skip_after {
+                if let Some(marker_idx) = target {
+                    // `idx` is already the rule after the one that jumped, so
+                    // a marker directly behind that rule sits exactly here.
+                    if marker_idx >= idx {
                         idx = marker_idx;
                         skip_after = None;
                         continue;
                     }
                 }
-                // The marker is unknown, or sits at or behind the current
-                // position: ModSecurity does not jump backwards, so the rest of
-                // the phase is skipped.
+                // The marker is unknown, or sits behind the rule that jumped:
+                // ModSecurity does not jump backwards, so the rest of the
+                // phase is skipped.
                 idx += 1;
                 continue;
             }
@@ -607,13 +640,12 @@ impl Transaction {
 
             let rule = &rules[idx];
 
-            // ctl:ruleRemoveById excluded this rule for this transaction. Skip
-            // it as though it were not in the ruleset -- including its chain
-            // links, which cannot fire without their starter.
+            // ctl:ruleRemoveById or ctl:ruleRemoveByTag excluded this rule for
+            // this transaction. Skip it as though it were not in the ruleset --
+            // including its chain links, which cannot fire without their
+            // starter.
             if self.controls.is_rule_removed(rule.id.as_deref())
-                || self
-                    .controls
-                    .is_rule_removed_by_tag(|tag| rule.has_tag(tag))
+                || self.controls.is_rule_removed_by_tag(rule.tags())
             {
                 if rule.is_chain {
                     chain_state.reset();
@@ -657,7 +689,7 @@ impl Transaction {
                 self.matched_vars.clear();
 
                 // Execute actions
-                let mut action_result = execute_actions(&rule.actions, None, &captures);
+                let mut action_result = execute_actions_without_metadata(&rule.actions, None);
                 let setvar_ops = std::mem::take(&mut action_result.setvar_ops);
                 let capture = rule
                     .actions
@@ -718,8 +750,8 @@ impl Transaction {
                     if !chain_state.in_chain {
                         chain_state.start_chain(idx);
                         pending_chain_id = rule.id.clone();
-                        pending_chain_actions = Some(action_result);
-                    } else if let Some(held) = pending_chain_actions.as_mut() {
+                        pending_chain_actions = Some((action_result, rule));
+                    } else if let Some((held, _)) = pending_chain_actions.as_mut() {
                         // A middle link: its ctl runs with the chain.
                         held.control_ops.extend(action_result.control_ops);
                     }
@@ -732,44 +764,52 @@ impl Transaction {
                 // has now matched in full. A completed chain keeps the
                 // starter's disruptive action, flow and metadata, and runs the
                 // ctl of every link.
-                let mut action_result = if chain_state.in_chain {
+                let (action_result, metadata_rule) = if chain_state.in_chain {
                     chain_state.reset();
                     if let Some(id) = pending_chain_id.take() {
                         self.matched_rules.push(id);
                     }
                     self.matched_data.append(&mut pending_chain_data);
                     match pending_chain_actions.take() {
-                        Some(mut held) => {
+                        Some((mut held, starter)) => {
                             held.control_ops.extend(action_result.control_ops);
-                            held
+                            (held, starter)
                         }
-                        None => action_result,
+                        None => (action_result, rule),
                     }
                 } else {
                     // Track matched rule
                     if let Some(ref id) = rule.id {
                         self.matched_rules.push(id.clone());
                     }
-                    action_result
+                    (action_result, rule)
                 };
 
-                // The rule's message, its macros expanded now, while
-                // MATCHED_VAR and TX:0 are this match's; the intervention
-                // below carries the same text
-                let meta = &mut action_result.metadata;
-                let expand = |v: Option<String>| {
-                    v.map(|v| {
-                        if v.contains("%{") {
-                            self.expand_operator_macros(&v)
-                        } else {
-                            v
-                        }
-                    })
-                };
-                meta.msg = expand(meta.msg.take());
-                meta.logdata = expand(meta.logdata.take());
-                let meta = &action_result.metadata;
-                if !meta.nolog && (meta.msg.is_some() || meta.logdata.is_some()) {
+                // The rule's metadata, its message's macros expanded now, while
+                // MATCHED_VAR and TX:0 are this match's: collected only for a
+                // match that logs a message or intervenes, and the
+                // intervention below carries the same text
+                let metadata = (action_result.disruptive.is_some()
+                    || logs_message(&metadata_rule.actions))
+                .then(|| {
+                    let mut meta = rule_metadata(&metadata_rule.actions);
+                    let expand = |v: Option<String>| {
+                        v.map(|v| {
+                            if v.contains("%{") {
+                                self.expand_operator_macros(&v)
+                            } else {
+                                v
+                            }
+                        })
+                    };
+                    meta.msg = expand(meta.msg.take());
+                    meta.logdata = expand(meta.logdata.take());
+                    meta
+                });
+                if let Some(meta) = metadata
+                    .as_ref()
+                    .filter(|m| !m.nolog && (m.msg.is_some() || m.logdata.is_some()))
+                {
                     self.messages.push(RuleMessage {
                         rule_id: meta.id.clone(),
                         msg: meta.msg.clone(),
@@ -810,8 +850,10 @@ impl Transaction {
                     FlowOutcome::Skip(n) => {
                         skip_count = n;
                     }
-                    FlowOutcome::SkipAfter(marker) => {
-                        skip_after = Some(marker);
+                    FlowOutcome::SkipAfter(_) => {
+                        // The flow outcome is the last flow action of the
+                        // rule it came from, which is the one resolved.
+                        skip_after = Some(metadata_rule.skip_after_index);
                     }
                     FlowOutcome::Continue => {}
                 }
@@ -826,7 +868,11 @@ impl Transaction {
                             if should_block {
                                 let mut intervention =
                                     Intervention::deny(status, phase, rule.id.clone());
-                                intervention.add_metadata(action_result.metadata);
+                                intervention.add_metadata(
+                                    metadata
+                                        .clone()
+                                        .unwrap_or_else(|| rule_metadata(&metadata_rule.actions)),
+                                );
                                 self.intervention = Some(intervention);
                                 return Ok(());
                             }
@@ -835,7 +881,11 @@ impl Transaction {
                             if should_block {
                                 let mut intervention =
                                     Intervention::deny(self.default_status, phase, rule.id.clone());
-                                intervention.add_metadata(action_result.metadata);
+                                intervention.add_metadata(
+                                    metadata
+                                        .clone()
+                                        .unwrap_or_else(|| rule_metadata(&metadata_rule.actions)),
+                                );
                                 self.intervention = Some(intervention);
                                 return Ok(());
                             }
@@ -848,7 +898,11 @@ impl Transaction {
                             if should_block {
                                 let mut intervention =
                                     Intervention::redirect(url, phase, rule.id.clone());
-                                intervention.add_metadata(action_result.metadata);
+                                intervention.add_metadata(
+                                    metadata
+                                        .clone()
+                                        .unwrap_or_else(|| rule_metadata(&metadata_rule.actions)),
+                                );
                                 self.intervention = Some(intervention);
                                 return Ok(());
                             }
@@ -856,7 +910,11 @@ impl Transaction {
                         DisruptiveOutcome::Drop => {
                             if should_block {
                                 let mut intervention = Intervention::drop(phase, rule.id.clone());
-                                intervention.add_metadata(action_result.metadata);
+                                intervention.add_metadata(
+                                    metadata
+                                        .clone()
+                                        .unwrap_or_else(|| rule_metadata(&metadata_rule.actions)),
+                                );
                                 self.intervention = Some(intervention);
                                 return Ok(());
                             }
@@ -918,30 +976,47 @@ impl Transaction {
         // Emitting a value even for an absent count also keeps the spec out of
         // the "resolved to nothing" early-return below, so `&x "@eq 0"` matches.
         // ctl:ruleRemoveTargetById and ctl:ruleRemoveTargetByTag drop
-        // individual targets from this rule for this transaction. They are
-        // gathered once per rule, so rules with no exclusion -- effectively
-        // all of them -- pay no scan per variable.
-        let removals = self
-            .controls
-            .target_removals(rule.id.as_deref(), |tag| rule.has_tag(tag));
-        let filter_targets = !removals.is_empty();
+        // individual targets from this rule for this transaction. Both checks
+        // are hoisted so rules with no exclusion -- effectively all of them --
+        // pay one comparison rather than a scan per variable.
+        let filter_by_id = self.controls.has_target_removals(rule.id.as_deref());
+        let filter_by_tag = self.controls.has_tag_target_removals(rule.tags());
+        let filter_targets = filter_by_id || filter_by_tag;
 
-        let mut all_values = Vec::new();
+        let mut all_values: Vec<(TargetName<'_>, Cow<'_, str>)> = Vec::new();
         let mut any_excluded = false;
         for spec in &rule.variables {
-            let mut resolved = resolver.resolve(spec);
+            let mut resolved = resolver.resolve_borrowed(spec);
             if filter_targets {
                 let before = resolved.len();
-                resolved
-                    .retain(|(name, _)| !TransactionControls::is_removed_by(&removals, spec, name));
+                resolved.retain(|(name, _)| {
+                    // Rendered only for a rule a `ctl:` target exclusion names.
+                    let name = &name.to_string();
+                    let removed_by_id = filter_by_id
+                        && self
+                            .controls
+                            .is_target_removed(rule.id.as_deref(), spec, name);
+                    let removed_by_tag = filter_by_tag
+                        && self
+                            .controls
+                            .is_target_removed_by_tag(rule.tags(), spec, name);
+                    !removed_by_id && !removed_by_tag
+                });
                 any_excluded |= resolved.len() != before;
             }
             if spec.count_mode {
                 // An exclusion reduces the count, which is what a rule like
                 // `SecRule &ARGS:x "@eq 0"` is asking about.
-                all_values.push((format!("&{:?}", spec.name), resolved.len().to_string()));
+                all_values.push((
+                    TargetName::Count(spec.name),
+                    Cow::Owned(resolved.len().to_string()),
+                ));
             } else {
-                all_values.extend(resolved);
+                all_values.extend(
+                    resolved
+                        .into_iter()
+                        .map(|(name, value)| (TargetName::Value(name), value)),
+                );
             }
         }
 
@@ -990,9 +1065,11 @@ impl Transaction {
         // If the operator argument references runtime macros (e.g.
         // `@ge %{tx.inbound_anomaly_score_threshold}`), expand them against the
         // current TX state and recompile the operator so the comparison runs
-        // against the resolved value. Otherwise use the precompiled operator.
+        // against the resolved value. Otherwise use the precompiled operator,
+        // which for an operand the engine cannot resolve is one that never
+        // matches.
         let dynamic_operator;
-        let operator: &dyn Operator = if rule.operator_spec.argument.contains("%{") {
+        let operator: &dyn Operator = if !rule.operand_unresolvable && rule.operand_has_macro {
             let expanded = self.expand_operator_macros(&rule.operator_spec.argument);
             dynamic_operator = compile_operator(&OperatorSpec {
                 negated: rule.operator_spec.negated,
@@ -1037,7 +1114,7 @@ impl Transaction {
 
             if final_match {
                 let matched = MatchedVariable {
-                    name,
+                    name: name.to_string(),
                     // ModSecurity's MATCHED_VAR is the *variable's* value, not
                     // the portion the operator hit. The portion is reported
                     // separately, since an audit log wants both: the value to
@@ -1055,71 +1132,43 @@ impl Transaction {
         Ok(RuleOutcome { matches })
     }
 
-    /// Expand `%{...}` macros in an operator argument against current TX state.
+    /// Expand `%{...}` macros in an operator argument, or a rule's message,
+    /// against the transaction as it is now.
     ///
-    /// Resolved: the `TX` collection (thresholds, `tx.allowed_methods`),
-    /// `REQUEST_HEADERS.<name>` and `MATCHED_VAR`/`MATCHED_VAR_NAME`. Anything
-    /// else expands to an empty string.
+    /// Any variable expands, as in libmodsecurity: `MATCHED_VAR` and
+    /// `MATCHED_VAR_NAME`, the `TX` collection (thresholds,
+    /// `tx.allowed_methods`), `REQUEST_HEADERS.<name>`, a member of any other
+    /// collection (CRS 920650 compares REQUEST_METHOD with `%{ARGS._method}`)
+    /// and a bare variable name (`%{REQUEST_METHOD}`), else a TX key of that
+    /// name. A variable this engine does not resolve expands to nothing.
     fn expand_operator_macros(&self, arg: &str) -> String {
-        // Compiled once: this runs on every evaluation of an operator whose
-        // argument contains `%{`.
-        static MACRO: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-            regex::Regex::new(r"%\{([^}]+)\}").expect("static macro regex is valid")
-        });
-        MACRO
-            .replace_all(arg, |caps: &regex::Captures| {
-                let inner = &caps[1];
-                // Bare names that are not collections (`%{MATCHED_VAR_NAME}`).
-                match inner.to_ascii_lowercase().as_str() {
-                    "matched_var" => {
-                        return self
-                            .matched_vars
-                            .last()
-                            .map(|(_, v)| v.clone())
-                            .unwrap_or_default()
-                    }
-                    "matched_var_name" => {
-                        return self
-                            .matched_vars
-                            .last()
-                            .map(|(n, _)| n.clone())
-                            .unwrap_or_default()
-                    }
-                    _ => {}
-                }
-                let tx_value = |name: &str| {
-                    self.tx
-                        .get(name)
-                        .and_then(|v| v.first().map(|s| s.to_string()))
-                        .unwrap_or_default()
-                };
-                let (collection, name) = match inner.split_once('.') {
-                    Some((c, n)) => (c.to_ascii_lowercase(), n),
-                    // A bare name is a variable (`%{REQUEST_METHOD}`), or
-                    // else a TX key
-                    None => match self.macro_variable(&inner.to_ascii_uppercase()) {
-                        Some(v) => return v,
-                        None => return tx_value(inner),
-                    },
-                };
-                match collection.as_str() {
-                    "tx" => tx_value(name),
-                    // CRS 943110: `!@endsWith %{request_headers.host}`.
-                    "request_headers" => self
-                        .request
-                        .headers
-                        .get(&name.to_ascii_lowercase())
-                        .and_then(|v| v.first().map(|s| s.to_string()))
-                        .unwrap_or_default(),
-                    // Any other collection member, as ModSecurity expands any
-                    // variable: CRS 920650 compares REQUEST_METHOD with
-                    // `%{ARGS._method}`
-                    other => self
-                        .macro_variable(&format!("{}:{}", other.to_ascii_uppercase(), name))
-                        .unwrap_or_default(),
-                }
-            })
-            .into_owned()
+        let tx = |name: &str| self.tx.values(name).first().cloned().unwrap_or_default();
+        operand_macro::expand(arg, |operand| match operand {
+            OperandMacro::MatchedVar => self
+                .matched_vars
+                .last()
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default(),
+            OperandMacro::MatchedVarName => self
+                .matched_vars
+                .last()
+                .map(|(n, _)| n.clone())
+                .unwrap_or_default(),
+            OperandMacro::Tx(name) => tx(name),
+            OperandMacro::Bare(name) => self
+                .macro_variable(&name.to_ascii_uppercase())
+                .unwrap_or_else(|| tx(name)),
+            OperandMacro::RequestHeader(name) => self
+                .request
+                .headers
+                .values(&name.to_ascii_lowercase())
+                .first()
+                .cloned()
+                .unwrap_or_default(),
+            OperandMacro::Member(collection, name) => self
+                .macro_variable(&format!("{}:{}", collection.to_ascii_uppercase(), name))
+                .unwrap_or_default(),
+        })
     }
 
     /// The first value of a variable written as a rule target (`ARGS:_method`,
@@ -1284,6 +1333,42 @@ impl std::fmt::Debug for Transaction {
             .field("matched_rules", &self.matched_rules)
             .finish()
     }
+}
+
+/// A fresh identifier for a new transaction, backing `UNIQUE_ID`.
+///
+/// Three parts: the creation time in microseconds, so IDs stay distinct
+/// across restarts; a process-wide sequence number, so two transactions
+/// created in the same microsecond still differ; and a random part, so the
+/// value cannot be predicted. CRS hashes it to decide which requests fall
+/// inside its sampling percentage (rule 901410), and a client able to
+/// predict it could choose to fall outside the sample.
+///
+/// The random part comes from the standard library's per-process hash seed,
+/// which avoids a dependency on a random number crate for a value that does
+/// not need to be cryptographically strong.
+fn generate_unique_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u128(now.as_nanos());
+    format!(
+        "{}{:06}-{:x}-{:016x}",
+        now.as_secs(),
+        now.subsec_micros(),
+        seq,
+        hasher.finish()
+    )
 }
 
 #[cfg(test)]

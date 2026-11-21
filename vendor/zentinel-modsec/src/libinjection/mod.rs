@@ -1,20 +1,14 @@
-//! SQL injection and XSS detection for `@detectSQLi` and `@detectXSS`:
-//! libinjection's own algorithm, through `barbacane-libinjection` (imported
-//! as `libinjectionrs`), a memory-safe Rust port measured against the C
-//! library.
+//! SQL injection and XSS detection for `@detectSQLi` and `@detectXSS`, as
+//! libinjection decides them.
 //!
-//! This crate shipped a simplified detector of its own here, "similar to"
-//! libinjection: a reduced fingerprint set and a fallback that called input
-//! SQL when it found keywords and punctuation. It flagged ordinary crawler
-//! User-Agents (`Mozilla/5.0 (compatible; AhrefsBot/7.0;
-//! +http://ahrefs.com/robot/)`, Facebook's and Petal's) as SQL injection, so
-//! CRS rule 942100 blocked 44% of a day's real requests to pqcrypta.com. The
-//! C library flags none of them, and neither does the port: against
-//! libinjection v4.0.2 it gave the same verdict on all 34,293 inputs checked
-//! (CRS's regression payloads and a week of served requests), with the same
-//! fingerprint wherever both flag.
+//! `@detectSQLi` is a structural port of libinjection 4.0.2 (`sqli.rs`, #89),
+//! checked against the C library. `@detectXSS` calls libinjection's XSS
+//! detector through `barbacane-libinjection` (imported as `libinjectionrs`),
+//! a memory-safe Rust port measured against the C library: this crate's own
+//! XSS detector was an approximation of it.
 
 pub mod sqli;
+mod sqli_data;
 pub mod xss;
 
 pub use sqli::{is_sqli, sqli_fingerprint};

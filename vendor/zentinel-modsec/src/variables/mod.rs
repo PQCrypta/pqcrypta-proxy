@@ -14,6 +14,6 @@ mod tx;
 pub use collection::{Collection, HashMapCollection, MutableCollection};
 pub use key_regex::KeyRegex;
 pub use request::RequestData;
-pub use resolver::VariableResolver;
+pub use resolver::{ResolvedName, ResolvedValue, VariableResolver};
 pub use response::ResponseData;
 pub use tx::TxCollection;

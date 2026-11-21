@@ -54,10 +54,6 @@ pub enum CtlDirective {
     RuleEngine(RuleEngineMode),
     /// `ctl:ruleRemoveById=ID` or `=START-END`, or several separated by commas.
     RuleRemoveById(Vec<RuleIdRange>),
-    /// `ctl:ruleRemoveByTag=TAG`: every rule carrying the tag, for the rest of
-    /// the transaction. CRS's 905100 and 905110 lift the whole rule set
-    /// (`OWASP_CRS`) for the web server's own internal requests.
-    RuleRemoveByTag(String),
     /// `ctl:forceRequestBodyVariable=On|Off`: populate `REQUEST_BODY` whatever
     /// the body processor. CRS's 901340 turns it on for a body no processor
     /// parses, so its rules read that body raw.
@@ -69,12 +65,11 @@ pub enum CtlDirective {
         /// Target to drop from that rule, e.g. `ARGS:token`.
         target: String,
     },
-    /// `ctl:ruleRemoveTargetByTag=TAG;TARGET`: the target dropped from every
-    /// rule carrying the tag. CRS's 941010 removes REQUEST_FILENAME from its
-    /// XSS rules (tag `xss-perf-disable`) when the path holds only characters
-    /// no XSS needs.
+    /// `ctl:ruleRemoveByTag=TAG`
+    RuleRemoveByTag(String),
+    /// `ctl:ruleRemoveTargetByTag=TAG;TARGET`
     RuleRemoveTargetByTag {
-        /// Tag the exclusion applies to, matched exactly.
+        /// Tag of the rules the exclusion applies to.
         tag: String,
         /// Target to drop from those rules, e.g. `REQUEST_FILENAME`.
         target: String,
@@ -129,15 +124,6 @@ impl CtlDirective {
                 ),
             },
 
-            "ruleremovebytag" => match value.trim() {
-                "" => CtlDirective::unsupported(
-                    directive,
-                    value,
-                    "ruleRemoveByTag expects a tag, for example OWASP_CRS",
-                ),
-                tag => CtlDirective::RuleRemoveByTag(tag.to_string()),
-            },
-
             "forcerequestbodyvariable" => match value.to_ascii_lowercase().as_str() {
                 "on" => CtlDirective::ForceRequestBodyVariable(true),
                 "off" => CtlDirective::ForceRequestBodyVariable(false),
@@ -164,6 +150,15 @@ impl CtlDirective {
                 ),
             },
 
+            "ruleremovebytag" if !value.is_empty() => {
+                CtlDirective::RuleRemoveByTag(value.to_string())
+            }
+            "ruleremovebytag" => CtlDirective::unsupported(
+                directive,
+                value,
+                "ruleRemoveByTag expects a tag, for example OWASP_CRS",
+            ),
+
             "ruleremovetargetbytag" => match value.split_once(';') {
                 Some((tag, target)) if !tag.trim().is_empty() && !target.trim().is_empty() => {
                     CtlDirective::RuleRemoveTargetByTag {
@@ -174,7 +169,8 @@ impl CtlDirective {
                 _ => CtlDirective::unsupported(
                     directive,
                     value,
-                    "ruleRemoveTargetByTag expects TAG;TARGET, for example xss-perf-disable;REQUEST_FILENAME",
+                    "ruleRemoveTargetByTag expects TAG;TARGET, for example \
+                     xss-perf-disable;REQUEST_FILENAME",
                 ),
             },
 
@@ -256,17 +252,18 @@ pub(crate) fn parse_id_ranges(value: &str) -> Option<Vec<RuleIdRange>> {
 pub struct TransactionControls {
     engine_mode: Option<RuleEngineMode>,
     removed_rules: Vec<RuleIdRange>,
-    /// Tags from `ctl:ruleRemoveByTag`: a rule carrying any is skipped.
-    removed_tags: Vec<String>,
     /// `(rule id, parsed target)` pairs from `ctl:ruleRemoveTargetById`.
     ///
     /// The target is parsed once when the directive fires rather than once per
     /// resolved value: a rule over a large collection would otherwise re-parse
     /// the same string thousands of times.
     removed_targets: Vec<(String, VariableSpec)>,
-    /// `(tag, parsed target)` pairs from `ctl:ruleRemoveTargetByTag`, parsed
-    /// once for the same reason.
-    removed_targets_by_tag: Vec<(String, VariableSpec)>,
+    /// Tags named by `ctl:ruleRemoveByTag`.
+    removed_tags: Vec<String>,
+    /// `(tag, target as written, parsed target)` from
+    /// `ctl:ruleRemoveTargetByTag`. Parsed once for the same reason as
+    /// `removed_targets`; the text is kept to recognise a repeat.
+    removed_targets_by_tag: Vec<(String, String, VariableSpec)>,
     request_body_access: Option<bool>,
     request_body_processor: Option<String>,
     /// Unsupported directives already reported, so a rule that fires on every
@@ -284,45 +281,31 @@ impl TransactionControls {
         match directive {
             CtlDirective::RuleEngine(mode) => self.engine_mode = Some(mode),
             CtlDirective::RuleRemoveById(mut ranges) => self.removed_rules.append(&mut ranges),
+            // The request data holds this: REQUEST_BODY reads it there
+            // (`Transaction` copies it over as the directive runs).
+            CtlDirective::ForceRequestBodyVariable(_) => {}
+            CtlDirective::RuleRemoveTargetById { rule_id, target } => {
+                if let Some(spec) = self.parse_target("ruleRemoveTargetById", &rule_id, &target) {
+                    self.removed_targets.push((rule_id, spec));
+                }
+            }
             CtlDirective::RuleRemoveByTag(tag) => {
                 if !self.removed_tags.contains(&tag) {
                     self.removed_tags.push(tag);
                 }
             }
-            // The request data holds this: REQUEST_BODY reads it there
-            // (`Transaction` copies it over as the directive runs).
-            CtlDirective::ForceRequestBodyVariable(_) => {}
-            CtlDirective::RuleRemoveTargetById { rule_id, target } => {
-                // Parse with the same parser used for rule variables so
-                // collection names round-trip: SecLang writes REQUEST_HEADERS
-                // where the enum variant renders as RequestHeaders.
-                match crate::parser::parse_single_variable(&target) {
-                    Ok(spec) => self.removed_targets.push((rule_id, spec)),
-                    Err(_) => {
-                        let key = format!("ruleRemoveTargetById={rule_id};{target}");
-                        if self.reported.insert(key) {
-                            tracing::warn!(
-                                rule_id = %rule_id,
-                                target = %target,
-                                "ignoring ctl:ruleRemoveTargetById with an unparseable target"
-                            );
-                        }
-                    }
-                }
-            }
             CtlDirective::RuleRemoveTargetByTag { tag, target } => {
-                match crate::parser::parse_single_variable(&target) {
-                    Ok(spec) => self.removed_targets_by_tag.push((tag, spec)),
-                    Err(_) => {
-                        let key = format!("ruleRemoveTargetByTag={tag};{target}");
-                        if self.reported.insert(key) {
-                            tracing::warn!(
-                                tag = %tag,
-                                target = %target,
-                                "ignoring ctl:ruleRemoveTargetByTag with an unparseable target"
-                            );
-                        }
-                    }
+                // Keep the list from growing if a ruleset fires the same
+                // exclusion more than once in a transaction.
+                let duplicate = self
+                    .removed_targets_by_tag
+                    .iter()
+                    .any(|(t, raw, _)| *t == tag && *raw == target);
+                if duplicate {
+                    return;
+                }
+                if let Some(spec) = self.parse_target("ruleRemoveTargetByTag", &tag, &target) {
+                    self.removed_targets_by_tag.push((tag, target, spec));
                 }
             }
             CtlDirective::RequestBodyAccess(on) => self.request_body_access = Some(on),
@@ -332,13 +315,13 @@ impl TransactionControls {
                 value,
                 reason,
             } => {
-                // Compile-time validation already rejected these for rulesets
-                // loaded through the normal path. Reaching here means a ruleset
-                // was built some other way, so say so once rather than
-                // pretending the directive took effect.
+                // The ruleset compiler already warned about these once, at
+                // load time. Warning again here would repeat that line once
+                // per transaction -- once per request for a rule that matches
+                // every request -- so record it at debug level only.
                 let key = format!("{directive}={value}");
                 if self.reported.insert(key) {
-                    tracing::warn!(
+                    tracing::debug!(
                         directive = %directive,
                         value = %value,
                         reason = %reason,
@@ -349,15 +332,37 @@ impl TransactionControls {
         }
     }
 
+    /// Parse the target of a `ctl:ruleRemoveTarget*` directive.
+    ///
+    /// Uses the same parser as rule variables so collection names round-trip:
+    /// SecLang writes `REQUEST_HEADERS` where the enum variant renders as
+    /// `RequestHeaders`. An unparseable target is reported once and dropped.
+    fn parse_target(
+        &mut self,
+        directive: &str,
+        selector: &str,
+        target: &str,
+    ) -> Option<VariableSpec> {
+        match crate::parser::parse_single_variable(target) {
+            Ok(spec) => Some(spec),
+            Err(_) => {
+                let key = format!("{directive}={selector};{target}");
+                if self.reported.insert(key) {
+                    tracing::warn!(
+                        directive = %directive,
+                        selector = %selector,
+                        target = %target,
+                        "ignoring ctl: target exclusion with an unparseable target"
+                    );
+                }
+                None
+            }
+        }
+    }
+
     /// Engine mode for this transaction, given the ruleset's configured mode.
     pub fn engine_mode(&self, ruleset_mode: RuleEngineMode) -> RuleEngineMode {
         self.engine_mode.unwrap_or(ruleset_mode)
-    }
-
-    /// Whether `ctl:ruleRemoveByTag` has excluded a rule, given whether it
-    /// carries a tag (compared exactly, as `SecRuleRemoveByTag` compares).
-    pub fn is_rule_removed_by_tag(&self, has_tag: impl Fn(&str) -> bool) -> bool {
-        self.removed_tags.iter().any(|t| has_tag(t))
     }
 
     /// Whether `ctl:ruleRemoveById` has excluded this rule.
@@ -369,45 +374,56 @@ impl TransactionControls {
         self.removed_rules.iter().any(|r| r.contains(id))
     }
 
-    /// The targets excluded from one rule for this transaction: by its ID
-    /// (`ctl:ruleRemoveTargetById`) and by any tag it carries
-    /// (`ctl:ruleRemoveTargetByTag`, the tag matched exactly, as
-    /// `SecRuleRemoveByTag` matches). Empty, and nothing allocated, when no
-    /// exclusion names the rule, which is nearly every rule.
-    pub fn target_removals(
-        &self,
-        rule_id: Option<&str>,
-        has_tag: impl Fn(&str) -> bool,
-    ) -> Vec<&VariableSpec> {
-        let mut out = Vec::new();
-        if let Some(id) = rule_id {
-            out.extend(
-                self.removed_targets
-                    .iter()
-                    .filter(|(r, _)| r == id)
-                    .map(|(_, t)| t),
-            );
+    /// Whether `ctl:ruleRemoveByTag` has excluded a rule carrying these tags.
+    ///
+    /// Tags are compared exactly. ModSecurity versions differ on whether the
+    /// argument is a literal or a regular expression; every use in CRS is a
+    /// literal tag, and a literal never widens an exclusion beyond what the
+    /// operator wrote.
+    pub fn is_rule_removed_by_tag<'a>(&self, rule_tags: impl IntoIterator<Item = &'a str>) -> bool {
+        if self.removed_tags.is_empty() {
+            return false;
         }
-        out.extend(
-            self.removed_targets_by_tag
-                .iter()
-                .filter(|(tag, _)| has_tag(tag))
-                .map(|(_, t)| t),
-        );
-        out
+        rule_tags
+            .into_iter()
+            .any(|tag| self.removed_tags.iter().any(|t| t == tag))
     }
 
-    /// Whether one resolved value is among `removals`, the targets
-    /// [`Self::target_removals`] gave for its rule. Values are filtered, not
-    /// specifications: see [`Self::is_target_removed`].
-    pub fn is_removed_by(
-        removals: &[&VariableSpec],
+    /// Whether any `ctl:ruleRemoveTargetByTag` exclusion applies to a rule
+    /// carrying these tags.
+    ///
+    /// Checked once per rule before the per-value filter. CRS 941010 activates
+    /// an exclusion on almost every request, so this path runs for every rule
+    /// of those transactions and allocates nothing: it walks the (short) list
+    /// of exclusions and the rule's tags in place.
+    pub fn has_tag_target_removals<'a, T>(&self, rule_tags: T) -> bool
+    where
+        T: IntoIterator<Item = &'a str> + Clone,
+    {
+        self.removed_targets_by_tag
+            .iter()
+            .any(|(tag, _, _)| has_tag(rule_tags.clone(), tag))
+    }
+
+    /// Whether one resolved value was excluded from a rule carrying these tags
+    /// by `ctl:ruleRemoveTargetByTag`.
+    ///
+    /// Same value-level semantics as
+    /// [`is_target_removed`](Self::is_target_removed), and allocation-free for
+    /// the same reason as
+    /// [`has_tag_target_removals`](Self::has_tag_target_removals).
+    pub fn is_target_removed_by_tag<'a, T>(
+        &self,
+        rule_tags: T,
         var: &VariableSpec,
         resolved_name: &str,
-    ) -> bool {
-        removals
-            .iter()
-            .any(|target| target_matches_resolved(var, target, resolved_name))
+    ) -> bool
+    where
+        T: IntoIterator<Item = &'a str> + Clone,
+    {
+        self.removed_targets_by_tag.iter().any(|(tag, _, target)| {
+            target_matches_resolved(var, target, resolved_name) && has_tag(rule_tags.clone(), tag)
+        })
     }
 
     /// Whether any target exclusion applies to this rule.
@@ -463,6 +479,11 @@ impl TransactionControls {
     pub fn request_body_processor(&self) -> Option<&str> {
         self.request_body_processor.as_deref()
     }
+}
+
+/// Whether a rule carrying `rule_tags` carries `tag`, compared exactly.
+fn has_tag<'a>(rule_tags: impl IntoIterator<Item = &'a str>, tag: &str) -> bool {
+    rule_tags.into_iter().any(|t| t == tag)
 }
 
 /// Whether a resolved value falls under the target named by a `ctl:` argument
@@ -590,11 +611,8 @@ mod tests {
         ));
         let mut controls = TransactionControls::default();
         controls.apply(parsed);
-        let tagged = controls.target_removals(Some("941100"), |t| t == "xss-perf-disable");
-        assert_eq!(tagged.len(), 1);
-        assert!(controls
-            .target_removals(Some("942100"), |t| t == "attack-sqli")
-            .is_empty());
+        assert!(controls.has_tag_target_removals(["xss-perf-disable"]));
+        assert!(!controls.has_tag_target_removals(["attack-sqli"]));
     }
 
     #[test]
@@ -789,6 +807,90 @@ mod tests {
     }
 
     #[test]
+    fn remove_by_tag_parses_and_requires_a_tag() {
+        assert_eq!(
+            CtlDirective::parse(&ctl("ruleRemoveByTag", "OWASP_CRS")),
+            CtlDirective::RuleRemoveByTag("OWASP_CRS".to_string())
+        );
+        assert!(matches!(
+            CtlDirective::parse(&ctl("ruleRemoveByTag", "  ")),
+            CtlDirective::Unsupported { .. }
+        ));
+    }
+
+    #[test]
+    fn remove_target_by_tag_requires_both_halves() {
+        assert_eq!(
+            CtlDirective::parse(&ctl(
+                "ruleRemoveTargetByTag",
+                "xss-perf-disable;REQUEST_FILENAME"
+            )),
+            CtlDirective::RuleRemoveTargetByTag {
+                tag: "xss-perf-disable".to_string(),
+                target: "REQUEST_FILENAME".to_string(),
+            }
+        );
+        for bad in [
+            "xss-perf-disable",
+            "xss-perf-disable;",
+            ";REQUEST_FILENAME",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    CtlDirective::parse(&ctl("ruleRemoveTargetByTag", bad)),
+                    CtlDirective::Unsupported { .. }
+                ),
+                "{bad:?} should not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn tag_removal_matches_tags_exactly_and_accumulates() {
+        let mut controls = TransactionControls::default();
+        assert!(!controls.is_rule_removed_by_tag(["OWASP_CRS"]));
+
+        controls.apply(CtlDirective::parse(&ctl("ruleRemoveByTag", "OWASP_CRS")));
+        controls.apply(CtlDirective::parse(&ctl("ruleRemoveByTag", "attack-xss")));
+
+        assert!(controls.is_rule_removed_by_tag(["application-multi", "OWASP_CRS"]));
+        assert!(controls.is_rule_removed_by_tag(["attack-xss"]));
+        // Exact, case-sensitive: no prefix, substring or case folding.
+        assert!(!controls.is_rule_removed_by_tag(["OWASP_CRS/attack-xss"]));
+        assert!(!controls.is_rule_removed_by_tag(["owasp_crs"]));
+        assert!(!controls.is_rule_removed_by_tag(std::iter::empty::<&str>()));
+    }
+
+    #[test]
+    fn tag_target_removal_applies_only_to_rules_with_the_tag() {
+        let mut controls = TransactionControls::default();
+        assert!(!controls.has_tag_target_removals(["xss-perf-disable"]));
+
+        controls.apply(CtlDirective::parse(&ctl(
+            "ruleRemoveTargetByTag",
+            "xss-perf-disable;REQUEST_FILENAME",
+        )));
+        // Firing again (CRS does, on every request) does not duplicate it.
+        controls.apply(CtlDirective::parse(&ctl(
+            "ruleRemoveTargetByTag",
+            "xss-perf-disable;REQUEST_FILENAME",
+        )));
+        assert_eq!(controls.removed_targets_by_tag.len(), 1);
+
+        let xss = ["attack-xss", "xss-perf-disable"];
+        let sqli = ["attack-sqli"];
+        assert!(controls.has_tag_target_removals(xss));
+        assert!(!controls.has_tag_target_removals(sqli));
+
+        let filename = crate::parser::parse_single_variable("REQUEST_FILENAME").unwrap();
+        let uri = crate::parser::parse_single_variable("REQUEST_URI").unwrap();
+        assert!(controls.is_target_removed_by_tag(xss, &filename, "REQUEST_FILENAME"));
+        assert!(!controls.is_target_removed_by_tag(xss, &uri, "REQUEST_URI"));
+        assert!(!controls.is_target_removed_by_tag(sqli, &filename, "REQUEST_FILENAME"));
+    }
+
+    #[test]
     fn unimplemented_features_are_reported_not_accepted() {
         // The whole point: a directive this engine cannot honour must not look
         // like it worked.
@@ -826,6 +928,17 @@ mod tests {
                     CtlDirective::RequestBodyProcessor(_)
                 ),
                 "ctl:requestBodyProcessor={value} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn force_request_body_variable_is_accepted() {
+        for (value, expected) in [("On", true), ("on", true), ("Off", false)] {
+            assert_eq!(
+                CtlDirective::parse(&ctl("forceRequestBodyVariable", value)),
+                CtlDirective::ForceRequestBodyVariable(expected),
+                "forceRequestBodyVariable={value}"
             );
         }
     }

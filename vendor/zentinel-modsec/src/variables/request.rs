@@ -40,10 +40,11 @@ pub struct RequestData {
     /// Uploaded files (key = part name, value = client-supplied filename),
     /// populated by the multipart body processor. Backs `FILES`/`FILES_NAMES`.
     pub files: HashMapCollection,
-    /// `FILES_SIZES`: each file part's size in bytes, by part name.
+    /// Size in bytes of each uploaded file (key = part name), populated by
+    /// the multipart body processor. Backs `FILES_SIZES`.
     pub files_sizes: HashMapCollection,
-    /// `FILES_COMBINED_SIZE`: the file parts' sizes added up.
-    pub files_combined_size: usize,
+    /// Total size in bytes of all uploaded files. Backs `FILES_COMBINED_SIZE`.
+    pub files_combined_size: u64,
     /// What the multipart processor's strict checks found, for the
     /// `MULTIPART_*` variables; `None` when it did not run.
     pub multipart: Option<super::multipart::MultipartFlags>,
@@ -190,9 +191,9 @@ impl RequestData {
         for part in mp.parts {
             match part.filename {
                 Some(filename) => {
-                    self.files_combined_size += part.value.len();
-                    self.files_sizes
-                        .add(part.name.clone(), part.value.len().to_string());
+                    let size = part.value.len() as u64;
+                    self.files_combined_size += size;
+                    self.files_sizes.add(part.name.clone(), size.to_string());
                     self.files.add(part.name, filename);
                 }
                 None => self

@@ -135,10 +135,53 @@ pub fn execute_actions(
     matched_value: Option<&str>,
     captures: &[String],
 ) -> ActionResult {
-    let mut result = ActionResult {
-        captures: captures.to_vec(),
-        ..Default::default()
-    };
+    let mut result = execute_actions_without_metadata(actions, matched_value);
+    result.captures = captures.to_vec();
+    result.metadata = rule_metadata(actions);
+    result
+}
+
+/// The metadata a rule's actions carry: `id`, `msg`, `tag` and the rest.
+pub fn rule_metadata(actions: &[Action]) -> RuleMetadata {
+    let mut metadata = RuleMetadata::default();
+    for action in actions {
+        match action {
+            Action::Metadata(m) => execute_metadata(m, &mut metadata),
+            Action::Logging(l) => execute_logging(l, &mut metadata),
+            _ => {}
+        }
+    }
+    metadata
+}
+
+/// Whether a match of a rule with these actions is logged with a message: it
+/// has `msg` or `logdata`, and its last of `log` and `nolog` is not `nolog`.
+/// Answered without copying either, so [`rule_metadata`] is collected only for
+/// a match that logs one.
+pub fn logs_message(actions: &[Action]) -> bool {
+    let mut message = false;
+    let mut nolog = false;
+    for action in actions {
+        match action {
+            Action::Metadata(MetadataAction::Msg(_) | MetadataAction::LogData(_)) => message = true,
+            Action::Logging(LoggingAction::Log) => nolog = false,
+            Action::Logging(LoggingAction::NoLog) => nolog = true,
+            _ => {}
+        }
+    }
+    message && !nolog
+}
+
+/// Execute actions, leaving [`ActionResult::metadata`] empty.
+///
+/// Metadata is only read when a rule intervenes, and copying a rule's message
+/// and tags for every match costs more than the rest of this function.
+/// [`rule_metadata`] collects it when it is wanted.
+pub fn execute_actions_without_metadata(
+    actions: &[Action],
+    matched_value: Option<&str>,
+) -> ActionResult {
+    let mut result = ActionResult::default();
 
     for action in actions {
         match action {
@@ -151,11 +194,8 @@ pub fn execute_actions(
             Action::Data(d) => {
                 execute_data(d, &mut result, matched_value);
             }
-            Action::Metadata(m) => {
-                execute_metadata(m, &mut result.metadata);
-            }
-            Action::Logging(l) => {
-                execute_logging(l, &mut result.metadata);
+            Action::Metadata(_) | Action::Logging(_) => {
+                // Collected by `rule_metadata`.
             }
             Action::Control(ctl) => {
                 // Applied by the transaction after this returns: ctl: changes

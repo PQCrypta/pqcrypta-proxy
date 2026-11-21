@@ -63,17 +63,13 @@ impl TargetExclusion {
         }
     }
 
-    /// Whether a resolved value, named `COLLECTION:key` (or a bare name for a
-    /// scalar variable), is left out.
-    pub fn matches(&self, resolved: &str) -> bool {
-        let (collection, key) = match resolved.split_once(':') {
-            Some((collection, key)) => (collection, Some(key)),
-            None => (resolved, None),
-        };
+    /// Whether a resolved value of `collection` (and `member`, for a member of
+    /// one) is left out.
+    pub fn matches(&self, collection: &str, member: Option<&str>) -> bool {
         if !collection.eq_ignore_ascii_case(&self.collection) {
             return false;
         }
-        match (&self.member, key) {
+        match (&self.member, member) {
             (None, _) => true,
             (Some(_), None) => false,
             (Some(ExcludedMember::Key(wanted)), Some(key)) => key.eq_ignore_ascii_case(wanted),
@@ -389,15 +385,15 @@ impl VariableName {
             | VariableName::MatchedVarsNames
             | VariableName::Files
             | VariableName::FilesNames
+            | VariableName::FilesSizes
+            | VariableName::FilesCombinedSize
+            | VariableName::UniqueId
             | VariableName::MultipartPartHeaders
             | VariableName::ReqBodyProcessor
             | VariableName::ReqBodyError
             | VariableName::ReqBodyErrorMsg
             | VariableName::ReqBodyProcessorError
             | VariableName::ReqBodyProcessorErrorMsg
-            | VariableName::UniqueId
-            | VariableName::FilesSizes
-            | VariableName::FilesCombinedSize
             | VariableName::MultipartBoundaryQuoted
             | VariableName::MultipartBoundaryWhitespace
             | VariableName::MultipartDataAfter

@@ -152,6 +152,12 @@ impl Operator for RxOperator {
         };
         let haystack = crate::bytes::request_bytes(value);
 
+        // Most values do not match. `is_match` answers that without building
+        // capture slots, which `captures` allocates before it searches.
+        if !regex.is_match(&haystack) {
+            return OperatorResult::no_match();
+        }
+
         if let Some(captures) = regex.captures(&haystack) {
             let text = |m: regex::bytes::Match<'_>| crate::bytes::text(m.as_bytes());
             let matched_value = captures.get(0).map(text);

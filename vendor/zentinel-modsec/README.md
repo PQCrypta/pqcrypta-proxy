@@ -1,8 +1,8 @@
 <p align="center">
   <a href="https://zentinelproxy.io">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/lockup/zentinel-lockup-dark.svg">
-      <img alt="Zentinel" src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/lockup/zentinel-lockup-light.svg" height="52">
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/banner/zentinel-modsec-banner-on-dark.svg">
+      <img alt="Zentinel ModSecurity engine" src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/banner/zentinel-modsec-banner-on-light.svg" height="64">
     </picture>
   </a>
 </p>
@@ -13,8 +13,8 @@
 
 <p align="center">
   <a href="https://github.com/zentinelproxy/zentinel-modsec/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zentinelproxy/zentinel-modsec/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-9b4d8a?style=flat&labelColor=1f161e">
-  <img alt="Rust" src="https://img.shields.io/badge/rust-1.94.1%2B-f68d31?style=flat&labelColor=1f161e&logo=rust&logoColor=white">
+  <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-9b4d8a?style=flat&labelColor=1f161e">
+  <img alt="Rust 1.94.1+" src="https://img.shields.io/badge/rust-1.94.1%2B-f68d31?style=flat&labelColor=1f161e&logo=rust&logoColor=white">
 </p>
 
 <p align="center">
@@ -25,8 +25,10 @@
 
 `zentinel-modsec` parses ModSecurity `.conf` rule files and evaluates them
 against requests and responses, with no C or C++ dependency and no FFI
-(`#![deny(unsafe_code)]`). SQL injection and XSS detection (`@detectSQLi`,
-`@detectXSS`) are a pure Rust port of libinjection. CRS compatibility is
+(`#![deny(unsafe_code)]`). SQL injection detection (`@detectSQLi`) is a pure
+Rust port of libinjection v4.0.2, the version ModSecurity v3 uses, with the
+same verdicts; XSS detection (`@detectXSS`) is still an approximation of
+libinjection, not a port. CRS compatibility is
 reported as a number, not asserted: CI runs the CRS regression corpus on every
 push and fails if the pass count changes (see [CRS conformance](#crs-conformance)).
 
@@ -39,7 +41,7 @@ a different thing: it wraps the C++ libmodsecurity.
 
 ```toml
 [dependencies]
-zentinel-modsec = "0.6"
+zentinel-modsec = "0.9"
 ```
 
 ```rust
@@ -175,10 +177,11 @@ async fn waf(
 ## What is supported
 
 **Directives:** `SecRule`, `SecAction`, `SecMarker`, `SecRuleEngine`,
-`SecDefaultAction`, `SecRuleRemoveById`, `SecRuleUpdateTargetById`,
-`SecRuleUpdateActionById`, `SecRequestBodyAccess`, `SecResponseBodyAccess`,
-`SecRequestBodyLimit`, `SecResponseBodyLimit`, `Include`. Other directives are
-logged and skipped.
+`SecDefaultAction`, `SecRuleRemoveById`, `SecRuleRemoveByTag`,
+`SecRuleRemoveByMsg`, `SecRuleUpdateTargetById`, `SecRequestBodyAccess`,
+`SecResponseBodyAccess`, `Include`. Other directives, including
+`SecRuleUpdateActionById`, `SecRequestBodyLimit` and `SecResponseBodyLimit`,
+are logged and skipped.
 
 A relative `Include` is tried as given, relative to the working directory, and
 then beside the declaring file, as in ModSecurity v3. A glob with no matches is
@@ -187,8 +190,9 @@ skipped with a warning. Includes may nest up to 100 levels deep, and a file
 that includes itself, directly or through other files, is an error. If a parse
 fails, the parser retains the configuration it held before the call.
 
-**Changed after 0.6.0:** an `Include` of a literal path that does not exist is
-now a load error. It used to be skipped silently.
+**Changed in 0.7.0:** an `Include` of a literal path that does not exist is
+now a load error. It used to be skipped silently. [`CHANGELOG.md`](CHANGELOG.md)
+lists the other changes in 0.7.0.
 
 **Operators:** `@rx`, `@pm`, `@pmf`, `@pmFromFile`, `@contains`, `@beginsWith`,
 `@endsWith`, `@streq`, `@within`, `@eq`, `@ne`, `@gt`, `@ge`, `@lt`, `@le`,
@@ -217,8 +221,12 @@ does not expand entities. XPath is not supported: `XML:/*` and `XML://@*`
 (every `XML:` target in stock CRS) resolve against the flattened body, and
 richer XPath expressions are reported when the rules load.
 
-**Not implemented:** `UNIQUE_ID` and `FILES_COMBINED_SIZE`; rules that target
-only those are inert and reported at load time.
+**Transaction and uploads:** `UNIQUE_ID` is generated for each transaction
+(`Transaction::set_unique_id` replaces it with the application's own request
+ID). `FILES_SIZES` and `FILES_COMBINED_SIZE` are measured in bytes by the
+multipart processor. `REQUEST_BODY` always holds the raw body, whichever
+processor ran, so `ctl:forceRequestBodyVariable` is accepted and has nothing
+left to do.
 
 ## CRS conformance
 
@@ -231,7 +239,7 @@ naming the rule IDs that must, or must not, appear in the log for a request.
 | | |
 |---|---|
 | Corpus | CRS `main` (4.31.0-dev), pinned commit in `.github/workflows/ci.yml` |
-| Passing | **4,947 of 5,184 runnable cases (95.4%)** (`MIN_PASSING`) |
+| Passing | **4,969 of 5,184 runnable cases (95.9%)** (`MIN_PASSING`) |
 
 ```bash
 mkdir -p test-rules
@@ -268,30 +276,53 @@ substitutes for the other.
 | `t:cmdLine` completed ([#31](https://github.com/zentinelproxy/zentinel-modsec/issues/31)) | 4,608 |
 | Later fixes, 0.5.0 (`setvar`/`t:`/`ctl:` accumulate, CRLF rule files) | 4,806 |
 | Every chain link's `setvar` runs, captures fill `TX:0`..`TX:9`, collections iterate in insertion order, 0.6.0 ([#52](https://github.com/zentinelproxy/zentinel-modsec/pull/52), [#55](https://github.com/zentinelproxy/zentinel-modsec/pull/55)) | 4,900 |
+| `t:normalizePathWin` emits forward slashes ([#70](https://github.com/zentinelproxy/zentinel-modsec/pull/70)) | 4,944 |
+| `t:urlDecodeUni` folds full-width ASCII, `t:utf8toUnicode` encodes non-ASCII ([#71](https://github.com/zentinelproxy/zentinel-modsec/pull/71), [#72](https://github.com/zentinelproxy/zentinel-modsec/pull/72)) | 4,947 |
+| `ctl:ruleRemoveByTag`, `ctl:ruleRemoveTargetByTag`, `UNIQUE_ID`, 0.7.0 ([#67](https://github.com/zentinelproxy/zentinel-modsec/pull/67)) | 4,949 |
+| `@detectSQLi` ported from libinjection rather than approximated ([#84](https://github.com/zentinelproxy/zentinel-modsec/issues/84)) | 4,952 |
+| Regex key selections compare keys case-insensitively, as in v3, 0.8.0 ([#83](https://github.com/zentinelproxy/zentinel-modsec/pull/83)) | 4,969 |
 
 Two of those were bypasses: the `+` encoding and the missing `=` each let a
 payload reach the application while the engine inspected nothing.
 
 ## Performance
 
-Measured with criterion in `benches/libmodsec_compare.rs`: both engines run the
-same ruleset through request phases 1 and 2, single thread, on an Apple
-M-series machine. Absolute numbers depend on hardware; the ratios are the
-point.
+Measured with criterion in `benches/libmodsec_compare.rs` on 0.8.0: both
+engines run the same rules and the same requests, single thread, on an Apple
+M4 (16 GB) with libmodsecurity 3.0.16 from Homebrew. Before anything is timed,
+each engine must block the attack inputs and pass the clean ones, so neither
+side can be measuring an empty hot path. Absolute numbers depend on hardware;
+the ratios are the point.
+
+**Full OWASP CRS 4.25.0** (698 rules; connection, headers, body and logging;
+median of three runs):
+
+| Request | zentinel-modsec | libmodsecurity 3 (C++) |
+|---|---|---|
+| `GET` with a query | 106 µs | 345 µs |
+| Form `POST` | 132 µs | 424 µs |
+| JSON `POST` | 146 µs | 446 µs |
+
+**A few rules** (request phases 1 and 2):
 
 | Benchmark | zentinel-modsec | libmodsecurity 3 (C++) |
 |---|---|---|
-| Clean request | 1.34 µs | 5.65 µs |
-| SQLi detection | 1.40 µs | 16.03 µs |
-| Body processing | 1.45 µs | 12.91 µs |
-| Rule parsing (complex) | 2.73 µs | 10.58 µs |
+| Clean request | 0.61 µs | 5.76 µs |
+| SQLi in the query | 1.98 µs | 15.21 µs |
+| SQLi in a form body | 1.93 µs | 12.31 µs |
+| Parsing one complex rule | 10.69 µs | 10.04 µs |
+
+The full CRS is the number to plan with: most of a request's time goes into
+evaluating several hundred rules, which both engines have to do, so the lead
+is about 3x rather than the 6-9x of a small ruleset. Parsing is a one-off cost
+at load and is no faster than libmodsecurity's.
 
 Reproduce with `cargo bench --features libmodsec-compare` (needs
-libmodsecurity installed); `cargo bench` alone runs the engine's own benches.
-An earlier version of this table claimed 10-30x; that benchmark never reached
-the phase-2 detection rule on either engine
-([#15](https://github.com/zentinelproxy/zentinel-modsec/issues/15)). These
-figures are the re-measurement after #15, #17 and #18.
+libmodsecurity installed; set `CRS_BENCH_DIR` to a CRS v4.25.0 checkout for
+the full-CRS group, see `benches/README.md`); `cargo bench` alone runs the
+engine's own benches. An earlier version of this table claimed 10-30x; that
+benchmark never reached the phase-2 detection rule on either engine
+([#15](https://github.com/zentinelproxy/zentinel-modsec/issues/15)).
 
 ## Development
 
@@ -307,6 +338,8 @@ Minimum Rust: 1.94.1 (`rust-version` in `Cargo.toml`).
 
 ## Related
 
+- [`docs/`](docs/): [architecture](docs/architecture.md), [CRS conformance](docs/conformance.md) (running the gate, reading a count change, bumping CRS) and [ModSecurity v3 compatibility](docs/v3-compatibility.md) (known divergences and gaps)
+- [`CHANGELOG.md`](CHANGELOG.md): changes per release, including behavior changes
 - [ZentinelSec agent](https://registry.zentinelproxy.io/zentinelsec/): the Zentinel agent built on this engine
 - [OWASP CRS](https://coreruleset.org)
 - [libmodsecurity](https://github.com/owasp-modsecurity/ModSecurity): the reference C++ implementation
