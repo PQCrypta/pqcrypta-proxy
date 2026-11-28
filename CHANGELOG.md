@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.26.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.25.0...v0.26.0) (2026-11-28)
+
+
+### Features
+
+* **pqc:** the key-exchange policy in every QUIC application's own terms ([02b3533](https://github.com/PQCrypta/pqcrypta-proxy/commit/02b3533461c92d7fc59b744b7209d6c7ffff18da))
+
+
+### Bug Fixes
+
+* **admin:** the public /health says only that the node is up ([02b3533](https://github.com/PQCrypta/pqcrypta-proxy/commit/02b3533461c92d7fc59b744b7209d6c7ffff18da))
+* **route_gate:** a signed request's body is verified whole before any of it is forwarded, on every transport ([02b3533](https://github.com/PQCrypta/pqcrypta-proxy/commit/02b3533461c92d7fc59b744b7209d6c7ffff18da))
+
 ## [0.25.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.24.3...v0.25.0) (2026-11-28)
 
 
