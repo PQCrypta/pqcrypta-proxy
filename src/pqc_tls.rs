@@ -338,6 +338,9 @@ pub struct OpensslTlsSettings {
     /// replay protection, and obliges every connection to be accepted through
     /// `SSL_read_early_data` (`crate::early_data::EarlyOpenssl`).
     pub max_early_data: u32,
+    /// `tls.session_ticket_lifetime_secs`: how long the session ticket keys
+    /// are used before new ones are made ([`ticket_keys`])
+    pub ticket_lifetime_secs: u32,
 }
 
 impl Default for OpensslTlsSettings {
@@ -349,6 +352,7 @@ impl Default for OpensslTlsSettings {
             client_auth: ClientAuth::None,
             client_ca: None,
             max_early_data: 0,
+            ticket_lifetime_secs: TlsConfig::default().session_ticket_lifetime_secs,
         }
     }
 }
@@ -364,6 +368,36 @@ impl OpensslTlsSettings {
             } else {
                 0
             },
+            ticket_lifetime_secs: tls.session_ticket_lifetime_secs,
+        }
+    }
+}
+
+/// The session ticket keys of every OpenSSL context this process builds: a
+/// key name (16 bytes), an HMAC key and an AES-256 key (32 each), as
+/// `SSL_CTX_set_tlsext_ticket_keys` takes them.
+///
+/// One set for the process, not one per context: a context is rebuilt on
+/// every TLS reload (an ECH key rotated, a certificate renewed) and the SNI
+/// contexts with it, and each made its own keys, so a reload ended every
+/// client's resumption. The set is made again once it has been in use for
+/// `lifetime_secs`, at the next context built after that, so a key does not
+/// outlive the tickets it seals by more than the time to the next reload.
+#[cfg(feature = "pqc")]
+fn ticket_keys(lifetime_secs: u32) -> [u8; 80] {
+    use std::sync::Mutex;
+    static KEYS: Mutex<Option<([u8; 80], std::time::Instant)>> = Mutex::new(None);
+    let mut keys = KEYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lifetime = std::time::Duration::from_secs(u64::from(lifetime_secs.max(1)));
+    match *keys {
+        Some((current, made)) if made.elapsed() < lifetime => current,
+        _ => {
+            let mut fresh = [0u8; 80];
+            openssl::rand::rand_bytes(&mut fresh).expect("the OpenSSL random generator");
+            *keys = Some((fresh, std::time::Instant::now()));
+            fresh
         }
     }
 }
@@ -1072,6 +1106,30 @@ pub mod openssl_pqc {
             })
             .map_err(|e| format!("Failed to set the OCSP status callback: {}", e))?;
         let settings = pqc_provider.tls_settings();
+        // The process's session ticket keys (`ticket_keys`), on every context:
+        // a ticket is sealed with the keys of the context a connection began
+        // on, and opened by whichever is current when the client comes back,
+        // which a reload in between has replaced
+        {
+            // long SSL_CTX_ctrl(SSL_CTX *ctx, int cmd, long larg, void *parg);
+            // SSL_CTRL_SET_TLSEXT_TICKET_KEYS, which openssl-sys does not name
+            const SSL_CTRL_SET_TLSEXT_TICKET_KEYS: std::os::raw::c_int = 59;
+            let mut keys = super::ticket_keys(settings.ticket_lifetime_secs);
+            // SAFETY: `builder` owns the live SSL_CTX, and OpenSSL copies the
+            // 80 bytes `keys` holds before the call returns.
+            let ok = unsafe {
+                openssl_sys::SSL_CTX_ctrl(
+                    builder.as_ptr(),
+                    SSL_CTRL_SET_TLSEXT_TICKET_KEYS,
+                    std::os::raw::c_long::try_from(keys.len()).expect("80 bytes"),
+                    keys.as_mut_ptr().cast(),
+                )
+            };
+            keys.fill(0);
+            if ok != 1 {
+                return Err("Failed to set the session ticket keys".to_string());
+            }
+        }
         if settings.max_early_data > 0 {
             // Every context, the SNI ones included: the one a connection ends
             // up on after the servername callback is the one it resumes on.
@@ -1629,6 +1687,20 @@ pub fn verify_pqc_support(config: &PqcConfig) -> Result<PqcStatus, String> {
 
 #[cfg(test)]
 mod tests {
+    /// Every context built takes the process's ticket keys, the same ones
+    /// until they have been in use for the ticket lifetime
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn contexts_share_their_ticket_keys() {
+        let first = super::ticket_keys(3600);
+        assert_eq!(
+            super::ticket_keys(3600),
+            first,
+            "the same keys within their lifetime"
+        );
+        assert_ne!(first, [0u8; 80]);
+    }
+
     use super::*;
 
     #[cfg(feature = "pqc")]
