@@ -234,6 +234,9 @@ impl Default for ImpairmentConfig {
 }
 
 /// Compute the effective impairment intensity for the given elapsed seconds.
+/// The most steps a cascade climbs (and descends) in one cycle.
+const MAX_CASCADE_STEPS: u32 = 1_000;
+
 fn compute_intensity(cfg: &ImpairmentConfig, elapsed_s: f64) -> f64 {
     use std::f64::consts::PI;
     match cfg.pattern {
@@ -272,11 +275,14 @@ fn compute_intensity(cfg: &ImpairmentConfig, elapsed_s: f64) -> f64 {
         }
 
         ImpairmentPattern::Cascade => {
-            let steps = cfg.cascade_steps as f64;
-            let cycle = cfg.cascade_steps * 2;
+            // The steps up and back down; at least one each way whatever
+            // the session asked (parse_impairment_cmd bounds it too)
+            let up = cfg.cascade_steps.clamp(1, MAX_CASCADE_STEPS);
+            let steps = f64::from(up);
+            let cycle = up * 2;
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let step = ((elapsed_s / cfg.cascade_step_s) as u32) % cycle;
-            let normalized = if step < cfg.cascade_steps {
+            let normalized = if step < up {
                 step as f64 / steps
             } else {
                 (cycle - step) as f64 / steps
@@ -311,7 +317,11 @@ fn parse_impairment_cmd(cmd: &Value) -> ImpairmentConfig {
         burst_dur_ms: cmd["burst_dur_ms"].as_f64().unwrap_or(500.0),
         ramp_s: cmd["ramp_s"].as_f64().unwrap_or(10.0),
         cascade_step_s: cmd["cascade_step_s"].as_f64().unwrap_or(2.0),
-        cascade_steps: cmd["cascade_steps"].as_u64().unwrap_or(5) as u32,
+        // A count the session sends: bounded here, so the staircase
+        // always has a step to take and a cycle to take it in
+        cascade_steps: cmd["cascade_steps"].as_u64().map_or(5, |n| {
+            u32::try_from(n.clamp(1, u64::from(MAX_CASCADE_STEPS))).unwrap_or(5)
+        }),
         duration_s,
         started_at: Some(Instant::now()),
     }
@@ -1185,6 +1195,47 @@ fn now_ms() -> f64 {
 
 #[cfg(test)]
 mod tests {
+    /// A cascade's step count is the session's to send: none, a count whose
+    /// cycle overflows, or one past the bound, it is a staircase all the same
+    #[test]
+    fn a_cascade_of_any_step_count_has_a_cycle() {
+        for steps in [
+            0_u64,
+            1,
+            5,
+            1_000,
+            1_001,
+            1 << 31,
+            u64::from(u32::MAX),
+            u64::MAX,
+        ] {
+            let cmd = serde_json::json!({
+                "cmd": "impair",
+                "type": "delay_ms",
+                "pattern": "cascade",
+                "intensity": 100.0,
+                "cascade_steps": steps,
+                "cascade_step_s": 0.5,
+            });
+            let imp = parse_impairment_cmd(&cmd);
+            assert!(
+                (1..=MAX_CASCADE_STEPS).contains(&imp.cascade_steps),
+                "{steps}"
+            );
+            for elapsed in [0.0, 0.7, 3.3, 1e6, f64::MAX] {
+                let v = compute_intensity(&imp, elapsed);
+                assert!(
+                    (0.0..=100.0).contains(&v),
+                    "{steps} steps at {elapsed}s: {v}"
+                );
+            }
+        }
+        // Built directly with no steps (not through the command), still a cycle
+        let mut imp = parse_impairment_cmd(&serde_json::json!({"pattern": "cascade"}));
+        imp.cascade_steps = 0;
+        assert!(compute_intensity(&imp, 1.0).is_finite());
+    }
+
     use super::*;
     use crate::wt_session::WtClosed;
 
