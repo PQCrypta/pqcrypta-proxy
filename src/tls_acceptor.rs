@@ -157,6 +157,18 @@ impl ZeroRttNonceStore {
     }
 }
 
+/// Whether `data` holds a whole ClientHello: one TLS handshake record, whole,
+/// carrying the whole ClientHello message (RFC 8446 section 5.1 lets a
+/// handshake message span records; such a hello is not whole here).
+pub(crate) fn client_hello_is_whole(data: &[u8]) -> bool {
+    if data.len() < 9 || data[0] != 22 || data[5] != 1 {
+        return false;
+    }
+    let record = usize::from(u16::from_be_bytes([data[3], data[4]]));
+    let message = (usize::from(data[6]) << 16) | (usize::from(data[7]) << 8) | usize::from(data[8]);
+    data.len() >= 5 + record && 4 + message <= record
+}
+
 /// The body of extension `ext_type` in a raw ClientHello record.
 ///
 /// `data` holds the record and handshake headers. `None` if the extension is
@@ -347,6 +359,13 @@ impl ZeroRttReplayGuard {
     /// and the handshake goes on without it (RFC 8446 section 8), so a replay
     /// gains nothing and a client is never refused for a full store.
     pub fn accepts_early_data(&self, client_hello: &[u8]) -> bool {
+        // What was not read whole cannot be vouched for: the early_data
+        // extension, or the ticket that identifies a replay, may be in the
+        // part not read. Declined, the handshake goes on without early data.
+        if self.store.is_some() && !client_hello_is_whole(client_hello) {
+            debug!("0-RTT: a ClientHello not read whole; early data declined");
+            return false;
+        }
         match self.seen(client_hello) {
             None | Some(Seen::New) => true,
             Some(Seen::Again) => {
@@ -973,49 +992,46 @@ impl FingerprintingTlsAcceptor {
     ) -> io::Result<Option<FingerprintedTlsStream<ServerTlsStream>>> {
         // Peek at the ClientHello before TLS handshake
         let mut peek_buf = vec![0u8; MAX_CLIENT_HELLO_SIZE];
-        let peek_result = stream.peek(&mut peek_buf).await;
+        // The whole record, as the fingerprinting listeners read it: a single
+        // peek returns what has arrived, and a ClientHello split across
+        // segments (a post-quantum key share is enough) was fingerprinted and
+        // checked for early data on its first part alone
+        let deadline = tokio::time::Instant::now() + self.handshake_timeout;
+        let peek_result = crate::http_listener::peek_client_hello(&stream, &mut peek_buf, deadline)
+            .await
+            .unwrap_or(Ok(0));
         // Save peeked length for use after the match (peek_result is consumed there)
         let peek_len = peek_result.as_ref().map(|n| *n).unwrap_or(0);
 
-        let (fingerprint_result, offered_early_data) = match peek_result {
+        let fingerprint_result = match peek_result {
             Ok(n) if n > 0 => {
                 trace!("Peeked {} bytes of ClientHello from {}", n, remote_addr);
-                let fp = self.fingerprint_extractor.process_client_hello(
+                self.fingerprint_extractor.process_client_hello(
                     &peek_buf[..n],
                     remote_addr.ip(),
                     &self.security_state,
                     &self.fingerprint_config,
-                );
-                // SEC-002: Detect early_data extension only when 0-RTT is enabled.
-                let early = self.zero_rtt_enabled
-                    && Self::client_hello_has_early_data_extension(&peek_buf[..n]);
-                (fp, early)
+                )
             }
             Ok(_) => {
                 debug!("Empty peek from {}", remote_addr);
-                (
-                    FingerprintResult {
-                        allowed: true,
-                        ja3_hash: None,
-                        ja4_hash: None,
-                        classification: None,
-                        client_name: None,
-                    },
-                    false,
-                )
+                FingerprintResult {
+                    allowed: true,
+                    ja3_hash: None,
+                    ja4_hash: None,
+                    classification: None,
+                    client_name: None,
+                }
             }
             Err(e) => {
                 debug!("Failed to peek ClientHello from {}: {}", remote_addr, e);
-                (
-                    FingerprintResult {
-                        allowed: true,
-                        ja3_hash: None,
-                        ja4_hash: None,
-                        classification: None,
-                        client_name: None,
-                    },
-                    false,
-                )
+                FingerprintResult {
+                    allowed: true,
+                    ja3_hash: None,
+                    ja4_hash: None,
+                    classification: None,
+                    client_name: None,
+                }
             }
         };
 
@@ -1033,9 +1049,9 @@ impl FingerprintingTlsAcceptor {
         // under "session", ticket) seen within the window, or one the store is
         // too full to vouch for, has its early data declined and the handshake
         // goes on without it.
+        // The guard decides even when no early_data extension was seen: it
+        // may sit in the part of a ClientHello not read whole
         let early_data_accepted = !self.zero_rtt_enabled
-            || !offered_early_data
-            || peek_len == 0
             || self
                 .zero_rtt_replay
                 .accepts_early_data(&peek_buf[..peek_len]);
@@ -1590,6 +1606,27 @@ mod tests {
         assert_eq!(client_hello_psk_identity(&plain), None);
         // Cut short, the extensions block is not all there: nothing is claimed.
         assert_eq!(client_hello_psk_identity(&ch[..ch.len() - 10]), None);
+    }
+
+    #[test]
+    fn a_client_hello_not_read_whole_has_its_early_data_declined() {
+        let ch = early_hello(4, b"t");
+        assert!(client_hello_is_whole(&ch));
+        for cut in [0, 5, 9, ch.len() / 2, ch.len() - 1] {
+            assert!(!client_hello_is_whole(&ch[..cut]), "cut at {cut}");
+        }
+        for mode in ["strict", "session"] {
+            let guard = ZeroRttReplayGuard::from_config(mode, 60);
+            // The early_data extension is in the part not read
+            assert!(
+                !guard.accepts_early_data(&ch[..ch.len() - 20]),
+                "{mode}: a hello cut short is not vouched for"
+            );
+            assert!(guard.accepts_early_data(&ch), "{mode}: the whole hello is");
+        }
+        // With no replay store nothing is checked, as before
+        let off = ZeroRttReplayGuard::from_config("none", 60);
+        assert!(off.accepts_early_data(&ch[..10]));
     }
 
     #[test]

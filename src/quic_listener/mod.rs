@@ -360,7 +360,10 @@ impl H3ConnHeaders {
         let pqc = handshake.is_post_quantum();
         Self {
             response_headers: std::sync::Arc::new(
-                crate::http_listener::layers::ResponseHeaderSet::from_config(&config.headers),
+                crate::http_listener::layers::ResponseHeaderSet::from_config(
+                    &config.headers,
+                    crate::path_canon::PathCanon::from(&config.server),
+                ),
             ),
             server: Some(config.server.server_header.as_str())
                 .filter(|s| !s.is_empty())
@@ -3288,7 +3291,10 @@ mod response_header_tests {
             cross_origin_embedder_policy: "unsafe-none".into(),
             ..HeadersConfig::default()
         };
-        let set = ResponseHeaderSet::from_config(&config);
+        let set = ResponseHeaderSet::from_config(
+            &config,
+            crate::path_canon::PathCanon::from(&crate::config::ServerConfig::default()),
+        );
         let server = HeaderValue::from_static("pqcrypta-proxy");
         let builder = http::Response::builder()
             .header("cross-origin-embedder-policy", "require-corp")
@@ -3346,7 +3352,10 @@ mod response_header_tests {
     #[test]
     fn a_routes_headers_stand() {
         let config = HeadersConfig::default();
-        let set = ResponseHeaderSet::from_config(&config);
+        let set = ResponseHeaderSet::from_config(
+            &config,
+            crate::path_canon::PathCanon::from(&crate::config::ServerConfig::default()),
+        );
         let mut grafana = route();
         for (k, v) in [
             ("cross-origin-opener-policy", "unsafe-none"),
