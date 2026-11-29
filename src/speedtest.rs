@@ -109,6 +109,14 @@ pub const UPLOAD_TIME_LIMIT: Duration = Duration::from_mins(2);
 /// Maximum framed command size: 64 KB
 const MAX_FRAME_BYTES: usize = 65536;
 
+/// How long a stream's command (its length and its JSON) is given to arrive:
+/// a stream that names no operation holds nothing past it.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The application error code a session the speed test ends (at its idle
+/// time or its longest run) is closed with: 0, no error.
+const SESSION_ENDED: u32 = 0;
+
 /// Chunk size for streaming download data: 256 KB — reduces write syscalls, keeps QUIC buffer full
 const DOWNLOAD_CHUNK: usize = 256 * 1024;
 
@@ -290,6 +298,12 @@ pub async fn handle_speedtest_session<S: WtSession>(
     let idle_deadline = sleep(SESSION_IDLE_TIMEOUT);
     tokio::pin!(idle_deadline);
 
+    // The session's streams are its own: they end with it, whatever ends it,
+    // rather than run on, each holding the connection, once it is over
+    let mut streams = tokio::task::JoinSet::new();
+    // Whether the speed test ended the session, rather than the client
+    let mut ended_here = false;
+
     loop {
         tokio::select! {
             bidi_result = connection.accept_bi() => {
@@ -297,7 +311,7 @@ pub async fn handle_speedtest_session<S: WtSession>(
                 match bidi_result {
                     Ok((send_stream, recv_stream)) => {
                         debug!("📊 Speed test stream accepted from {}", remote_addr);
-                        tokio::spawn(handle_speedtest_stream(
+                        streams.spawn(handle_speedtest_stream(
                             send_stream,
                             recv_stream,
                             Arc::clone(&connection),
@@ -334,12 +348,16 @@ pub async fn handle_speedtest_session<S: WtSession>(
                 }
             }
 
+            // A finished stream is taken off the set as it ends
+            Some(_) = streams.join_next(), if !streams.is_empty() => {}
+
             _ = &mut idle_deadline => {
                 warn!(
                     "⏰ Speed test session idle timeout ({}s no activity): {}",
                     SESSION_IDLE_TIMEOUT.as_secs(),
                     remote_addr
                 );
+                ended_here = true;
                 break;
             }
 
@@ -349,11 +367,18 @@ pub async fn handle_speedtest_session<S: WtSession>(
                     SESSION_MAX_DURATION.as_secs(),
                     remote_addr
                 );
+                ended_here = true;
                 break;
             }
         }
     }
 
+    // Its streams end with it, and a session the speed test ended is closed,
+    // so the client knows and the connection goes
+    streams.abort_all();
+    if ended_here {
+        connection.close(SESSION_ENDED, "speed test session ended");
+    }
     info!("🔚 Speed test session closed: {}", remote_addr);
     Ok(())
 }
@@ -406,7 +431,9 @@ async fn run_speedtest_stream<
     connection: &S,
     remote_addr: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let command = read_framed_json(recv).await?;
+    let command = tokio::time::timeout(COMMAND_TIMEOUT, read_framed_json(recv))
+        .await
+        .map_err(|_| format!("no command within {}s", COMMAND_TIMEOUT.as_secs()))??;
 
     match command.get("op").and_then(|v| v.as_str()) {
         Some("info") => handle_op_info(send).await?,
@@ -1324,4 +1351,127 @@ fn generate_chunk(size: usize) -> Vec<u8> {
         chunk.copy_from_slice(&bytes[..len]);
     }
     data
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::wt_session::WtClosed;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A session that hands out its streams, then waits for ever, or says it
+    /// is closed (`client_closes`)
+    struct Session {
+        streams: parking_lot::Mutex<Vec<(tokio::io::DuplexStream, tokio::io::DuplexStream)>>,
+        client_closes: bool,
+        closed: AtomicBool,
+    }
+
+    impl WtSession for Session {
+        type Send = tokio::io::DuplexStream;
+        type Recv = tokio::io::DuplexStream;
+        async fn accept_bi(&self) -> Result<(Self::Send, Self::Recv), WtClosed> {
+            let next = self.streams.lock().pop();
+            match next {
+                Some(stream) => Ok(stream),
+                None if self.client_closes => Err(WtClosed("the client closed it".into())),
+                None => std::future::pending().await,
+            }
+        }
+        async fn accept_uni(&self) -> Result<Self::Recv, WtClosed> {
+            std::future::pending().await
+        }
+        async fn open_uni(&self) -> Result<Self::Send, WtClosed> {
+            std::future::pending().await
+        }
+        async fn open_bi(&self) -> Result<(Self::Send, Self::Recv), WtClosed> {
+            std::future::pending().await
+        }
+        async fn receive_datagram(&self) -> Result<bytes::Bytes, WtClosed> {
+            std::future::pending().await
+        }
+        fn send_datagram(&self, _payload: &[u8]) -> Result<(), WtClosed> {
+            Ok(())
+        }
+        fn reset(&self, _send: &mut Self::Send, _code: u32) {}
+        fn stop(_recv: &mut Self::Recv, _code: u32) {}
+        fn set_priority(_send: &Self::Send, _priority: i32) {}
+        fn close(&self, _code: u32, _reason: &str) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        fn quic_connection(&self) -> &quinn::Connection {
+            unreachable!("no operation is run")
+        }
+    }
+
+    /// A stream, the server's halves and the client's
+    fn stream() -> (
+        (tokio::io::DuplexStream, tokio::io::DuplexStream),
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+    ) {
+        let (server_send, client_recv) = tokio::io::duplex(1 << 16);
+        let (client_send, server_recv) = tokio::io::duplex(1 << 16);
+        ((server_send, server_recv), client_send, client_recv)
+    }
+
+    /// A stream whose command does not come is answered and let go at the
+    /// command's deadline, and a session the speed test ends is closed
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_stream_is_let_go_and_an_idle_session_closed() {
+        let (server, mut client_send, mut client_recv) = stream();
+        let session = Arc::new(Session {
+            streams: parking_lot::Mutex::new(vec![server]),
+            client_closes: false,
+            closed: AtomicBool::new(false),
+        });
+        // The length of a 64 KiB command, and none of it
+        client_send
+            .write_all(&65_536u32.to_be_bytes())
+            .await
+            .unwrap();
+        let running = tokio::spawn(handle_speedtest_session(
+            Arc::clone(&session),
+            "198.51.100.20:4433".parse().unwrap(),
+        ));
+        let answer = tokio::time::timeout(COMMAND_TIMEOUT * 2, read_framed_json(&mut client_recv))
+            .await
+            .expect("answered by the command's deadline")
+            .expect("a frame");
+        assert_eq!(answer["error"], "internal_error");
+        running.await.unwrap().unwrap();
+        assert!(
+            session.closed.load(Ordering::SeqCst),
+            "closed at its idle time"
+        );
+    }
+
+    /// A session's streams end with it
+    #[tokio::test(start_paused = true)]
+    async fn a_session_s_streams_end_with_it() {
+        let (server, _client_send, _client_recv) = stream();
+        let session = Arc::new(Session {
+            streams: parking_lot::Mutex::new(vec![server]),
+            client_closes: true,
+            closed: AtomicBool::new(false),
+        });
+        handle_speedtest_session(Arc::clone(&session), "198.51.100.21:4433".parse().unwrap())
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if Arc::strong_count(&session) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            Arc::strong_count(&session),
+            1,
+            "no stream holds the session"
+        );
+        assert!(
+            !session.closed.load(Ordering::SeqCst),
+            "the client closed it"
+        );
+    }
 }

@@ -244,11 +244,38 @@ impl Ja3Database {
     }
 }
 
-/// A limiter at `config`'s per-address rate and burst.
-fn rate_limiter_for(config: &RateLimitConfig) -> IpRateLimiter {
-    let rps = NonZeroU32::new(config.requests_per_second.max(1)).unwrap_or(NonZeroU32::MIN);
-    let burst = NonZeroU32::new(config.burst_size.max(1)).unwrap_or(NonZeroU32::MIN);
-    RateLimiter::direct(Quota::per_second(rps).allow_burst(burst))
+/// The rate an address's requests are held to.
+///
+/// `[rate_limiting]`'s, or a route's `security.rate_limit_override`. A bucket
+/// is kept for each address
+/// and rate, so a route with its own rate is limited at that rate, and a
+/// reload that changes a rate starts buckets at the new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RateQuota {
+    per_second: u32,
+    burst: u32,
+}
+
+impl RateQuota {
+    pub fn of(config: &RateLimitConfig) -> Self {
+        Self {
+            per_second: config.requests_per_second.max(1),
+            burst: config.burst_size.max(1),
+        }
+    }
+
+    fn limiter(self) -> IpRateLimiter {
+        let rps = NonZeroU32::new(self.per_second).unwrap_or(NonZeroU32::MIN);
+        let burst = NonZeroU32::new(self.burst).unwrap_or(NonZeroU32::MIN);
+        RateLimiter::direct(Quota::per_second(rps).allow_burst(burst))
+    }
+
+    /// How long a bucket at this rate goes unused before it is full again,
+    /// so dropping it loses nothing: the burst at the rate, and a second.
+    fn idle(self) -> Duration {
+        let refill = u64::from(self.burst).div_ceil(u64::from(self.per_second));
+        Duration::from_secs(refill.clamp(1, 3600) + 1)
+    }
 }
 
 /// Security state shared across all requests
@@ -258,23 +285,16 @@ pub struct SecurityState {
     /// Tuple: (limiter, last_access_time).  The timestamp is updated on every
     /// call to get_ip_rate_limiter so that least-recently-used entries are
     /// evicted first when the map exceeds MAX_TRACKED_IPS.
-    pub ip_rate_limiters: Arc<
-        DashMap<
-            IpAddr,
-            (
-                Arc<RateLimiter<NotKeyed, InMemoryState, DefaultClock>>,
-                Instant,
-            ),
-        >,
-    >,
+    pub ip_rate_limiters: Arc<DashMap<(IpAddr, RateQuota), (Arc<IpRateLimiter>, Instant)>>,
     /// Per-IP connection counters
     pub ip_connections: Arc<DashMap<IpAddr, u32>>,
     /// Where `ip_rate_limiters` is full of live limiters: one limiter per
     /// client network (an IPv6 /64), so addresses that did not fit are still
     /// limited and a network moving through its addresses gains nothing, and
     /// past that one for every address left over
-    overflow_limiters: Arc<DashMap<IpAddr, (Arc<IpRateLimiter>, Instant)>>,
-    overflow_limiter: Arc<IpRateLimiter>,
+    overflow_limiters: Arc<DashMap<(IpAddr, RateQuota), (Arc<IpRateLimiter>, Instant)>>,
+    /// Past both tables: one bucket for each rate the configuration names
+    overflow_limiter: Arc<DashMap<RateQuota, Arc<IpRateLimiter>>>,
     /// The per-address tables' ceilings
     ceilings: Arc<Ceilings>,
     /// Blocked IPs with expiration time
@@ -1021,7 +1041,7 @@ impl SecurityState {
             ip_rate_limiters: Arc::new(DashMap::new()),
             ip_connections: Arc::new(DashMap::new()),
             overflow_limiters: Arc::new(DashMap::new()),
-            overflow_limiter: Arc::new(rate_limiter_for(&config.rate_limiting)),
+            overflow_limiter: Arc::new(DashMap::new()),
             ceilings: Arc::new(Ceilings {
                 rate_limiters: crate::bounded::Ceiling::new(MAX_TRACKED_IPS, FULL_SWEEP_GAP),
                 overflow_limiters: crate::bounded::Ceiling::new(MAX_TRACKED_IPS, FULL_SWEEP_GAP),
@@ -1235,6 +1255,7 @@ impl SecurityState {
         let previous = self.route_index.load_full();
         *self.config.write() = config.security.clone();
         *self.rate_config.write() = config.rate_limiting.clone();
+        self.keep_configured_rates(config);
         *self.circuit_breaker_config.write() = config.circuit_breaker.clone();
         self.route_index.store(Arc::new(config.clone()));
         self.alt_svc_header.store(Arc::new(refusal_alt_svc(config)));
@@ -1435,31 +1456,37 @@ impl SecurityState {
     ///
     /// AUD-07: The last-access timestamp is updated on every call so that the
     /// cleanup task can perform LRU eviction rather than arbitrary eviction.
+    /// The bucket for `ip` at `[rate_limiting]`'s rate.
     pub fn get_ip_rate_limiter(&self, ip: IpAddr) -> Arc<IpRateLimiter> {
-        if let Some(mut entry) = self.ip_rate_limiters.get_mut(&ip) {
+        let quota = RateQuota::of(&self.rate_config.read());
+        self.rate_limiter_at(ip, quota)
+    }
+
+    /// The bucket for `ip` at `quota`.
+    pub fn rate_limiter_at(&self, ip: IpAddr, quota: RateQuota) -> Arc<IpRateLimiter> {
+        if let Some(mut entry) = self.ip_rate_limiters.get_mut(&(ip, quota)) {
             // Update last-access time for LRU eviction
             entry.1 = Instant::now();
             return entry.0.clone();
         }
-        let idle = self.limiter_idle();
         if self
             .ceilings
             .rate_limiters
             .admits(self.ip_rate_limiters.len(), || {
                 self.ip_rate_limiters
-                    .retain(|_, (_, used)| used.elapsed() < idle);
+                    .retain(|(_, q), (_, used)| used.elapsed() < q.idle());
                 self.ip_rate_limiters.len()
             })
         {
             return self
                 .ip_rate_limiters
-                .entry(ip)
-                .or_insert_with(|| (Arc::new(self.new_ip_rate_limiter()), Instant::now()))
+                .entry((ip, quota))
+                .or_insert_with(|| (Arc::new(quota.limiter()), Instant::now()))
                 .0
                 .clone();
         }
         // The table is full of live limiters: the address's network's
-        let network = crate::conn_limits::client_network(ip);
+        let network = (crate::conn_limits::client_network(ip), quota);
         if let Some(mut entry) = self.overflow_limiters.get_mut(&network) {
             entry.1 = Instant::now();
             return entry.0.clone();
@@ -1469,33 +1496,39 @@ impl SecurityState {
             .overflow_limiters
             .admits(self.overflow_limiters.len(), || {
                 self.overflow_limiters
-                    .retain(|_, (_, used)| used.elapsed() < idle);
+                    .retain(|(_, q), (_, used)| used.elapsed() < q.idle());
                 self.overflow_limiters.len()
             })
         {
             return self
                 .overflow_limiters
                 .entry(network)
-                .or_insert_with(|| (Arc::new(self.new_ip_rate_limiter()), Instant::now()))
+                .or_insert_with(|| (Arc::new(quota.limiter()), Instant::now()))
                 .0
                 .clone();
         }
-        Arc::clone(&self.overflow_limiter)
+        Arc::clone(
+            &self
+                .overflow_limiter
+                .entry(quota)
+                .or_insert_with(|| Arc::new(quota.limiter())),
+        )
     }
 
-    /// A limiter at the configured per-address rate.
-    fn new_ip_rate_limiter(&self) -> IpRateLimiter {
-        rate_limiter_for(&self.rate_config.read())
-    }
-
-    /// How long a limiter goes unused before its bucket is full again, so
-    /// dropping it loses nothing: the burst at the configured rate, and a
-    /// second.
-    fn limiter_idle(&self) -> Duration {
-        let c = self.rate_config.read();
-        let refill =
-            u64::from(c.burst_size.max(1)).div_ceil(u64::from(c.requests_per_second.max(1)));
-        Duration::from_secs(refill.clamp(1, 3600) + 1)
+    /// Only the buckets at a rate the configuration names: those at a rate
+    /// a reload replaced are dropped, not left to count at it
+    fn keep_configured_rates(&self, config: &ProxyConfig) {
+        let mut rates = std::collections::HashSet::from([RateQuota::of(&config.rate_limiting)]);
+        rates.extend(
+            config
+                .routes
+                .iter()
+                .filter_map(|r| r.security.as_ref()?.rate_limit_override.as_ref())
+                .map(RateQuota::of),
+        );
+        self.ip_rate_limiters.retain(|(_, q), _| rates.contains(q));
+        self.overflow_limiters.retain(|(_, q), _| rates.contains(q));
+        self.overflow_limiter.retain(|q, _| rates.contains(q));
     }
 
     /// The request counter for `ip`, made where the table has room: a table
@@ -1547,6 +1580,20 @@ impl SecurityState {
     }
 
     /// Check if an IP is blocked (single-IP list or CIDR range).
+    /// Whether a request that arrives inside an established session (a
+    /// WebTransport stream or datagram) may go on: its address not blocked,
+    /// and within the address's request rate when the rate limit is on, as
+    /// a request over TCP or HTTP/3 is. A session opened before a block does
+    /// not outlive it. A `pentest_bypass_ips` address is not rate-limited.
+    pub fn admits_session_request(&self, ip: IpAddr) -> bool {
+        if self.is_blocked(&ip).is_some() {
+            return false;
+        }
+        let exempt = crate::config::ip_list_contains(&self.config.read().pentest_bypass_ips, &ip);
+        let limited = self.rate_config.read().enabled && !exempt;
+        !(limited && self.get_ip_rate_limiter(ip).check().is_err())
+    }
+
     pub fn is_blocked(&self, ip: &IpAddr) -> Option<BlockedIpInfo> {
         // 1. Single-IP block list
         if let Some(info) = self.blocked_ips.get(ip) {
@@ -1614,8 +1661,14 @@ impl SecurityState {
             return Ok(Some(slot));
         }
         drop(slot);
-        let crawler =
-            self.crawler_verifier.load_full().classify(ip, user_agent) == CrawlerVerdict::Verified;
+        // A crawler verified, one whose verification is still running, or an
+        // address a crawler operator publishes (its renderers), as the other
+        // automatic blocks exempt them: a crawler's first burst is not abuse
+        let verifier = self.crawler_verifier.load_full();
+        let crawler = matches!(
+            verifier.classify(ip, user_agent),
+            CrawlerVerdict::Verified | CrawlerVerdict::Pending
+        ) || verifier.verified_address(ip);
         if !crawler {
             self.block_ip(
                 ip,
@@ -1720,7 +1773,7 @@ impl SecurityState {
     /// addresses, once they have measured the controls.
     pub fn forget(&self, ip: IpAddr) {
         self.blocked_ips.remove(&ip);
-        self.ip_rate_limiters.remove(&ip);
+        self.ip_rate_limiters.retain(|(at, _), _| *at != ip);
         self.ip_connections.remove(&ip);
         self.request_counts.remove(&ip);
         self.connection_rates.remove(&ip);
@@ -2471,12 +2524,13 @@ impl SecurityState {
         }
 
         // 4. Rate limits — per-route override where the route names one.
-        let (rate_enabled, rate_rps, conn_rate_enabled, conn_rate_per_sec) = {
+        let (rate_enabled, rate_rps, rate_quota, conn_rate_enabled, conn_rate_per_sec) = {
             let rc = self.rate_config.read();
             let over = policy.rate_limit_override.as_ref();
             (
                 over.map_or(rc.enabled, |o| o.enabled),
                 over.map_or(rc.requests_per_second, |o| o.requests_per_second),
+                RateQuota::of(over.unwrap_or(&rc)),
                 over.map_or(rc.connection_rate_limit, |o| o.connection_rate_limit),
                 over.map_or(rc.connections_per_second, |o| o.connections_per_second),
             )
@@ -2518,7 +2572,7 @@ impl SecurityState {
                 });
             }
 
-            if rate_enabled && self.get_ip_rate_limiter(ip).check().is_err() {
+            if rate_enabled && self.rate_limiter_at(ip, rate_quota).check().is_err() {
                 warn!("Rate limit exceeded for {}", ip);
                 if let Some(mut counter) = self.request_counter(ip) {
                     counter.suspicious_patterns += 1;
@@ -2863,9 +2917,8 @@ impl SecurityState {
         }
 
         // Overflow limiters whose buckets have refilled
-        let idle = self.limiter_idle();
         self.overflow_limiters
-            .retain(|_, (_, used)| used.elapsed() < idle);
+            .retain(|(_, q), (_, used)| used.elapsed() < q.idle());
 
         // Connection-rate windows last one second; an older one would be reset
         // on its next use, so dropping it loses nothing. Nothing pruned this
@@ -2911,8 +2964,8 @@ impl SecurityState {
             // Sort oldest last-access time first (least-recently-used first)
             entries.sort_by_key(|(_, last_access)| *last_access);
             let to_remove = rate_limiter_count.saturating_sub(MAX_TRACKED_IPS);
-            for (ip, _) in entries.into_iter().take(to_remove) {
-                self.ip_rate_limiters.remove(&ip);
+            for (key, _) in entries.into_iter().take(to_remove) {
+                self.ip_rate_limiters.remove(&key);
             }
         }
 
@@ -3442,24 +3495,32 @@ pub async fn security_middleware(
             // The whole body is read (to its declared length, within
             // max_request_size) and the whole of it is what the WAF is given
             // and what the backend receives.
-            let collected_bytes = match read_body(body, max_request_size, &mut body_memory).await {
-                Ok(collected) => collected,
-                Err(BodyRefusal::TooLarge) => {
-                    warn!(
-                        "Request too large from {}: over {} bytes",
-                        ip, max_request_size
-                    );
-                    return payload_too_large_response(max_request_size, alt_svc);
-                }
-                Err(BodyRefusal::NoMemory) => {
-                    warn!("Request body from {} refused: body memory budget spent", ip);
-                    return body_memory_exhausted_response(alt_svc);
-                }
-                Err(BodyRefusal::Incomplete) => {
-                    debug!("Request body from {} ended before its declared length", ip);
-                    return incomplete_body_response(alt_svc);
-                }
-            };
+            // Its own statement: the configuration's guard is not held across
+            // the read
+            let pace = crate::body_pace::BodyPace::starting_now(&security.config.read());
+            let collected_bytes =
+                match read_body(body, max_request_size, &mut body_memory, pace).await {
+                    Ok(collected) => collected,
+                    Err(BodyRefusal::TooLarge) => {
+                        warn!(
+                            "Request too large from {}: over {} bytes",
+                            ip, max_request_size
+                        );
+                        return payload_too_large_response(max_request_size, alt_svc);
+                    }
+                    Err(BodyRefusal::NoMemory) => {
+                        warn!("Request body from {} refused: body memory budget spent", ip);
+                        return body_memory_exhausted_response(alt_svc);
+                    }
+                    Err(BodyRefusal::Incomplete) => {
+                        debug!("Request body from {} ended before its declared length", ip);
+                        return incomplete_body_response(alt_svc);
+                    }
+                    Err(BodyRefusal::TooSlow) => {
+                        debug!("Request body from {} fell behind its pace", ip);
+                        return body_too_slow_response(alt_svc);
+                    }
+                };
             let collected_bytes = match forwardable_body(
                 &waf,
                 &mut parts,
@@ -3500,7 +3561,11 @@ pub async fn security_middleware(
     } else if is_chunked || !has_content_length {
         // Slow path: buffer the body and enforce the limit on actual bytes.
         let (mut parts, body) = request.into_parts();
-        let collected_bytes = match read_body(body, max_request_size, &mut body_memory).await {
+        // Its own statement: the configuration's guard is not held across
+        // the read
+        let pace = crate::body_pace::BodyPace::starting_now(&security.config.read());
+        let collected_bytes = match read_body(body, max_request_size, &mut body_memory, pace).await
+        {
             Ok(collected) => collected,
             Err(BodyRefusal::TooLarge) => {
                 warn!(
@@ -3516,6 +3581,10 @@ pub async fn security_middleware(
             Err(BodyRefusal::Incomplete) => {
                 debug!("Request body from {} ended before its end", ip);
                 return incomplete_body_response(alt_svc);
+            }
+            Err(BodyRefusal::TooSlow) => {
+                debug!("Request body from {} fell behind its pace", ip);
+                return body_too_slow_response(alt_svc);
             }
         };
 
@@ -3855,6 +3924,21 @@ fn incomplete_body_response(alt_svc: &str) -> Response {
     response
 }
 
+/// The answer to a request whose body fell behind the pace a body must keep
+/// (`security.body_timeout_secs`, `body_min_rate`): what it held is let go.
+fn body_too_slow_response(alt_svc: &str) -> Response {
+    let mut response = (
+        StatusCode::REQUEST_TIMEOUT,
+        "The request body did not arrive in time",
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+    add_alt_svc(&mut response, alt_svc);
+    response
+}
+
 /// How reading a request body into memory ended short of the whole body.
 enum BodyRefusal {
     /// More than `security.max_request_size`
@@ -3863,19 +3947,27 @@ enum BodyRefusal {
     NoMemory,
     /// The body stopped arriving before its end
     Incomplete,
+    /// The body fell behind its pace (crate::body_pace)
+    TooSlow,
 }
 
 /// Read a request body whole, to at most `max` bytes, counting it against
-/// the process's budget for request bodies as it arrives.
+/// the process's budget for request bodies as it arrives, and at the pace a
+/// body must keep (crate::body_pace).
 async fn read_body(
     body: Body,
     max: usize,
     reservation: &mut crate::body_budget::Reservation,
+    pace: crate::body_pace::BodyPace,
 ) -> Result<Vec<u8>, BodyRefusal> {
     use futures_util::StreamExt;
     let mut collected: Vec<u8> = Vec::new();
     let mut frames = body.into_data_stream();
-    while let Some(chunk) = frames.next().await {
+    while let Some(chunk) = pace
+        .next(collected.len(), frames.next())
+        .await
+        .map_err(|_| BodyRefusal::TooSlow)?
+    {
         let chunk = chunk.map_err(|_| BodyRefusal::Incomplete)?;
         if collected.len() + chunk.len() > max {
             return Err(BodyRefusal::TooLarge);
@@ -3888,25 +3980,21 @@ async fn read_body(
     Ok(collected)
 }
 
-/// A signed route's body, read whole and held to the digests its signature
-/// covered before any of it is forwarded, as over HTTP/3
-/// (quic_listener/request.rs): the backend has a signed request's body
-/// verified and whole, or none of it. Read as every buffered body is, within
-/// `security.max_request_size` and the process's budget for request bodies,
-/// held by `reservation` while the request lasts; `Err` is the response that
-/// refuses it: 400 for a body that is not the one signed, and the answers the
-/// security layer gives a body too large (413), past the budget (503) or cut
-/// short (400).
-pub(crate) async fn signed_body(
+/// A request body read whole, as every buffered body is: within
+/// `security.max_request_size`, the process's budget for request bodies (held
+/// by `reservation` while it lasts) and the pace a body keeps. `Err` is the
+/// response that refuses it, the security layer's answers to a body too
+/// large (413), past the budget (503), cut short (400) or too slow (408).
+pub(crate) async fn whole_body(
     security: &SecurityState,
     body: Body,
-    digests: &crate::route_gate::BodyDigests,
     reservation: &mut crate::body_budget::Reservation,
 ) -> Result<Vec<u8>, Box<Response>> {
     let alt_svc_value = security.alt_svc_header.load_full();
     let alt_svc: &str = alt_svc_value.as_str();
     let max = security.config.read().max_request_size;
-    let body = match read_body(body, max, reservation).await {
+    let pace = crate::body_pace::BodyPace::starting_now(&security.config.read());
+    let body = match read_body(body, max, reservation, pace).await {
         Ok(body) => body,
         Err(BodyRefusal::TooLarge) => {
             return Err(Box::new(payload_too_large_response(max, alt_svc)))
@@ -3915,8 +4003,27 @@ pub(crate) async fn signed_body(
             return Err(Box::new(body_memory_exhausted_response(alt_svc)))
         }
         Err(BodyRefusal::Incomplete) => return Err(Box::new(incomplete_body_response(alt_svc))),
+        Err(BodyRefusal::TooSlow) => return Err(Box::new(body_too_slow_response(alt_svc))),
     };
+    Ok(body)
+}
+
+/// A signed route's body, read whole ([`whole_body`]) and held to the
+/// digests its signature covered before any of it is forwarded, as over
+/// HTTP/3 (quic_listener/request.rs): the backend has a signed request's
+/// body verified and whole, or none of it. `Err` is the response that
+/// refuses it: 400 for a body that is not the one signed, and
+/// [`whole_body`]'s.
+pub(crate) async fn signed_body(
+    security: &SecurityState,
+    body: Body,
+    digests: &crate::route_gate::BodyDigests,
+    reservation: &mut crate::body_budget::Reservation,
+) -> Result<Vec<u8>, Box<Response>> {
+    let body = whole_body(security, body, reservation).await?;
     if !digests.matches(&body) {
+        let alt_svc_value = security.alt_svc_header.load_full();
+        let alt_svc: &str = alt_svc_value.as_str();
         warn!("A signed request's body does not match its Content-Digest: not forwarded");
         let mut response = (
             StatusCode::BAD_REQUEST,
@@ -3944,10 +4051,8 @@ fn forwardable_body(
     if !waf.decodes_bodies() {
         return Ok(body);
     }
-    let coding = parts
-        .headers
-        .get(hyper::header::CONTENT_ENCODING)
-        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+    // Every Content-Encoding line: a coding in a second line is a coding
+    let coding = crate::request_encoding::content_encoding(&parts.headers);
     // Decoded within the body budget (request_encoding.rs); the encoded
     // body's share is given back once it is replaced.
     match crate::request_encoding::decode(coding.as_deref(), &body, limit, reservation) {
@@ -4375,6 +4480,40 @@ fn parse_address_list(body: &str) -> std::collections::HashSet<IpAddr> {
 
 #[cfg(test)]
 mod tests {
+    /// A body that sends a part and stops is let go at its allowance
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_stops_arriving_falls_behind_its_pace() {
+        use futures_util::StreamExt;
+        let stalls = futures_util::stream::once(async {
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"part of a body"))
+        })
+        .chain(futures_util::stream::pending());
+        let config = SecurityConfig {
+            body_timeout_secs: 2,
+            body_min_rate: 500,
+            ..SecurityConfig::default()
+        };
+        let mut reservation = crate::body_budget::Reservation::new();
+        let read = read_body(
+            Body::from_stream(stalls),
+            1 << 20,
+            &mut reservation,
+            crate::body_pace::BodyPace::starting_now(&config),
+        )
+        .await;
+        assert!(matches!(read, Err(BodyRefusal::TooSlow)));
+        // A whole body in time is read whole
+        let mut reservation = crate::body_budget::Reservation::new();
+        let read = read_body(
+            Body::from("all of it"),
+            1 << 20,
+            &mut reservation,
+            crate::body_pace::BodyPace::starting_now(&config),
+        )
+        .await;
+        assert!(matches!(read, Ok(ref b) if b == b"all of it"));
+    }
+
     use super::*;
 
     /// A route documented for scripts admits curl without a key; one that
@@ -4581,6 +4720,59 @@ mod tests {
         config.rate_limiting.connection_rate_limit = true;
         config.rate_limiting.connections_per_second = 50;
         (SecurityState::new(&config), "203.0.113.9".parse().unwrap())
+    }
+
+    /// A route's own rate is the rate its requests are held to, in a bucket
+    /// of their own; a reload that changes a rate drops the buckets at the old
+    #[tokio::test]
+    async fn a_route_with_its_own_rate_is_held_to_it() {
+        let (security, ip) = production_rate_limits();
+        let headers = HeaderMap::new();
+        let view = SecurityRequestView {
+            ip,
+            peer_port: Some(55064),
+            method: "POST",
+            path: "/login",
+            query: "",
+            headers: &headers,
+            body: None,
+            version: None,
+            authority: None,
+        };
+        let strict = RequestPolicy {
+            rate_limit_override: Some(RateLimitConfig {
+                enabled: true,
+                requests_per_second: 1,
+                burst_size: 3,
+                connection_rate_limit: false,
+                ..RateLimitConfig::default()
+            }),
+            ..RequestPolicy::default()
+        };
+        let allowed = (0..10)
+            .filter(|_| matches!(security.evaluate(&view, &strict), SecurityDecision::Allow))
+            .count();
+        assert_eq!(allowed, 3, "the route's burst, not the global 300");
+        // The rest of the site keeps its own budget
+        assert!(matches!(
+            security.evaluate(&view, &RequestPolicy::default()),
+            SecurityDecision::Allow
+        ));
+
+        // A reload to another global rate drops the buckets at the old one
+        let global = RateQuota::of(&security.rate_config.read());
+        assert!(security.ip_rate_limiters.contains_key(&(ip, global)));
+        let mut reloaded = ProxyConfig::default();
+        reloaded.rate_limiting.enabled = true;
+        reloaded.rate_limiting.requests_per_second = 20;
+        reloaded.rate_limiting.burst_size = 40;
+        security.apply_reloaded_config(&reloaded);
+        assert!(!security.ip_rate_limiters.contains_key(&(ip, global)));
+        assert_eq!(
+            security.ip_rate_limiters.len(),
+            0,
+            "the route's rate is no longer configured either"
+        );
     }
 
     /// 2026-10-03: a visitor's first load of /encryption/ over one HTTP/3
@@ -5623,10 +5815,11 @@ mod decision_rendering_tests {
         };
         let mut memory = crate::body_budget::Reservation::new();
 
-        let whole = read_body(pieces(vec![Ok("abc"), Ok("def")]), 6, &mut memory).await;
+        let pace = || crate::body_pace::BodyPace::starting_now(&SecurityConfig::default());
+        let whole = read_body(pieces(vec![Ok("abc"), Ok("def")]), 6, &mut memory, pace()).await;
         assert_eq!(whole.ok().as_deref(), Some(b"abcdef".as_slice()));
 
-        let large = read_body(pieces(vec![Ok("abc"), Ok("defg")]), 6, &mut memory).await;
+        let large = read_body(pieces(vec![Ok("abc"), Ok("defg")]), 6, &mut memory, pace()).await;
         assert!(matches!(large, Err(BodyRefusal::TooLarge)));
 
         let cut = read_body(
@@ -5636,6 +5829,7 @@ mod decision_rendering_tests {
             ]),
             64,
             &mut memory,
+            pace(),
         )
         .await;
         assert!(matches!(cut, Err(BodyRefusal::Incomplete)));

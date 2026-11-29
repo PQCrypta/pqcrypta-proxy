@@ -38,6 +38,13 @@ pub fn reloads() -> tokio::sync::watch::Receiver<u64> {
     TLS_RELOADS.subscribe()
 }
 
+/// How many TLS reloads there have been: what a holder of TLS material read
+/// from files (a backend's pinned certificate, its client certificate)
+/// compares to know whether to read them again.
+pub fn reload_count() -> u64 {
+    *TLS_RELOADS.borrow()
+}
+
 /// Tell the TCP listeners the TLS material has reloaded.
 pub(crate) fn note_reload() {
     TLS_RELOADS.send_modify(|n| *n = n.wrapping_add(1));

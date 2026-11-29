@@ -127,7 +127,7 @@ impl<T: AsyncWrite + Unpin> Write for SyncIo<'_, '_, T> {
 /// A server TLS stream over rustls that serves early data before the
 /// handshake completes.
 pub struct EarlyRustls<IO> {
-    io: IO,
+    pub(crate) io: IO,
     conn: rustls::ServerConnection,
     done: HandshakeDone,
     /// The transport has reported end of stream.
@@ -403,7 +403,7 @@ mod openssl_driver {
     /// A server TLS stream over OpenSSL that serves early data before the
     /// handshake completes.
     pub struct EarlyOpenssl<S> {
-        inner: SslStream<S>,
+        pub(crate) inner: SslStream<S>,
         phase: Phase,
         done: HandshakeDone,
         /// Early data read while accepting, served before any more is read.

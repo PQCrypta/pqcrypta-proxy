@@ -64,9 +64,21 @@ impl Refusal {
     }
 }
 
+/// Every `Content-Encoding` field line of `headers`, as the one list they
+/// make (RFC 9110 section 5.3: a field sent as several lines is their
+/// values joined with commas). None when the request has none.
+pub fn content_encoding(headers: &http::HeaderMap) -> Option<String> {
+    let lines: Vec<String> = headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(", "))
+}
+
 /// The codings a `Content-Encoding` value lists, in the order they were
 /// applied; none for an absent, empty or `identity` value.
-fn codings(content_encoding: &str) -> Vec<String> {
+pub(crate) fn codings(content_encoding: &str) -> Vec<String> {
     content_encoding
         .split(',')
         .map(|c| c.trim().to_ascii_lowercase())

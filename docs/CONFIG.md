@@ -757,6 +757,8 @@ ML-inspired anomaly detection that learns normal traffic patterns.
 |--------|------|---------|-------------|
 | `max_request_size` | usize | `10485760` | Maximum request body size in bytes (10MB) |
 | `max_buffered_body_bytes` | usize | `0` | The memory all request bodies together may occupy while the proxy holds them, on every transport; a request whose body would take the process past it is answered 503 with `Retry-After`. `0` = four bodies of `max_request_size`, and at least 256 MiB |
+| `body_timeout_secs` | u64 | `20` | How long a request body may take to arrive before it has earned more: the allowance it starts with, extended one second for every `body_min_rate` bytes received (as Apache's mod_reqtimeout `body=20,MinRate=500`). A body that falls behind is answered 408 and what it held is let go, on TCP and HTTP/3. `0` = no limit |
+| `body_min_rate` | u64 | `500` | The rate, in bytes a second, that earns a request body more time (`body_timeout_secs`) |
 | `max_header_size` | usize | `65536` | Maximum header size in bytes (64KB) |
 | `connection_timeout_secs` | u64 | `30` | Connection timeout in seconds |
 | `dos_protection` | bool | `true` | Enable DoS protection |

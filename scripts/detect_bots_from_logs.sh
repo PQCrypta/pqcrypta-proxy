@@ -206,14 +206,22 @@ BEGIN { FS = "\"" }
     if (status < 400) next;
 
     ua = (NF >= 6) ? $6 : "";
+    # The Host the proxy wrote: at its place at the end of the line, before
+    # time=. The logger writes a quote inside a field as \x22, so the fields
+    # before it are read as fields.
     host = "";
-    if (match($0, /host="[^"]*"/)) host = substr($0, RSTART + 6, RLENGTH - 7);
+    if (match($0, / host="[^"]*" time=[0-9]+ms/)) {
+        host = substr($0, RSTART + 7);
+        host = substr(host, 1, index(host, "\"") - 1);
+    }
 
-    # Escape for COPY text format
-    gsub(/\\/, "\\\\", path); gsub(/\\/, "\\\\", qs); gsub(/\\/, "\\\\", ua);
+    # Cut to length first, then escaped for COPY text format, so a cut never
+    # falls inside an escape
+    path = substr(path, 1, 500); qs = substr(qs, 1, 500); ua = substr(ua, 1, 500); host = substr(host, 1, 255);
+    gsub(/\\/, "\\\\", path); gsub(/\\/, "\\\\", qs); gsub(/\\/, "\\\\", ua); gsub(/\\/, "\\\\", host);
     gsub(/\t/, " ", path); gsub(/\t/, " ", qs); gsub(/\t/, " ", ua); gsub(/\t/, " ", host);
 
-    print ip "\t" method "\t" substr(path, 1, 500) "\t" substr(qs, 1, 500) "\t" substr(ua, 1, 500) "\t" host;
+    print ip "\t" method "\t" path "\t" qs "\t" ua "\t" host;
 }' "${TEMP_DIR}/new_lines.txt" > "${TEMP_DIR}/all_probes.tsv" 2>/dev/null || true
 
 # Our own servers' requests are neither probes nor suspicious, and a honeypot
@@ -440,8 +448,10 @@ sanitize_path() {
 
 if [ "${SUSPICIOUS_COUNT}" -gt 0 ]; then
     # Extract unique IPs with counts
+    # IPv4 and IPv6 sources alike: an IPv4-only filter let every IPv6 scanner
+    # through
     cut -f1 "${TEMP_DIR}/suspicious.txt" | \
-        grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | \
+        grep -E '^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|[0-9a-fA-F:]*:[0-9a-fA-F:.]+)$' | \
         sort | uniq -c | sort -rn > "${TEMP_DIR}/ip_counts.txt"
 
     # Process each IP

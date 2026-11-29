@@ -162,6 +162,26 @@ fn group(name: &str) -> Option<&'static dyn SupportedKxGroup> {
     Some(kem)
 }
 
+/// The provider's name for `group`, where it is one of its
+/// key-encapsulation groups (rustls knows it only as `Unknown(id)`).
+pub fn kem_name(group: NamedGroup) -> Option<&'static str> {
+    match group {
+        NamedGroup::Unknown(id) => provider_groups()
+            .iter()
+            .find(|g| g.kem && g.id == id)
+            .map(|g| g.name.as_str()),
+        _ => None,
+    }
+}
+
+/// Whether `name` is one of the providers' key-encapsulation groups, as
+/// OpenSSL names the group a handshake negotiated.
+pub fn is_kem_named(name: &str) -> bool {
+    provider_groups()
+        .iter()
+        .any(|g| g.kem && g.name.eq_ignore_ascii_case(name))
+}
+
 /// Whether `group` is one of these groups.
 pub fn is_provider_group(group: NamedGroup) -> bool {
     matches!(group, NamedGroup::Unknown(id) if provider_groups().iter().any(|g| g.kem && g.id == id))

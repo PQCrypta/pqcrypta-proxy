@@ -165,7 +165,10 @@ for entry in $REMOTE_NODES; do
         continue
     fi
     list=$(mktemp)
-    addr=$(getent ahostsv4 "$name" | awk 'NR == 1 { print $1 }')
+    # A name that does not resolve leaves no address, which the check below
+    # reports for this node: under pipefail getent's failure ended the whole
+    # run, and every node after this one went unrotated and unpublished
+    addr=$(getent ahostsv4 "$name" | awk 'NR == 1 { print $1 }') || addr=""
     if ssh -o BatchMode=yes -o ConnectTimeout=15 "$node" cat /etc/pqcrypta/ech-configs/ech-config-list.bin > "$list" \
         && [[ -n "$addr" ]] \
         && "$CHECK" "$name" --addr "$addr:443" ${quic_port:+--quic-port "$quic_port"} --list "$list" 2>&1 | tee -a "$LOG_FILE"; then

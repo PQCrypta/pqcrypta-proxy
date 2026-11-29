@@ -30,7 +30,7 @@ pub(super) fn handle_cors_preflight(cors: &CorsConfig, request_origin: Option<&s
     // another. Set only when reflecting from an allowlist — a fixed
     // `allow_origin` is the same for every caller and needs no Vary.
     if !cors.allow_origins.is_empty() {
-        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        vary_on_origin(headers);
     }
     if let Some(ref origin) = resolved_origin {
         if let Ok(v) = HeaderValue::from_str(origin) {
@@ -92,7 +92,7 @@ pub(super) fn add_cors_headers(
     // another. Set only when reflecting from an allowlist — a fixed
     // `allow_origin` is the same for every caller and needs no Vary.
     if !cors.allow_origins.is_empty() {
-        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        vary_on_origin(headers);
     }
     if let Some(ref origin) = resolved_origin {
         if let Ok(v) = HeaderValue::from_str(origin) {
@@ -140,4 +140,39 @@ pub(super) fn is_mobile_user_agent(ua: &str) -> bool {
         || ua_lower.contains("blackberry")
         || ua_lower.contains("iemobile")
         || ua_lower.contains("opera mini")
+}
+
+/// `Origin` added to what the response varies on, never in place of it: the
+/// backend's own Vary (Accept-Language, Cookie, `*`) still says what else the
+/// answer depends on. Nothing is added where Origin or `*` is already there.
+fn vary_on_origin(headers: &mut http::HeaderMap) {
+    let listed = headers.get_all(header::VARY).iter().any(|v| {
+        v.to_str().is_ok_and(|v| {
+            v.split(',')
+                .any(|f| f.trim() == "*" || f.trim().eq_ignore_ascii_case("origin"))
+        })
+    });
+    if !listed {
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
+#[cfg(test)]
+mod vary_tests {
+    use super::*;
+
+    #[test]
+    fn origin_joins_the_backends_vary() {
+        let mut h = http::HeaderMap::new();
+        h.insert(header::VARY, HeaderValue::from_static("Accept-Language"));
+        vary_on_origin(&mut h);
+        let all: Vec<_> = h.get_all(header::VARY).iter().collect();
+        assert_eq!(all, ["Accept-Language", "Origin"]);
+        vary_on_origin(&mut h);
+        assert_eq!(h.get_all(header::VARY).iter().count(), 2, "once");
+        let mut star = http::HeaderMap::new();
+        star.insert(header::VARY, HeaderValue::from_static("*"));
+        vary_on_origin(&mut star);
+        assert_eq!(star.get_all(header::VARY).iter().count(), 1, "* covers it");
+    }
 }

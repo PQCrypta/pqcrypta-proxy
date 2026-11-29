@@ -1185,6 +1185,14 @@ pub enum WafVerdict {
     },
 }
 
+/// The canonical form the scanner-probe path rules also read: what the
+/// listeners route and forward on, case left as sent (the rules fold it).
+const PROBE_PATH_CANON: crate::path_canon::PathCanon = crate::path_canon::PathCanon {
+    resolve_dot_segments: true,
+    merge_slashes: true,
+    lowercase: false,
+};
+
 /// Incoming request data for WAF inspection
 pub struct WafRequest<'a> {
     pub method: &'a str,
@@ -1812,13 +1820,15 @@ fn multipart_text_view(body: &[u8], boundary: &str) -> Vec<u8> {
     let delim = delim_owned.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(body.len().min(8192));
 
-    let mut rest = match find_sub(body, delim) {
+    // A body that does not carry the boundary it declares is not parts this
+    // view can name: it is scanned whole, as text, rather than not at all
+    let mut rest = match find_delimiter(body, delim) {
         Some(i) => &body[i + delim.len()..],
-        None => return out,
+        None => return body.to_vec(),
     };
 
     loop {
-        let (part, next) = match find_sub(rest, delim) {
+        let (part, next) = match find_delimiter(rest, delim) {
             Some(i) => (&rest[..i], &rest[i + delim.len()..]),
             None => (rest, &rest[rest.len()..]),
         };
@@ -1838,12 +1848,13 @@ fn multipart_text_view(body: &[u8], boundary: &str) -> Vec<u8> {
         let mut is_file = false;
         let mut part_ct: Option<String> = None;
         for line in head.lines() {
-            let lower = line.trim().to_ascii_lowercase();
-            if lower.starts_with("content-disposition:") && lower.contains("filename=") {
-                is_file = true;
-            }
-            if let Some(v) = lower.strip_prefix("content-type:") {
-                part_ct = Some(v.trim().to_string());
+            let line = line.trim();
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-disposition") {
+                    is_file = disposition_names_a_file(value);
+                } else if name.trim().eq_ignore_ascii_case("content-type") {
+                    part_ct = Some(value.trim().to_ascii_lowercase());
+                }
             }
         }
 
@@ -1860,6 +1871,54 @@ fn multipart_text_view(body: &[u8], boundary: &str) -> Vec<u8> {
     out
 }
 
+/// Where `delim` begins a line of `hay`: at its start, or after a line
+/// feed. RFC 2046 section 5.1.1 has a boundary delimiter begin a line; one
+/// inside a line is the part's content, as a multipart parser reads it.
+fn find_delimiter(hay: &[u8], delim: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    while let Some(i) = find_sub(&hay[from..], delim) {
+        let at = from + i;
+        if at == 0 || hay[at - 1] == b'\n' {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// Whether a Content-Disposition value names a file: a `filename` (or
+/// RFC 2231 `filename*`) parameter, read as a parameter, not as text that
+/// happens to appear in another parameter's quoted value.
+fn disposition_names_a_file(value: &str) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0;
+    let bytes = value.as_bytes();
+    let mut params: Vec<&str> = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b';' if !in_quotes => {
+                params.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    params.push(&value[start..]);
+    params.iter().skip(1).any(|p| {
+        p.split_once('=').is_some_and(|(name, _)| {
+            let name = name.trim();
+            name.eq_ignore_ascii_case("filename") || name.eq_ignore_ascii_case("filename*")
+        })
+    })
+}
+
 /// The length of text a body is matched in at a time.
 const BODY_WINDOW: usize = 64 * 1024;
 
@@ -1868,20 +1927,31 @@ const BODY_WINDOW: usize = 64 * 1024;
 const BODY_WINDOW_OVERLAP: usize = 8 * 1024;
 
 fn decompress_bounded(body: &[u8], encoding: &str, max_out: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
+    // Every coding, the last applied decoded first (RFC 9110 section
+    // 8.4.1), each within max_out; None when any is one there is no
+    // decoder for, or there are more than a body may carry
+    let codings = crate::request_encoding::codings(encoding);
+    if codings.is_empty() || codings.len() > 4 {
+        return None;
+    }
+    let mut current: Option<Vec<u8>> = None;
+    for coding in codings.iter().rev() {
+        let input = current.as_deref().unwrap_or(body);
+        current = Some(decompress_one(input, coding, max_out)?);
+    }
+    current
+}
 
-    let enc = encoding
-        .split(',')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+/// `body` decoded from one `coding`, read through a limiter so the output
+/// can never exceed `max_out`.
+fn decompress_one(body: &[u8], enc: &str, max_out: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
 
     // A bounded reader over the input, decoded by the matching decoder, read
     // through a `take(max_out)` limiter so output can never exceed the cap.
     let mut out = Vec::new();
     let limit = max_out as u64;
-    let result = match enc.as_str() {
+    let result = match enc {
         "gzip" | "x-gzip" => flate2::read::GzDecoder::new(body)
             .take(limit)
             .read_to_end(&mut out),
@@ -2097,16 +2167,13 @@ impl WafEngine {
         if declared.is_some_and(|n| n > body.len()) {
             return None;
         }
-        let encoding = req
-            .headers
-            .get(http::header::CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("identity"));
+        // Every Content-Encoding line, as one list; identity is no coding
+        let encoding = crate::request_encoding::content_encoding(req.headers)
+            .filter(|e| !crate::request_encoding::codings(e).is_empty());
         match encoding {
             None => Some(std::borrow::Cow::Borrowed(body)),
             Some(enc) if self.config.decode_compressed_body => {
-                decompress_bounded(body, enc, self.config.max_decompressed_body_bytes)
+                decompress_bounded(body, &enc, self.config.max_decompressed_body_bytes)
                     .map(std::borrow::Cow::Owned)
             }
             Some(_) => None,
@@ -2288,7 +2355,20 @@ impl WafEngine {
         // in a query or body would fire on our own security documentation.
         a.scanning = "path".into();
         if a.score < threshold {
-            for set_idx in self.path_set.matches(req.path) {
+            // The path as sent and as the origin serves it: percent-encoded
+            // unreserved characters decoded, dot segments resolved, slashes
+            // merged (crate::path_canon), so `/%2eenv` is the `/.env` it
+            // names. Each rule counts once.
+            let canonical = crate::path_canon::canonical_path(req.path, PROBE_PATH_CANON);
+            let mut matched: Vec<usize> = self.path_set.matches(req.path).into_iter().collect();
+            if canonical != req.path {
+                for m in self.path_set.matches(&canonical) {
+                    if !matched.contains(&m) {
+                        matched.push(m);
+                    }
+                }
+            }
+            for set_idx in matched {
                 let idx = self.path_map[set_idx];
                 if self.is_excluded(excluded, idx) {
                     continue;
@@ -2339,10 +2419,8 @@ impl WafEngine {
         if a.score < threshold {
             if let Some(body) = req.body {
                 a.scanning = "body".into();
-                let content_encoding = req
-                    .headers
-                    .get("content-encoding")
-                    .and_then(|v| v.to_str().ok());
+                let content_encoding = crate::request_encoding::content_encoding(req.headers);
+                let content_encoding = content_encoding.as_deref();
                 let content_type = req
                     .headers
                     .get("content-type")
@@ -3037,6 +3115,29 @@ mod tests {
             version: None,
             authority: None,
         }
+    }
+
+    /// A probe path percent-encoded, or spelled with dot segments, is the path
+    /// it names to the probe rules, as it is to the router and the origin
+    #[test]
+    fn an_encoded_probe_path_is_the_probe() {
+        let engine = engine();
+        let headers = browser_headers();
+        for path in [
+            "/.env",
+            "/%2eenv",
+            "/.%65nv",
+            "/%2Eenv",
+            "/x/../.env",
+            "/.git/config",
+            "/%2egit/config",
+            "//%2egit//config",
+        ] {
+            let v = engine.inspect(&req("GET", path, &headers));
+            assert!(blocked(&v), "{path}: got {}", rule_of(&v));
+        }
+        let v = engine.inspect(&req("GET", "/environment/", &headers));
+        assert!(!blocked(&v), "an ordinary path: got {}", rule_of(&v));
     }
 
     /// A request shaped like a real browser's, used to prove the added header
@@ -4636,6 +4737,86 @@ mod tests {
             "output must be capped, got {}",
             out.len()
         );
+    }
+
+    #[test]
+    fn a_coding_on_a_second_content_encoding_line_is_decoded() {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(br#"{"q":"<script>alert(1)</script>"}"#)
+            .unwrap();
+        let body = gz.finish().unwrap();
+        let mut headers = browser_headers();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        headers.append(http::header::CONTENT_ENCODING, "identity".parse().unwrap());
+        headers.append(http::header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        assert_eq!(
+            crate::request_encoding::content_encoding(&headers).as_deref(),
+            Some("identity, gzip")
+        );
+        let v = engine().inspect(&WafRequest {
+            method: "POST",
+            path: "/submit",
+            query: "",
+            headers: &headers,
+            body: Some(&body),
+            skip_bot_ua_check: false,
+            generic_client_allowed: false,
+            mode_override: None,
+            version: None,
+            authority: None,
+        });
+        assert!(
+            blocked(&v),
+            "the gzip body is read decoded, got {}",
+            rule_of(&v)
+        );
+        // A chain is decoded in reverse, each layer bounded
+        let mut inner = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        inner.write_all(b"hello").unwrap();
+        let mut outer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        outer.write_all(&inner.finish().unwrap()).unwrap();
+        assert_eq!(
+            decompress_bounded(&outer.finish().unwrap(), "gzip, deflate", 1 << 20).as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert!(decompress_bounded(b"x", "gzip, frobnicate", 1 << 20).is_none());
+    }
+
+    /// A field is read as a multipart parser reads it, however its
+    /// Content-Disposition is spelled, and its content is what the rules see
+    #[test]
+    fn a_multipart_field_is_scanned_however_it_is_dressed() {
+        let sqli = "1' UNION SELECT password FROM users--";
+        let view =
+            |body: String| String::from_utf8(multipart_text_view(body.as_bytes(), "b")).unwrap();
+        // A parameter whose value says filename=
+        let v = view(format!(
+            "--b\r\nContent-Disposition: form-data; name=\"q\"; dummy=\"filename=\"\r\n\r\n{sqli}\r\n--b--\r\n"
+        ));
+        assert!(v.contains(sqli), "{v}");
+        // A real file part (binary type) keeps its payload out
+        let v = view(
+            "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\nopaque\r\n--b--\r\n".into(),
+        );
+        assert!(!v.contains("opaque"), "{v}");
+        // A boundary inside a line is content, not a delimiter
+        let v = view(format!(
+            "--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nx--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x\"\r\nContent-Type: image/png\r\n\r\n{sqli}\r\n--b--\r\n"
+        ));
+        assert!(v.contains(sqli), "{v}");
+        // A boundary that is not in the body: the body is scanned whole
+        let v = view(format!(
+            "--other\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n{sqli}\r\n--other--\r\n"
+        ));
+        assert!(v.contains(sqli), "{v}");
+        assert!(disposition_names_a_file(
+            " form-data; name=\"f\"; filename*=UTF-8''a.txt"
+        ));
+        assert!(!disposition_names_a_file(" form-data; name=\"filename=x\""));
     }
 
     #[test]

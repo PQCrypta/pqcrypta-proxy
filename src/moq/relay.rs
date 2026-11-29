@@ -105,11 +105,34 @@ pub struct Track {
     events: broadcast::Sender<Event>,
     /// Woken when a publisher attaches (rendezvous, section 9.19.6)
     pub publisher_arrived: Notify,
+    /// The relay's count of the bytes it caches, which what leaves this
+    /// track's cache leaves too: cleared (a malformed track) or with the
+    /// track (dropped idle), where only an eviction took anything off it
+    cached_bytes: Arc<AtomicUsize>,
 }
 
 struct Cached {
     object: Arc<Object>,
     received: Instant,
+    /// Its size as counted, and which object it is: an entry of the relay's
+    /// eviction order for this Location evicts it alone, not an object that
+    /// came to the Location after it went
+    size: usize,
+    id: u64,
+}
+
+impl Drop for Track {
+    fn drop(&mut self) {
+        let held: usize = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .objects
+            .values()
+            .map(|c| c.size)
+            .sum();
+        self.cached_bytes.fetch_sub(held, Ordering::Relaxed);
+    }
 }
 
 struct TrackState {
@@ -133,8 +156,9 @@ struct TrackState {
 }
 
 impl Track {
-    fn new(name: TrackName, depth: usize) -> Self {
+    fn new(name: TrackName, depth: usize, cached_bytes: Arc<AtomicUsize>) -> Self {
         Self {
+            cached_bytes,
             name,
             state: Mutex::new(TrackState {
                 properties: Bytes::new(),
@@ -298,9 +322,11 @@ impl Track {
             let mut s = self.lock();
             let largest_group = s.largest.map(|l| l.group);
             let wanted = value == 0 || largest_group.is_none_or(|g| value > g);
+            // 0 asks for the next group, whatever it is: a request
+            // outstanding is for one, and it is asked for once
             let already = s
                 .outstanding_new_group
-                .is_some_and(|o| o >= value && value != 0);
+                .is_some_and(|o| value == 0 || o >= value);
             if !s.dynamic_groups || !wanted || already {
                 (Vec::new(), false)
             } else {
@@ -324,8 +350,10 @@ impl Track {
             return;
         }
         s.malformed = true;
+        let held: usize = s.objects.values().map(|c| c.size).sum();
         s.objects.clear();
         drop(s);
+        self.cached_bytes.fetch_sub(held, Ordering::Relaxed);
         let _ = self.events.send(Event::Done {
             code: DoneCode::MalformedTrack,
             reason: why.into(),
@@ -478,8 +506,10 @@ pub struct Relay {
     pub limits: Limits,
     tracks: Mutex<HashMap<TrackName, Arc<Track>>>,
     /// Every cached object, oldest first, for eviction across tracks
-    lru: Mutex<VecDeque<(Weak<Track>, Location, usize)>>,
-    cached: AtomicUsize,
+    lru: Mutex<VecDeque<(Weak<Track>, Location, usize, u64)>>,
+    cached: Arc<AtomicUsize>,
+    /// The next cached object's id ([`Cached::id`])
+    next_cached: AtomicU64,
     advertisements: Mutex<Vec<Advertisement>>,
     namespace_watchers: Mutex<Vec<(u64, Namespace, mpsc::UnboundedSender<NamespaceEvent>)>>,
     track_watchers: Mutex<Vec<(u64, Namespace, mpsc::UnboundedSender<TrackArrived>)>>,
@@ -516,7 +546,8 @@ impl Relay {
             limits,
             tracks: Mutex::new(HashMap::new()),
             lru: Mutex::new(VecDeque::new()),
-            cached: AtomicUsize::new(0),
+            cached: Arc::new(AtomicUsize::new(0)),
+            next_cached: AtomicU64::new(0),
             advertisements: Mutex::new(Vec::new()),
             namespace_watchers: Mutex::new(Vec::new()),
             track_watchers: Mutex::new(Vec::new()),
@@ -609,7 +640,11 @@ impl Relay {
                 return None;
             }
         }
-        let t = Arc::new(Track::new(name.clone(), self.limits.broadcast_depth));
+        let t = Arc::new(Track::new(
+            name.clone(),
+            self.limits.broadcast_depth,
+            Arc::clone(&self.cached),
+        ));
         tracks.insert(name.clone(), Arc::clone(&t));
         Some(t)
     }
@@ -651,6 +686,7 @@ impl Relay {
             .bytes_in
             .fetch_add(object.payload.len() as u64, Ordering::Relaxed);
         let object = Arc::new(object);
+        let id = self.next_cached.fetch_add(1, Ordering::Relaxed);
         {
             let mut s = track.lock();
             if s.malformed {
@@ -699,14 +735,18 @@ impl Relay {
                 Cached {
                     object: Arc::clone(&object),
                     received: Instant::now(),
+                    size,
+                    id,
                 },
             );
+            // Counted while the track's lock is held, so a clear of the
+            // track takes off no more than was put on
+            self.cached.fetch_add(size, Ordering::Relaxed);
         }
         self.lru
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back((Arc::downgrade(track), loc, size));
-        self.cached.fetch_add(size, Ordering::Relaxed);
+            .push_back((Arc::downgrade(track), loc, size, id));
         self.evict();
         let _ = track.events.send(Event::Object {
             object,
@@ -734,23 +774,39 @@ impl Relay {
     }
 
     /// Drop the oldest objects until the cache fits its budget.
+    ///
+    /// An entry whose object is no longer cached (cleared, or gone with its
+    /// track, which took it off the count as it went) evicts nothing and
+    /// counts nothing, and such entries are taken off the front of the
+    /// order whether or not the cache is over its budget.
     fn evict(&self) {
         let budget = self.limits.cache_bytes;
-        if self.cached.load(Ordering::Relaxed) <= budget {
-            return;
-        }
         let mut lru = self
             .lru
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live = |track: &Weak<Track>, loc: &Location, id: u64| {
+            track
+                .upgrade()
+                .is_some_and(|t| t.lock().objects.get(loc).is_some_and(|c| c.id == id))
+        };
+        while let Some((track, loc, _, id)) = lru.front() {
+            if live(track, loc, *id) {
+                break;
+            }
+            lru.pop_front();
+        }
         while self.cached.load(Ordering::Relaxed) > budget {
-            let Some((track, loc, size)) = lru.pop_front() else {
+            let Some((track, loc, size, id)) = lru.pop_front() else {
                 break;
             };
-            self.cached.fetch_sub(size, Ordering::Relaxed);
             if let Some(t) = track.upgrade() {
-                t.lock().objects.remove(&loc);
-                self.stats.cache_evictions.fetch_add(1, Ordering::Relaxed);
+                let mut s = t.lock();
+                if s.objects.get(&loc).is_some_and(|c| c.id == id) {
+                    s.objects.remove(&loc);
+                    self.cached.fetch_sub(size, Ordering::Relaxed);
+                    self.stats.cache_evictions.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -1106,6 +1162,122 @@ mod tests {
         assert!(relay.cached_bytes() <= 1000);
         assert!(matches!(t.lookup(Location::new(99, 0)), Lookup::Exists(_)));
         assert!(matches!(t.lookup(Location::new(0, 0)), Lookup::Unknown));
+    }
+
+    /// What leaves a track's cache comes off the count however it leaves,
+    /// and an eviction order's entry for an object that went evicts nothing
+    /// that came to its Location after
+    #[test]
+    fn the_count_follows_objects_out_of_a_malformed_or_dropped_track() {
+        struct Publisher;
+        impl Upstream for Publisher {
+            fn fetch(
+                &self,
+                _: TrackName,
+                _: Location,
+                _: Location,
+                _: Duration,
+            ) -> Option<mpsc::Receiver<crate::moq::data::FetchEntry>> {
+                None
+            }
+            fn new_group(&self, _: &TrackName, _: u64) {}
+            fn id(&self) -> u64 {
+                1
+            }
+        }
+        let relay = Relay::new(Limits {
+            cache_bytes: 1000,
+            ..Limits::default()
+        });
+        let t = relay.track(&name()).unwrap();
+        relay.ingest(&t, obj(0, 0, b"0123456789"), None, false, false);
+        let one = relay.cached_bytes();
+        assert!(one > 0);
+        relay.ingest(&t, obj(0, 0, b"9876543210"), None, false, false);
+        assert!(t.is_malformed());
+        assert_eq!(
+            relay.cached_bytes(),
+            0,
+            "the cleared objects are off the count"
+        );
+
+        // A publisher again, and an object at the same Location
+        t.attach_publisher(Arc::new(Publisher));
+        relay.ingest(&t, obj(0, 0, b"0123456789"), None, false, false);
+        assert_eq!(relay.cached_bytes(), one);
+        for i in 1..200 {
+            relay.ingest(&t, obj(i, 0, b"0123456789"), None, false, false);
+        }
+        assert!(
+            relay.cached_bytes() <= 1000,
+            "kept to the budget, never wrapped"
+        );
+        assert!(matches!(t.lookup(Location::new(199, 0)), Lookup::Exists(_)));
+
+        // A track dropped with objects in it, under a budget they fit in
+        let roomy = Relay::new(Limits::default());
+        let kept = roomy.track(&name()).unwrap();
+        roomy.ingest(&kept, obj(0, 0, b"kept"), None, false, false);
+        let held = roomy.cached_bytes();
+        let other = TrackName {
+            name: Bytes::from_static(b"b"),
+            ..name()
+        };
+        let u = roomy.track(&other).unwrap();
+        roomy.ingest(&u, obj(0, 0, b"x"), None, false, false);
+        assert!(roomy.cached_bytes() > held);
+        roomy.tracks.lock().unwrap().remove(&other);
+        drop(u);
+        assert_eq!(
+            roomy.cached_bytes(),
+            held,
+            "a dropped track's objects are off the count"
+        );
+    }
+
+    /// A request for the next group (0) while one is outstanding is asked
+    /// of the publisher once
+    #[test]
+    fn the_next_group_is_asked_for_once() {
+        struct Counting(std::sync::atomic::AtomicUsize);
+        impl Upstream for Counting {
+            fn fetch(
+                &self,
+                _: TrackName,
+                _: Location,
+                _: Location,
+                _: Duration,
+            ) -> Option<mpsc::Receiver<crate::moq::data::FetchEntry>> {
+                None
+            }
+            fn new_group(&self, _: &TrackName, _: u64) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn id(&self) -> u64 {
+                2
+            }
+        }
+        let relay = Relay::new(Limits::default());
+        let t = relay.track(&name()).unwrap();
+        let mut raw = Vec::new();
+        crate::moq::codec::put_kvps(
+            &mut raw,
+            &[Kvp {
+                kind: PROP_DYNAMIC_GROUPS,
+                value: KvpValue::Int(1),
+            }],
+        );
+        t.set_properties(Bytes::from(raw)).unwrap();
+        let publisher = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
+        t.attach_publisher(Arc::clone(&publisher) as Arc<dyn Upstream>);
+        relay.ingest(&t, obj(3, 0, b"a"), None, false, false);
+        t.request_new_group(0);
+        t.request_new_group(0);
+        assert_eq!(publisher.0.load(Ordering::SeqCst), 1);
+        // The group it asked for came: the next is asked for again
+        relay.ingest(&t, obj(4, 0, b"b"), None, false, false);
+        t.request_new_group(0);
+        assert_eq!(publisher.0.load(Ordering::SeqCst), 2);
     }
 
     #[test]

@@ -35,7 +35,7 @@ use pqcrypta_proxy::acme;
 #[cfg(feature = "admin-api")]
 use pqcrypta_proxy::admin::AdminServer;
 use pqcrypta_proxy::audit_logger::AuditLogger;
-use pqcrypta_proxy::config::{ConfigManager, ConfigReloadEvent, ProxyConfig, TlsMode};
+use pqcrypta_proxy::config::{ConfigManager, ConfigReloadEvent, ProxyConfig};
 use pqcrypta_proxy::http3_features::EarlyHintsState;
 use pqcrypta_proxy::load_balancer::LoadBalancer;
 use pqcrypta_proxy::metrics;
@@ -585,55 +585,9 @@ async fn run() -> anyhow::Result<()> {
         );
     }
 
-    // Zero-trust mode: enforce strict startup constraints.
+    // Zero-trust mode's constraints are the configuration's own
+    // (ProxyConfig::validate), held on every load and every reload
     if config.security.zero_trust_mode {
-        info!("Zero-trust mode enabled — validating constraints");
-        let mut zt_errors: Vec<String> = Vec::new();
-
-        // 1. No plaintext (terminate) backends.
-        for (name, backend) in &config.backends {
-            if backend.tls_mode == TlsMode::Terminate {
-                zt_errors.push(format!(
-                    "backend '{}' uses tls_mode=terminate (plaintext); \
-                     zero_trust_mode requires reencrypt or passthrough",
-                    name
-                ));
-            }
-        }
-
-        // 2. No trusted_internal_cidrs.
-        if !config.security.trusted_internal_cidrs.is_empty() {
-            zt_errors.push(
-                "security.trusted_internal_cidrs must be empty in zero_trust_mode; \
-                 use mTLS client certificates for identity-based trust"
-                    .to_string(),
-            );
-        }
-
-        // 3. require_client_cert must be true.
-        if !config.tls.require_client_cert {
-            zt_errors.push("tls.require_client_cert must be true in zero_trust_mode".to_string());
-        }
-
-        // 4. Admin API must require proof-of-possession: a signed request
-        //    (hmac_secret) or a client certificate (require_mtls).
-        if config.admin.hmac_secret.is_none() && !config.admin.require_mtls {
-            zt_errors.push(
-                "admin.hmac_secret or admin.require_mtls must be set in zero_trust_mode; \
-                 bearer-only admin auth is insufficient for zero-trust"
-                    .to_string(),
-            );
-        }
-
-        if !zt_errors.is_empty() {
-            for e in &zt_errors {
-                error!("zero_trust_mode violation: {}", e);
-            }
-            anyhow::bail!(
-                "Startup aborted: {} zero_trust_mode constraint(s) violated",
-                zt_errors.len()
-            );
-        }
         info!("Zero-trust mode: all constraints satisfied");
     }
 

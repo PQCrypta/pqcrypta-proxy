@@ -1927,6 +1927,7 @@ src/
 ├── backend_limits.rs       # How many requests each backend has in flight at once, for the whole process
 ├── bin/                    # The tools built beside the proxy: ech-check, ech-keygen, h3-conformance, h3-get
 ├── body_budget.rs          # The memory request bodies may occupy while the proxy holds them
+├── body_pace.rs            # How long a request body may take to arrive: an allowance, and more for each byte that comes
 ├── bounded.rs              # Ceilings for the tables a request can add to
 ├── cache.rs                # HTTP response cache (RFC 9111)
 ├── cert_compression.rs     # RFC 8879 certificate compression policy
@@ -1956,6 +1957,7 @@ src/
 ├── http3_features.rs       # HTTP/3 Advanced Features Module
 ├── http_listener/          # HTTP/1.1 and HTTP/2 reverse proxy with TLS termination, re-encryption, and passthrough
 ├── inherited.rs            # Listening sockets the service manager opened for this process
+├── json_strip.rs           # A route's strip_response_json_fields, applied to its JSON responses on every listener
 ├── load_balancer.rs        # Load balancer module for backend pool management
 ├── log_file.rs             # Size-based rotating file writer for the tracing subscriber
 ├── memory_pressure.rs      # The proxy's own memory, as its cgroup accounts it, and what the proxy gives up when that runs …

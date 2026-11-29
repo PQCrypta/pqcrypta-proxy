@@ -232,6 +232,9 @@ enum Multiplexed<B> {
     H3 {
         send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
         connection: quinn::Connection,
+        /// Until the connection's driver ends: a GOAWAY the backend sent,
+        /// or the connection closing
+        driving: Arc<std::sync::atomic::AtomicBool>,
         _endpoint: quinn::Endpoint,
     },
 }
@@ -294,6 +297,49 @@ struct Origin<B> {
     /// `BackendConfig::disable_pooling` inverted: when false every exchange
     /// gets a new connection and none is kept.
     pooling: bool,
+    /// What its TLS was made from, for a backend reached over TLS (or QUIC):
+    /// [`TlsSource`]
+    tls_source: Option<TlsSource>,
+}
+
+/// The settings and files a backend's TLS (its connector, or its QUIC client
+/// configuration) was made from, and the TLS reload it was made after. An
+/// origin made from others is made again: its server name, a pinned
+/// certificate, a client certificate changed by a reload, or a reload of the
+/// TLS material (a certificate renewed in place, which a path compared alone
+/// does not show). Compared only the address and the wire, a reload that
+/// changed any of these left the old TLS in use until a restart.
+#[derive(Debug, PartialEq, Eq)]
+struct TlsSource {
+    sni: Option<String>,
+    cert: Option<std::path::PathBuf>,
+    client_cert: Option<std::path::PathBuf>,
+    client_key: Option<std::path::PathBuf>,
+    tls_mode: crate::config::TlsMode,
+    reload: u64,
+}
+
+impl TlsSource {
+    fn of(backend: &BackendConfig) -> Self {
+        Self {
+            sni: backend.tls_sni.clone(),
+            cert: backend.tls_cert.clone(),
+            client_cert: backend.tls_client_cert.clone(),
+            client_key: backend.tls_client_key.clone(),
+            tls_mode: backend.tls_mode.clone(),
+            reload: crate::ech_config::reload_count(),
+        }
+    }
+
+    /// Whether it is what `backend` makes now
+    fn is_current(&self, backend: &BackendConfig) -> bool {
+        self.reload == crate::ech_config::reload_count()
+            && self.sni == backend.tls_sni
+            && self.cert == backend.tls_cert
+            && self.client_cert == backend.tls_client_cert
+            && self.client_key == backend.tls_client_key
+            && self.tls_mode == backend.tls_mode
+    }
 }
 
 struct Idle<B> {
@@ -544,6 +590,10 @@ impl<B> Origin<B> {
             && self.unix.is_some() == (backend.backend_type == crate::config::BackendType::Unix)
             && self.tls.is_some() == (backend.wants_tls() && self.wire != Wire::Http3)
             && self.pooling != backend.disable_pooling
+            && self
+                .tls_source
+                .as_ref()
+                .is_none_or(|made| made.is_current(backend))
     }
 }
 
@@ -724,6 +774,11 @@ where
                 })
             }
         };
+        // A request handed back unsent from an HTTP/2 or HTTP/3 attempt is in
+        // the form it was to be sent in there: its Host is its URI's
+        // authority. Taken back first, it goes again with the Host it came
+        // with, where the backend's address used to replace it.
+        origin_form(&mut req);
         if !req.headers().contains_key(http::header::HOST) {
             // A Unix backend's address is a path, not an authority
             let host = if origin.unix.is_some() {
@@ -845,7 +900,11 @@ where
         let quic = if wire == Wire::Http3 {
             let tls = crate::http_listener::backend_client_config(backend, vec![b"h3".to_vec()])
                 .map_err(|e| anyhow::anyhow!("backend {} TLS setup: {e}", backend.name))?;
-            let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+            // Initial packets take TLS_AES_128_GCM_SHA256 on their own (RFC
+            // 9001 section 5.2), and the handshake the backend TLS suites:
+            // quinn's own conversion wants it among those, which they are
+            // not, and every HTTP/3 backend failed to set up
+            let crypto = crate::tls::quic_client_config(tls)
                 .map_err(|e| anyhow::anyhow!("backend {} QUIC setup: {e}", backend.name))?;
             let name = backend
                 .tls_sni
@@ -868,6 +927,7 @@ where
         } else {
             None
         };
+        let tls_source = (tls.is_some() || quic.is_some()).then(|| TlsSource::of(backend));
         let origin = Arc::new(Origin {
             name: backend.name.clone(),
             address: backend.address.clone(),
@@ -880,6 +940,7 @@ where
             idle_timeout: self.idle_timeout,
             max_idle: self.max_idle,
             pooling: !backend.disable_pooling,
+            tls_source,
         });
         self.origins
             .write()
@@ -1053,7 +1114,7 @@ where
         place: crate::backend_limits::Place,
     ) -> Result<(http::Response<BackendBody>, Lease<B>), Failed<B>> {
         let req = multiplexed_form(req, true, http::Version::HTTP_3);
-        let mut send = match self.h3_sender(&origin).await {
+        let (mut send, connection_id) = match self.h3_sender(&origin).await {
             Ok(send) => send,
             Err(error) => {
                 return Err(Failed {
@@ -1063,16 +1124,33 @@ where
             }
         };
         let (parts, body) = req.into_parts();
+        // What the request is, kept to hand it back should its head not get
+        // out (its extensions are the proxy's own, not sent)
+        let head = {
+            let mut head = http::Request::new(());
+            *head.method_mut() = parts.method.clone();
+            *head.uri_mut() = parts.uri.clone();
+            *head.version_mut() = parts.version;
+            *head.headers_mut() = parts.headers.clone();
+            head
+        };
         let stream = match send
             .send_request(http::Request::from_parts(parts, ()))
             .await
         {
             Ok(stream) => stream,
             Err(e) => {
+                // The connection refused a new request: it is going (a
+                // GOAWAY) or gone. It takes no more, and this request, whose
+                // head did not get out whole and which the backend so never
+                // acted on, goes back unsent, to go again on another
+                // connection or server, whatever its method.
+                Self::forget_h3(&origin, connection_id).await;
+                let (head, ()) = head.into_parts();
                 return Err(Failed {
                     error: anyhow::anyhow!("HTTP/3 request to {}: {e}", origin.address),
-                    unsent: None,
-                })
+                    unsent: Some(Box::new(http::Request::from_parts(head, body))),
+                });
             }
         };
         let (mut request_side, mut response_side) = stream.split();
@@ -1134,26 +1212,48 @@ where
         }
     }
 
+    /// The origin's HTTP/3 connection for a new request, and its id: the one
+    /// open while it takes requests, or a new one. A connection whose driver
+    /// has ended (the backend sent GOAWAY, or it closed) takes no more: the
+    /// requests on it finish there, and new ones go on another (RFC 9114
+    /// section 5.2).
     async fn h3_sender(
         &self,
         origin: &Origin<B>,
-    ) -> anyhow::Result<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>> {
+    ) -> anyhow::Result<(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>, usize)> {
         let mut shared = origin.multiplexed.lock().await;
         if let Some(Multiplexed::H3 {
-            send, connection, ..
+            send,
+            connection,
+            driving,
+            ..
         }) = shared.as_ref()
         {
-            if connection.close_reason().is_none() {
-                return Ok(send.clone());
+            if connection.close_reason().is_none()
+                && driving.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok((send.clone(), connection.stable_id()));
             }
         }
-        let (send, connection, endpoint) = Box::pin(self.connect_h3(origin)).await?;
+        let (send, connection, driving, endpoint) = Box::pin(self.connect_h3(origin)).await?;
+        let id = connection.stable_id();
         *shared = Some(Multiplexed::H3 {
             send: send.clone(),
             connection,
+            driving,
             _endpoint: endpoint,
         });
-        Ok(send)
+        Ok((send, id))
+    }
+
+    /// The origin's HTTP/3 connection `id` takes no more requests: the next
+    /// opens another. One that has already been replaced is left alone.
+    async fn forget_h3(origin: &Origin<B>, id: usize) {
+        let mut shared = origin.multiplexed.lock().await;
+        if matches!(shared.as_ref(), Some(Multiplexed::H3 { connection, .. }) if connection.stable_id() == id)
+        {
+            *shared = None;
+        }
     }
 
     async fn connect_h3(
@@ -1162,6 +1262,7 @@ where
     ) -> anyhow::Result<(
         h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
         quinn::Connection,
+        Arc<std::sync::atomic::AtomicBool>,
         quinn::Endpoint,
     )> {
         let (config, server_name) = origin
@@ -1187,17 +1288,41 @@ where
         let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
             .await
             .map_err(|e| anyhow::anyhow!("HTTP/3 to {}: {e}", origin.address))?;
+        let driving = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ended = Arc::clone(&driving);
         tokio::spawn(async move {
             let e = driver.wait_idle().await;
+            ended.store(false, std::sync::atomic::Ordering::Release);
             debug!("backend HTTP/3 connection ended: {e}");
         });
-        Ok((send, connection, endpoint))
+        Ok((send, connection, driving, endpoint))
     }
 }
 
 /// `req` as HTTP/2 and HTTP/3 carry it: an absolute URI (scheme, the `Host`
 /// as authority, the path and query), and none of the fields those versions
 /// forbid (RFC 9113 section 8.2.2, RFC 9114 section 4.2).
+/// `req` in origin form: a URI with an authority (what [`multiplexed_form`]
+/// makes) gives its authority to Host, where Host is not set, and keeps its
+/// path and query. A request in origin form already is left as it is.
+fn origin_form<B>(req: &mut http::Request<B>) {
+    let Some(authority) = req.uri().authority().map(|a| a.as_str().to_owned()) else {
+        return;
+    };
+    if !req.headers().contains_key(http::header::HOST) {
+        if let Ok(host) = http::HeaderValue::from_str(&authority) {
+            req.headers_mut().insert(http::header::HOST, host);
+        }
+    }
+    let path = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| "/".to_string(), |p| p.as_str().to_string());
+    if let Ok(uri) = path.parse() {
+        *req.uri_mut() = uri;
+    }
+}
+
 fn multiplexed_form<B>(
     mut req: http::Request<B>,
     https: bool,
@@ -1322,6 +1447,143 @@ mod tests {
             }
         });
         (addr, accepted)
+    }
+
+    /// An HTTP/3 backend that sends GOAWAY takes no more requests on that
+    /// connection: the next opens another, and one the going connection
+    /// refused goes again there, whatever its method
+    #[tokio::test]
+    async fn an_http3_backend_going_away_is_left_for_a_new_connection() {
+        // The backend client's TLS takes the process's provider, as main
+        // installs it
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("backend.pem");
+        std::fs::write(&cert_path, ck.cert.pem()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(
+                    ck.cert.der().to_vec(),
+                )],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()),
+                ),
+            )
+            .unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let server = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+            )),
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+        )
+        .unwrap();
+        let address = server.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Some(incoming) = server.accept().await {
+                let Ok(conn) = incoming.await else { continue };
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut h3: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                        h3::server::builder()
+                            .build(h3_quinn::Connection::new(conn.clone()))
+                            .await
+                            .unwrap();
+                    if let Ok(Some(resolver)) = h3.accept().await {
+                        let (_, mut stream) = resolver.resolve_request().await.unwrap();
+                        stream
+                            .send_response(http::Response::builder().status(200).body(()).unwrap())
+                            .await
+                            .unwrap();
+                        stream.send_data(Bytes::from_static(b"ok")).await.unwrap();
+                        stream.finish().await.unwrap();
+                    }
+                    // GOAWAY, with the QUIC connection left open
+                    let _ = h3.shutdown(0).await;
+                    let _open = (h3, conn);
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+
+        let backend: BackendConfig = toml::from_str(&format!(
+            "name = \"h3\"\ntype = \"http3\"\naddress = \"{address}\"\ntls_cert = \"{}\"\ntls_sni = \"localhost\"\nretries = 2\nretry_backoff_ms = 1\n",
+            cert_path.display()
+        ))
+        .unwrap();
+        let client: BackendClient<Full<Bytes>> =
+            BackendClient::new(Duration::from_secs(60), 8, Duration::from_secs(5));
+        for n in 0..3 {
+            let req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("/x")
+                .header(http::header::HOST, "localhost")
+                .body(Full::new(Bytes::from_static(b"body")))
+                .unwrap();
+            let (resp, lease) = client
+                .send_with_retry(&backend, req, Duration::from_secs(5))
+                .await
+                .unwrap_or_else(|e| panic!("request {n}: {e}"));
+            assert_eq!(resp.status(), 200, "request {n}");
+            let body = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(&body[..], b"ok");
+            lease.release();
+            // The GOAWAY reaches the client
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            3,
+            "one connection for each request"
+        );
+    }
+
+    /// A backend's TLS is made again when what it was made from changes: a
+    /// setting a reload changed, or a reload of the TLS material
+    #[test]
+    fn a_backends_tls_is_made_again_when_its_source_changes() {
+        let mut backend: BackendConfig = toml::from_str(
+            "name = \"t\"\ntype = \"http1\"\naddress = \"127.0.0.1:9\"\ntls = true\ntls_sni = \"a.example\"\n",
+        )
+        .unwrap();
+        let made = TlsSource::of(&backend);
+        assert!(made.is_current(&backend));
+        backend.tls_sni = Some("b.example".into());
+        assert!(
+            !made.is_current(&backend),
+            "a reload changed its server name"
+        );
+        backend.tls_sni = Some("a.example".into());
+        crate::ech_config::note_reload();
+        assert!(!made.is_current(&backend), "the TLS material reloaded");
+    }
+
+    /// A request handed back from an HTTP/2 attempt goes again with the Host
+    /// it came with, not the backend's address
+    #[test]
+    fn a_request_handed_back_keeps_its_host() {
+        let req = http::Request::builder()
+            .uri("/orders?id=7")
+            .header(http::header::HOST, "app.example.com")
+            .body(())
+            .unwrap();
+        let mut sent = multiplexed_form(req, true, http::Version::HTTP_2);
+        assert!(sent.headers().get(http::header::HOST).is_none());
+        origin_form(&mut sent);
+        assert_eq!(sent.headers()[http::header::HOST], "app.example.com");
+        assert_eq!(sent.uri(), "/orders?id=7");
+        let again = multiplexed_form(sent, true, http::Version::HTTP_2);
+        assert_eq!(again.uri(), "https://app.example.com/orders?id=7");
     }
 
     fn get() -> http::Request<Full<Bytes>> {

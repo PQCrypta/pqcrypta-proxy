@@ -24,17 +24,44 @@ use crate::security::SecurityState;
 use super::cors::add_cors_headers_to_builder;
 use super::{resolve_route_policy, QuicListener, ServerHeader};
 
+/// How long, and how much, of a request body nobody will read is taken
+/// before the client is asked to stop sending it.
+const DRAIN_TIME: Duration = Duration::from_secs(2);
+const DRAIN_BYTES: usize = 64 * 1024;
+
 /// Take whatever the client already sent, so the receive side closes cleanly.
 ///
 /// Used by the in-process responders that write their own body and so cannot
 /// use [`respond_and_finish`]. Same reason: finishing a bidirectional stream
 /// whose receive side is still open makes h3 reset it, and the client throws
 /// away a response it already has.
+///
+/// Within `DRAIN_TIME` and `DRAIN_BYTES`: a body that is still coming past
+/// either is not needed by an answer already given, and the client is told
+/// to stop sending it with STOP_SENDING and H3_NO_ERROR (RFC 9114 section
+/// 4.1.2). Bounded, so the request ends once its answer is given, whatever
+/// the body does.
 async fn drain_request<S>(stream: &mut h3::server::RequestStream<S, Bytes>)
 where
     S: h3::quic::BidiStream<Bytes>,
 {
-    while let Ok(Some(_)) = stream.recv_data().await {}
+    let until = tokio::time::Instant::now() + DRAIN_TIME;
+    let mut taken = 0usize;
+    loop {
+        match tokio::time::timeout_at(until, stream.recv_data()).await {
+            Ok(Ok(Some(mut chunk))) => {
+                taken = taken.saturating_add(chunk.remaining());
+                chunk.advance(chunk.remaining());
+                if taken > DRAIN_BYTES {
+                    break;
+                }
+            }
+            // The body ended, or the client went: nothing more to stop
+            Ok(Ok(None) | Err(_)) => return,
+            Err(_) => break,
+        }
+    }
+    stream.stop_sending(h3::error::Code::H3_NO_ERROR);
 }
 
 /// Send a body-less response and close the stream cleanly.
@@ -56,9 +83,10 @@ where
 {
     stream.send_response(response).await?;
     // Whatever the client already sent, take it: a GET usually has nothing and
-    // this returns immediately. Errors are ignored because a client that has
-    // already gone away is not a failure of this response.
-    while let Ok(Some(_)) = stream.recv_data().await {}
+    // this returns immediately (drain_request bounds the rest). Errors are
+    // ignored because a client that has already gone away is not a failure
+    // of this response.
+    drain_request(stream).await;
     stream.finish().await?;
     Ok(())
 }
@@ -76,7 +104,7 @@ where
     if !body.is_empty() {
         stream.send_data(Bytes::from(body)).await?;
     }
-    while let Ok(Some(_)) = stream.recv_data().await {}
+    drain_request(stream).await;
     stream.finish().await?;
     Ok(())
 }
@@ -1297,8 +1325,43 @@ impl QuicListener {
         // This body's share of the memory request bodies may occupy together,
         // given back when the request is done (see body_budget.rs).
         let mut body_memory = crate::body_budget::Reservation::new();
+        // At the pace a body must keep (crate::body_pace), as over TCP: one
+        // that falls behind is answered 408 and lets go of the backend slot
+        // and the body budget it held
+        let pace = crate::body_pace::BodyPace::starting_now(&config.security);
         loop {
-            match stream.recv_data().await {
+            let Ok(part) = pace.next(body.len(), stream.recv_data()).await else {
+                debug!(
+                    "[QUIC/H3] request body from {} fell behind its pace",
+                    remote_addr
+                );
+                log_h3_refusal(
+                    remote_addr,
+                    method,
+                    &path,
+                    host.as_deref(),
+                    referer,
+                    user_agent,
+                    fingerprint.ja3_hash.as_deref(),
+                    fingerprint.ja4_hash.as_deref(),
+                    start_time,
+                    408,
+                );
+                metrics.requests.request_end_full(
+                    408,
+                    start_time.elapsed(),
+                    body.len() as u64,
+                    0,
+                    Some(&path),
+                );
+                let response = http::Response::builder()
+                    .status(http::StatusCode::REQUEST_TIMEOUT)
+                    .server_header(&config)
+                    .body(())?;
+                respond_and_finish(&mut stream, response).await?;
+                return Ok(());
+            };
+            match part {
                 Ok(None) => break, // body fully received
                 Ok(Some(mut chunk)) => {
                     if !body_memory.grow(chunk.remaining()) {
@@ -1834,6 +1897,8 @@ impl QuicListener {
                 headers.insert(n, v);
             }
         }
+        // A route that strips fields from its responses reads them whole
+        crate::json_strip::prepare_backend_request(route, &mut headers);
 
         // The connection-derived headers were established on `request` at entry
         // (see the top of this function) and copied verbatim by the forwarding
@@ -1888,7 +1953,11 @@ impl QuicListener {
         if let Some(ref shadow_cfg) = route.shadow {
             if !shadow_cfg.backend.is_empty() && shadow_cfg.percent > 0 {
                 let roll: u8 = rand::random_range(0..100);
-                if roll < shadow_cfg.percent.min(100) {
+                // A place among the mirrors in flight, shared with TCP's
+                let room = (roll < shadow_cfg.percent.min(100))
+                    .then(crate::http_listener::shadow_room)
+                    .flatten();
+                if let Some(room) = room {
                     if let Some(shadow_backend) = config.get_backend(&shadow_cfg.backend).cloned() {
                         // The shadow path still takes the older
                         // `HashMap<String, String>` interface. Converting here
@@ -1919,6 +1988,7 @@ impl QuicListener {
                         let shadow_log = shadow_cfg.log_responses;
                         let shadow_name = shadow_cfg.backend.clone();
                         tokio::task::spawn(async move {
+                            let _room = room;
                             let result = tokio::time::timeout(
                                 Duration::from_millis(shadow_timeout_ms),
                                 shadow_bp.proxy_http_full(
@@ -2147,16 +2217,23 @@ impl QuicListener {
         if is_sse {
             drop(pool_slot.take());
             let mut sse_builder = http::Response::builder().status(stream_status);
+            // The origin's headers as the other responses forward them: no
+            // length (an event stream has none), this listener's own Alt-Svc,
+            // the origin's Server only where none is configured, and no
+            // connection-specific field, which makes an HTTP/3 response
+            // malformed (RFC 9114 section 4.2: Connection, Keep-Alive and the
+            // rest of proxy::HOP_BY_HOP)
             for (name, value) in &stream_headers {
-                // Skip content-length (SSE has no fixed length) and hop-by-hop
-                // headers. `HeaderName` is already lowercase, so no copy here.
-                if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
-                    continue;
+                let forwarded = match name.as_str() {
+                    "content-length" | "alt-svc" => false,
+                    "server" => config.server.server_header.is_empty(),
+                    other => !crate::proxy::HOP_BY_HOP.contains(&other),
+                };
+                if forwarded {
+                    sse_builder = sse_builder.header(name, value);
                 }
-                sse_builder = sse_builder.header(name, value);
             }
             sse_builder = sse_builder.header("cache-control", "no-cache");
-            sse_builder = sse_builder.server_header(&config);
             if let Some((name, id)) = &request_id {
                 sse_builder = sse_builder.header(name, id);
             }
@@ -2175,6 +2252,16 @@ impl QuicListener {
                     .and_then(|v| v.to_str().ok());
                 sse_builder = add_cors_headers_to_builder(sse_builder, cors, req_origin);
             }
+            // The route's overrides and the security headers, as on every
+            // other response (and the configured Server)
+            sse_builder = super::apply_response_policy_headers(
+                sse_builder,
+                Some(route),
+                &conn_headers.response_headers,
+                conn_headers.server.as_ref(),
+                host.as_deref(),
+                &path,
+            );
             stream.send_response(sse_builder.body(())?).await?;
 
             let mut body_stream = stream_body;
@@ -2252,7 +2339,11 @@ impl QuicListener {
         // HEAD is buffered too, but its body is empty by definition, so that
         // costs nothing and keeps the length logic below in one place.
         let cache_limit = cache.config.max_body_size_bytes;
+        // A document with fields to strip is read whole and stripped, and,
+        // as on TCP, not kept by the cache
+        let strip_json = method != "HEAD" && crate::json_strip::applies(route, &stream_headers);
         let will_cache = method == "GET"
+            && !strip_json
             && cache_plan.is_some()
             && crate::cache::may_store(&stream_headers, cache_limit);
 
@@ -2276,6 +2367,29 @@ impl QuicListener {
                 lease.release();
             }
             Some(body)
+        } else if strip_json {
+            let whole = http_body_util::Limited::new(stream_body, crate::json_strip::MAX_BYTES)
+                .collect()
+                .await
+                .map_err(|e| {
+                    body_failed();
+                    anyhow::anyhow!("Failed to read a response body to strip: {}", e)
+                })?
+                .to_bytes();
+            if let Some(lease) = backend_lease.take() {
+                lease.release();
+            }
+            let stripped = crate::json_strip::strip(
+                whole,
+                &route.strip_response_json_fields,
+                &mut stream_headers,
+            )
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "A response to strip fields from does not decode as its Content-Encoding says"
+                )
+            })?;
+            Some(stripped)
         } else if will_cache {
             // Read no further than the cache's own limit: a longer body is not
             // kept, so it is not held either.

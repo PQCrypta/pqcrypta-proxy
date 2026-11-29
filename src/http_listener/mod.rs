@@ -250,8 +250,9 @@ pub(crate) struct ProxiedPeerService<S> {
     inner: S,
     peer: Option<SocketAddr>,
     /// The connection's place under the connection limits: the service is
-    /// the connection's own, so its last copy goes when the connection does.
-    _slot: Arc<crate::conn_limits::ConnectionSlot>,
+    /// the connection's own, so its last copy goes when the connection does,
+    /// and a tunnel opened from one of its requests holds one of its own.
+    slot: Arc<crate::conn_limits::ConnectionSlot>,
 }
 
 impl<S, B> tower::Service<Request<B>> for ProxiedPeerService<S>
@@ -270,12 +271,89 @@ where
         if let Some(peer) = self.peer {
             req.extensions_mut().insert(ProxiedPeer(peer));
         }
+        req.extensions_mut()
+            .insert(crate::conn_limits::HeldSlot(Arc::clone(&self.slot)));
         self.inner.call(req)
+    }
+}
+
+/// A client connection's socket, and the client a trusted load balancer's
+/// PROXY header named for it ([`proxied_peer`]), where it named one: what
+/// the TLS stream carries up to where the handshake's facts are read, so
+/// they are the client's.
+pub(crate) struct PeerStream {
+    inner: TcpStream,
+    proxied: Option<SocketAddr>,
+}
+
+impl tokio::io::AsyncRead for PeerStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PeerStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// The client a transport is for, where a PROXY header named one.
+pub(crate) trait ClientPeer {
+    fn client_peer(&self) -> Option<SocketAddr> {
+        None
+    }
+}
+
+impl ClientPeer for TcpStream {}
+
+impl PeerStream {
+    /// The socket, for what reads it before TLS does (the ClientHello peek)
+    pub(crate) fn tcp(&self) -> &TcpStream {
+        &self.inner
+    }
+}
+
+impl ClientPeer for PeerStream {
+    fn client_peer(&self) -> Option<SocketAddr> {
+        self.proxied
     }
 }
 
 /// What a TLS stream reports once its handshake is done.
 pub(crate) trait HandshakeSource {
+    /// The client a trusted load balancer's PROXY header named for this
+    /// connection, where it named one.
+    fn proxied_peer(&self) -> Option<SocketAddr> {
+        None
+    }
     fn handshake_facts(&self) -> crate::tls_acceptor::HandshakeFacts;
     fn client_cert_present(&self) -> bool;
     /// Complete by the time a stream is returned, unless it serves early data.
@@ -286,8 +364,11 @@ pub(crate) trait HandshakeSource {
 
 impl<T> HandshakeSource for crate::early_data::EarlyRustls<T>
 where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ClientPeer,
 {
+    fn proxied_peer(&self) -> Option<SocketAddr> {
+        self.io.client_peer()
+    }
     fn handshake_facts(&self) -> crate::tls_acceptor::HandshakeFacts {
         crate::tls_acceptor::HandshakeFacts::from_connection(self.connection())
     }
@@ -304,8 +385,11 @@ where
 #[cfg(feature = "pqc")]
 impl<T> HandshakeSource for crate::early_data::EarlyOpenssl<T>
 where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ClientPeer,
 {
+    fn proxied_peer(&self) -> Option<SocketAddr> {
+        self.inner.get_ref().client_peer()
+    }
     fn handshake_facts(&self) -> crate::tls_acceptor::HandshakeFacts {
         pqc_handshake_facts(self.ssl())
     }
@@ -317,7 +401,10 @@ where
     }
 }
 
-impl<T> HandshakeSource for tokio_rustls::server::TlsStream<T> {
+impl<T: ClientPeer> HandshakeSource for tokio_rustls::server::TlsStream<T> {
+    fn proxied_peer(&self) -> Option<SocketAddr> {
+        self.get_ref().0.client_peer()
+    }
     fn handshake_facts(&self) -> crate::tls_acceptor::HandshakeFacts {
         crate::tls_acceptor::HandshakeFacts::from_connection(self.get_ref().1)
     }
@@ -330,7 +417,10 @@ impl<T> HandshakeSource for tokio_rustls::server::TlsStream<T> {
 }
 
 #[cfg(feature = "pqc")]
-impl<T> HandshakeSource for tokio_openssl::SslStream<T> {
+impl<T: ClientPeer> HandshakeSource for tokio_openssl::SslStream<T> {
+    fn proxied_peer(&self) -> Option<SocketAddr> {
+        self.get_ref().client_peer()
+    }
     fn handshake_facts(&self) -> crate::tls_acceptor::HandshakeFacts {
         pqc_handshake_facts(self.ssl())
     }
@@ -391,6 +481,9 @@ where
                     return Err(e);
                 }
             };
+            // The client: the one a trusted load balancer's PROXY header
+            // named, where there was one, as on the other listeners
+            let remote_addr = stream.proxied_peer().unwrap_or(remote_addr);
             let handshake = stream.handshake_facts();
             metrics
                 .tls
@@ -481,13 +574,13 @@ where
 }
 
 impl<S: Send + 'static> Accept<tokio::net::TcpStream, S> for TcpAcceptor {
-    type Stream = tokio::net::TcpStream;
+    type Stream = PeerStream;
     type Service = ProxiedPeerService<S>;
     type Future = std::pin::Pin<
         Box<dyn Future<Output = std::io::Result<(Self::Stream, Self::Service)>> + Send>,
     >;
 
-    fn accept(&self, mut stream: Self::Stream, service: S) -> Self::Future {
+    fn accept(&self, mut stream: TcpStream, service: S) -> Self::Future {
         let this = self.clone();
         Box::pin(async move {
             let peer = stream.peer_addr()?;
@@ -520,11 +613,14 @@ impl<S: Send + 'static> Accept<tokio::net::TcpStream, S> for TcpAcceptor {
                 ));
             };
             Ok((
-                stream,
+                PeerStream {
+                    inner: stream,
+                    proxied,
+                },
                 ProxiedPeerService {
                     inner: service,
                     peer: proxied,
-                    _slot: Arc::new(slot),
+                    slot: Arc::new(slot),
                 },
             ))
         })
@@ -626,43 +722,12 @@ fn server_header_value(config: &ProxyConfig) -> Option<HeaderValue> {
     }
 }
 
-/// Largest body buffered for `strip_response_json_fields`.
-const STRIP_JSON_MAX_BYTES: usize = 100 * 1024 * 1024;
-
 /// How a proxied response body leaves the proxy.
 enum BodySource {
     /// Forwarded as it arrives.
     Streamed(Body),
     /// Held whole because a transformation needed the complete document.
     Buffered(bytes::Bytes),
-}
-
-/// Remove `fields` from a JSON object body (e.g. Frappe's `exc` traces),
-/// correcting Content-Length. Anything that is not a JSON object is returned
-/// untouched.
-fn strip_json_fields(
-    bytes: bytes::Bytes,
-    fields: &[String],
-    headers: &mut HeaderMap,
-) -> bytes::Bytes {
-    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return bytes;
-    };
-    let Some(obj) = json.as_object_mut() else {
-        return bytes;
-    };
-    for field in fields {
-        obj.remove(field.as_str());
-    }
-    match serde_json::to_vec(&json) {
-        Ok(stripped) => {
-            if let Ok(v) = HeaderValue::from_str(&stripped.len().to_string()) {
-                headers.insert(header::CONTENT_LENGTH, v);
-            }
-            stripped.into()
-        }
-        Err(_) => bytes,
-    }
 }
 
 /// Forward `body` as a stream, counting its bytes, and write the access-log
@@ -1275,7 +1340,7 @@ pub async fn run_http_listener(
             rate_limiter: advanced_rate_limiter,
             fingerprint_extractor: fingerprint_extractor.clone(),
         },
-        config_updates,
+        config_updates.clone(),
     );
 
     // Build TLS config using the per-domain SNI resolver (no single cert required),
@@ -1306,6 +1371,7 @@ pub async fn run_http_listener(
         refresh_on_tls_reload(
             "HTTPS listener",
             &config,
+            config_updates,
             Arc::clone(&resolver),
             true,
             move |config, resolver| {
@@ -1798,7 +1864,7 @@ pub async fn run_http_listener_with_fingerprint_and_resolver(
             rate_limiter: advanced_rate_limiter,
             fingerprint_extractor: fingerprint_extractor.clone(),
         },
-        config_updates,
+        config_updates.clone(),
     );
 
     // Build rustls server config (h2 + http/1.1).
@@ -1821,6 +1887,7 @@ pub async fn run_http_listener_with_fingerprint_and_resolver(
         refresh_on_tls_reload(
             "fingerprinting HTTPS listener",
             &config,
+            config_updates,
             Arc::clone(&resolver),
             owns_resolver,
             fingerprinting_configs,
@@ -1872,8 +1939,9 @@ pub async fn run_http_listener_with_fingerprint_and_resolver(
                 let proxy_trusted = proxy_trusted.clone();
                 let conn_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
-                    // Held until the connection ends
-                    let _slot = slot;
+                    // Held until the connection ends, and by a tunnel
+                    // opened from it until the tunnel does
+                    let activity = crate::conn_limits::Activity::holding(slot);
                     let mut stream = stream;
                     // PROXY header from a trusted load balancer, read in the
                     // connection's own task so a slow one cannot stall accept().
@@ -1882,7 +1950,7 @@ pub async fn run_http_listener_with_fingerprint_and_resolver(
                         Ok(None) => remote_addr,
                         Err(_) => return,
                     };
-                    handle_fingerprinted_connection(stream, remote_addr, acceptor, app, conn_metrics_clone, times, conn_shutdown).await;
+                    handle_fingerprinted_connection(stream, remote_addr, activity, acceptor, app, conn_metrics_clone, times, conn_shutdown).await;
                 });
             }
 
@@ -1940,15 +2008,41 @@ fn fingerprinting_configs(
     Ok((main, http11_only))
 }
 
+/// What a rustls listener's TLS configuration is built from: `[tls]`,
+/// `[pqc]`, `server.http11_only_hosts`, and whether client certificates are
+/// asked for (`tls.require_client_cert`, or a route that needs one). A
+/// reloaded configuration that leaves these as they were has nothing to
+/// rebuild, and keeps the session tickets its listeners issued.
+fn rustls_tls_identity(config: &ProxyConfig) -> String {
+    let client_auth = match config.client_auth() {
+        crate::config::ClientAuth::None => "none",
+        crate::config::ClientAuth::Requested => "requested",
+        crate::config::ClientAuth::Required => "required",
+    };
+    serde_json::to_string(&(
+        &config.pqc,
+        &config.tls,
+        &config.server.http11_only_hosts,
+        client_auth,
+    ))
+    .unwrap_or_default()
+}
+
 /// Rebuild a TCP listener's rustls configuration after every TLS reload
-/// (`ech_config::reloads`) and hand it to `install`. The configuration carries
-/// the ECH configs: without this, a rotated ECH key that DNS already published
-/// was accepted over QUIC only, and TCP clients' ECH failed until a restart.
-/// A listener with a certificate resolver of its own (`owns_resolver`) reloads
+/// (`ech_config::reloads`) and every reloaded configuration that changes its
+/// TLS settings ([`rustls_tls_identity`]), and hand it to `install`. The
+/// configuration carries the ECH configs: without this, a rotated ECH key that
+/// DNS already published was accepted over QUIC only, and TCP clients' ECH
+/// failed until a restart. It carries `[tls]` and `[pqc]` too, which a reload
+/// changed for the OpenSSL listener alone: a rustls listener, and a client the
+/// OpenSSL listener hands to one (an ECH offer), kept the startup policy (its
+/// 0-RTT, minimum version, groups, client certificates) until a restart. A
+/// listener with a certificate resolver of its own (`owns_resolver`) reloads
 /// it first; the shared one is reloaded by the TLS provider, which signals.
 fn refresh_on_tls_reload<T: Send + 'static>(
     what: &'static str,
-    config: &Arc<ProxyConfig>,
+    initial: &ProxyConfig,
+    mut updates: watch::Receiver<Arc<ProxyConfig>>,
     resolver: std::sync::Arc<crate::tls::MultiDomainCertResolver>,
     owns_resolver: bool,
     rebuild: impl Fn(
@@ -1959,21 +2053,41 @@ fn refresh_on_tls_reload<T: Send + 'static>(
         + 'static,
     install: impl Fn(T) + Send + 'static,
 ) {
-    let config = Arc::clone(config);
+    let mut applied = rustls_tls_identity(initial);
     let mut reloads = crate::ech_config::reloads();
     tokio::spawn(async move {
-        while reloads.changed().await.is_ok() {
-            if owns_resolver {
-                if let Err(e) = resolver.reload() {
-                    warn!("{what}: certificates not reloaded: {e}");
+        let mut reloads_open = true;
+        loop {
+            let (config, why) = tokio::select! {
+                changed = updates.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let config = updates.borrow_and_update().clone();
+                    if rustls_tls_identity(&config) == applied {
+                        continue;
+                    }
+                    (config, "the reloaded configuration's TLS settings")
                 }
-            }
+                changed = reloads.changed(), if reloads_open => {
+                    if changed.is_err() {
+                        reloads_open = false;
+                        continue;
+                    }
+                    reloads.borrow_and_update();
+                    if owns_resolver {
+                        if let Err(e) = resolver.reload() {
+                            warn!("{what}: certificates not reloaded: {e}");
+                        }
+                    }
+                    (updates.borrow().clone(), "the current ECH configs and certificates")
+                }
+            };
             match rebuild(&config, &resolver) {
                 Ok(built) => {
                     install(built);
-                    info!(
-                        "🔏 {what}: TLS configuration rebuilt with the current ECH configs and certificates"
-                    );
+                    applied = rustls_tls_identity(&config);
+                    info!("🔏 {what}: TLS configuration rebuilt with {why}");
                 }
                 Err(e) => warn!(
                     "{what}: TLS configuration not rebuilt after a TLS reload, keeping the previous one: {e}"
@@ -2026,9 +2140,11 @@ fn build_fingerprinting_acceptor(
 }
 
 /// Handle a single connection with fingerprinting
+#[expect(clippy::too_many_arguments)]
 async fn handle_fingerprinted_connection<S>(
     stream: TcpStream,
     remote_addr: SocketAddr,
+    activity: Arc<crate::conn_limits::Activity>,
     acceptor: Arc<FingerprintingTlsAcceptor>,
     app: S,
     metrics: Arc<MetricsRegistry>,
@@ -2111,12 +2227,15 @@ async fn handle_fingerprinted_connection<S>(
     );
 
     // Create service that injects fingerprint headers and routes to axum
-    let activity = crate::conn_limits::Activity::new();
     let exchanges = Arc::clone(&activity);
     let service = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
         let ci = conn_info.clone();
         let router = app.clone();
         let flight = exchanges.begin();
+        req.extensions_mut()
+            .insert(crate::conn_limits::ConnectionActivity(Arc::clone(
+                &exchanges,
+            )));
 
         async move {
             // Every connection-derived header, strip-then-set; see
@@ -2213,14 +2332,19 @@ pub async fn run_http_listener_pqc_with_fingerprint(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Read once here: `config` is moved into builders further down in
     // several of these functions.
-    let nodelay = config.server.tcp_nodelay;
-    let times = ConnectionTimes::of(&config);
     let proxy_trusted: Arc<[ipnet::IpNet]> = config.server.proxy_protocol_trusted.clone().into();
     let proxy_timeout = std::time::Duration::from_millis(config.server.proxy_protocol_timeout_ms);
+    // The configuration a connection is accepted under: the latest reloaded
+    // (its socket options, times, fingerprinting and 0-RTT), not the one
+    // the listener started with
+    let latest = config_updates.clone();
+    let ech_updates = config_updates.clone();
     // SEC-002: with 0-RTT on, accepted through SSL_read_early_data and served
     // before the handshake completes, behind the same replay guard as the
-    // rustls listener -- this one applied none.
-    let zero_rtt = config.tls.enable_0rtt.then(|| {
+    // rustls listener -- this one applied none. Made when 0-RTT is first on
+    // and kept while it is, with what it has seen; a reload that turns 0-RTT
+    // off turns it off here.
+    let mut zero_rtt = config.tls.enable_0rtt.then(|| {
         crate::tls_acceptor::ZeroRttReplayGuard::from_config(
             &config.tls.zero_rtt_replay_protection,
             config.tls.zero_rtt_nonce_window_secs,
@@ -2282,19 +2406,44 @@ pub async fn run_http_listener_pqc_with_fingerprint(
             .map(Arc::new),
         ));
     {
-        let (routes, config, resolver) = (
-            Arc::clone(&ech_routes),
-            Arc::clone(&config),
-            Arc::clone(&rustls_resolver),
-        );
+        let (routes, resolver) = (Arc::clone(&ech_routes), Arc::clone(&rustls_resolver));
         let (extractor, state) = (fingerprint_extractor.clone(), security_state.clone());
         let mut reloads = crate::ech_config::reloads();
+        let mut updates = ech_updates;
+        let mut applied = rustls_tls_identity(&config);
         tokio::spawn(async move {
-            while reloads.changed().await.is_ok() {
+            let mut reloads_open = true;
+            loop {
+                // After a TLS reload, and after a reloaded configuration
+                // that changes the rustls acceptor's TLS settings, which it
+                // is built from as the rustls listeners are
+                let config = tokio::select! {
+                    changed = updates.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let config = updates.borrow_and_update().clone();
+                        if rustls_tls_identity(&config) == applied {
+                            continue;
+                        }
+                        config
+                    }
+                    changed = reloads.changed(), if reloads_open => {
+                        if changed.is_err() {
+                            reloads_open = false;
+                            continue;
+                        }
+                        reloads.borrow_and_update();
+                        updates.borrow().clone()
+                    }
+                };
                 let previous = routes.load_full();
                 match current_ech_route(previous.as_deref(), &config, &resolver, &extractor, &state)
                 {
-                    Ok(route) => routes.store(route.map(Arc::new)),
+                    Ok(route) => {
+                        routes.store(route.map(Arc::new));
+                        applied = rustls_tls_identity(&config);
+                    }
                     Err(e) => warn!(
                         "ECH over TCP: route not rebuilt after a TLS reload, keeping the previous one: {e}"
                     ),
@@ -2384,23 +2533,32 @@ pub async fn run_http_listener_pqc_with_fingerprint(
                 // listeners it owns via `NoDelayAcceptor`; this accept loop is
                 // ours, so it has to do it here. Keep-alive probes go on with
                 // it, so a peer that has gone is noticed.
-                crate::conn_limits::tune_client_socket(&stream, nodelay, times.idle);
+                let current = Arc::clone(&latest.borrow());
+                let times = ConnectionTimes::of(&current);
+                crate::conn_limits::tune_client_socket(&stream, current.server.tcp_nodelay, times.idle);
+                if current.tls.enable_0rtt && zero_rtt.is_none() {
+                    zero_rtt = Some(crate::tls_acceptor::ZeroRttReplayGuard::from_config(
+                        &current.tls.zero_rtt_replay_protection,
+                        current.tls.zero_rtt_nonce_window_secs,
+                    ));
+                }
 
                 // Clone resources for spawned task
                 let ssl_ctx = ssl_context.load_full();
                 let fp_extractor = fingerprint_extractor.clone();
                 let sec_state = security_state.clone();
-                let fp_config = config.fingerprint.clone();
+                let fp_config = current.fingerprint.clone();
                 let router = app.clone();
                 let conn_metrics_clone = conn_metrics.clone();
                 let proxy_trusted = proxy_trusted.clone();
-                let zero_rtt = zero_rtt.clone();
+                let zero_rtt = zero_rtt.clone().filter(|_| current.tls.enable_0rtt);
                 let conn_shutdown = shutdown_rx.clone();
                 let ech_route = ech_routes.load_full().map(|route| EchRoute::clone(&route));
 
                 tokio::spawn(async move {
-                    // Held until the connection ends
-                    let _slot = slot;
+                    // Held until the connection ends, and by a tunnel
+                    // opened from it until the tunnel does
+                    let activity = crate::conn_limits::Activity::holding(slot);
                     let mut stream = stream;
                     // PROXY header from a trusted load balancer, read in the
                     // connection's own task so a slow one cannot stall accept().
@@ -2415,6 +2573,7 @@ pub async fn run_http_listener_pqc_with_fingerprint(
                     Box::pin(handle_pqc_fingerprinted_connection(
                         stream,
                         remote_addr,
+                        activity,
                         ech_route,
                         ssl_ctx,
                         fp_extractor,
@@ -2546,17 +2705,17 @@ fn current_ech_route(
     }))
 }
 
-/// How many bytes of `buf` (a peek of `n`) make the first TLS record whole:
-/// the 5-byte header, then the length it gives, at most the buffer. `n` itself
-/// for something that is not a handshake record.
+/// How many bytes of `buf` (a peek of `n`) make the ClientHello whole: the
+/// records it is in, as many as it spans (RFC 8446 section 5.1), at most the
+/// buffer. `n` itself for something that is not a ClientHello's records.
 pub(crate) fn client_hello_needs(buf: &[u8], n: usize) -> usize {
-    if n == 0 || buf[0] != 22 {
+    if n == 0 {
         return n;
     }
-    if n < 5 {
-        return 5;
+    match crate::tls_acceptor::client_hello_records(&buf[..n]) {
+        crate::tls_acceptor::HelloRecords::Needs(need) => need.min(buf.len()),
+        _ => n,
     }
-    (5 + usize::from(u16::from_be_bytes([buf[3], buf[4]]))).min(buf.len())
 }
 
 /// Peek the ClientHello's TLS record until it is whole (its length is in the
@@ -2657,6 +2816,7 @@ async fn wait_for_record(
 async fn handle_pqc_fingerprinted_connection<S>(
     stream: TcpStream,
     remote_addr: SocketAddr,
+    activity: Arc<crate::conn_limits::Activity>,
     // Where a ClientHello OpenSSL cannot serve goes (an ECH offer, a
     // signature_algorithms_cert it would refuse); None with pqc.provider = "openssl"
     ech_route: Option<EchRoute>,
@@ -2732,6 +2892,7 @@ async fn handle_pqc_fingerprinted_connection<S>(
             handle_fingerprinted_connection(
                 stream,
                 remote_addr,
+                activity,
                 route.acceptor,
                 app,
                 metrics,
@@ -2908,12 +3069,15 @@ async fn handle_pqc_fingerprinted_connection<S>(
     );
 
     // Create service that injects fingerprint headers
-    let activity = crate::conn_limits::Activity::new();
     let exchanges = Arc::clone(&activity);
     let service = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
         let ci = conn_info.clone();
         let router = app.clone();
         let flight = exchanges.begin();
+        req.extensions_mut()
+            .insert(crate::conn_limits::ConnectionActivity(Arc::clone(
+                &exchanges,
+            )));
 
         async move {
             // Every connection-derived header, strip-then-set; see
@@ -3203,6 +3367,8 @@ pub(crate) fn backend_request_headers(
             }
         }
     }
+    // A route that strips fields from its responses reads them whole
+    crate::json_strip::prepare_backend_request(route, &mut h);
     h
 }
 
@@ -3949,8 +4115,10 @@ async fn proxy_handler(
                 &route,
                 request_id.as_ref(),
             );
+            let hold = crate::conn_limits::TunnelHold::of(req.extensions());
             return handle_websocket_tunnel(
                 &backend_cfg,
+                hold,
                 forwarded,
                 (!ws_extended_connect)
                     .then(|| headers.get(header::SEC_WEBSOCKET_KEY).cloned())
@@ -4011,32 +4179,53 @@ async fn proxy_handler(
             None => body,
         };
 
-        // Buffer request body when shadow mirroring is configured on this route.
-        // Only incurs allocation cost when a shadow backend is configured with percent > 0.
-        // Both shadow_body_bytes and forward_body are derived from a single move of `body`
-        // so the borrow checker is satisfied regardless of which branch is taken.
-        let needs_shadow = route
+        // Mirroring (route.shadow): the share of requests it names, decided
+        // first, so only a request that is mirrored is read whole, and only
+        // where a mirror has room to run (MAX_SHADOWS_IN_FLIGHT). Its body is
+        // read as every buffered body is (security::whole_body), and a body
+        // refused there is refused, not forwarded empty. The mirror and the
+        // request share the one copy, counted in the body budget until both
+        // are done with it.
+        let shadow = route
             .shadow
             .as_ref()
-            .map(|s| !s.backend.is_empty() && s.percent > 0)
-            .unwrap_or(false);
-        let (shadow_body_bytes, forward_body) = if needs_shadow {
-            match axum::body::to_bytes(body, usize::MAX).await {
-                Ok(b) => {
-                    let fwd = Body::from(b.clone());
-                    (Some(b), fwd)
-                }
-                Err(e) => {
-                    error!(
-                        "Failed to buffer request body for shadow mirroring (shadow skipped): {}",
-                        e
+            .filter(|s| !s.backend.is_empty() && rand::random_range(0..100u8) < s.percent.min(100))
+            .and_then(|s| match state.config.get_backend(&s.backend) {
+                Some(backend) => Some((s, backend)),
+                None => {
+                    warn!(
+                        "Shadow backend '{}' not found in config for route {:?}",
+                        s.backend, route.name
                     );
-                    (None, Body::empty())
+                    None
+                }
+            })
+            .and_then(|(s, backend)| shadow_room().map(|room| (s, backend, room)));
+        let (shadow, forward_body) = match shadow {
+            Some((shadow_cfg, shadow_backend, room)) => {
+                let mut memory = crate::body_budget::Reservation::new();
+                match crate::security::whole_body(&state.security, body, &mut memory).await {
+                    Ok(read) => {
+                        let bytes = bytes::Bytes::from(read);
+                        let held = ShadowHold {
+                            _room: room,
+                            memory: Arc::new(memory),
+                        };
+                        let forward = Body::new(HoldingBody {
+                            body: Body::from(bytes.clone()),
+                            _held: Arc::clone(&held.memory),
+                        });
+                        (Some((shadow_cfg, shadow_backend, held, bytes)), forward)
+                    }
+                    Err(refusal) => return *refusal,
                 }
             }
-        } else {
-            (None, body)
+            None => (None, body),
         };
+        // The mirror's fields are the request's own, as the backend gets them
+        let shadow_headers = shadow
+            .as_ref()
+            .and_then(|_| proxy_req.headers_ref().cloned());
 
         // Build and send request
         let proxy_request = match proxy_req.body(forward_body) {
@@ -4050,31 +4239,21 @@ async fn proxy_handler(
 
         // Shadow mirroring: spawn fire-and-forget task concurrently with primary forward.
         // The client only receives the primary response; shadow response is logged + discarded.
-        if let (Some(shadow_cfg), Some(shadow_bytes)) = (&route.shadow, &shadow_body_bytes) {
-            let roll: u8 = rand::random_range(0..100);
-            if roll < shadow_cfg.percent.min(100) {
-                if let Some(shadow_backend) = state.config.get_backend(&shadow_cfg.backend) {
-                    spawn_shadow_request(
-                        shadow_cfg,
-                        shadow_bytes.clone(),
-                        shadow_backend,
-                        &method,
-                        &headers,
-                        &host,
-                        &path,
-                        &query,
-                        client_addr,
-                        state.port,
-                        &route.add_headers,
-                        state.backend_client.clone(),
-                    );
-                } else {
-                    warn!(
-                        "Shadow backend '{}' not found in config for route {:?}",
-                        shadow_cfg.backend, route.name
-                    );
-                }
-            }
+        if let (Some((shadow_cfg, shadow_backend, held, bytes)), Some(fields)) =
+            (shadow, shadow_headers)
+        {
+            spawn_shadow_request(
+                shadow_cfg,
+                ShadowRequest {
+                    method: method.clone(),
+                    uri: format!("{path}{query}"),
+                    headers: fields,
+                    body: bytes,
+                },
+                held,
+                shadow_backend,
+                state.backend_client.clone(),
+            );
         }
 
         // Send request to backend (using appropriate client), bounded by the
@@ -4341,20 +4520,24 @@ async fn proxy_handler(
                 // needs the whole document, and there a body that cannot be read is
                 // a 502, never an empty 200. The live body holds the backend
                 // connection open, so releasing the pool slot below does not cut it.
-                let strip_json = !route.strip_response_json_fields.is_empty()
-                    && parts
-                        .headers
-                        .get(header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .is_some_and(|ct| ct.contains("application/json"));
+                let strip_json = crate::json_strip::applies(&route, &parts.headers);
                 let body_source = if strip_json {
-                    match axum::body::to_bytes(Body::new(incoming_body), STRIP_JSON_MAX_BYTES).await
-                    {
-                        Ok(bytes) => BodySource::Buffered(strip_json_fields(
+                    let read = axum::body::to_bytes(
+                        Body::new(incoming_body),
+                        crate::json_strip::MAX_BYTES,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| {
+                        crate::json_strip::strip(
                             bytes,
                             &route.strip_response_json_fields,
                             &mut parts.headers,
-                        )),
+                        )
+                        .map_err(|_| "its Content-Encoding does not decode".to_string())
+                    });
+                    match read {
+                        Ok(bytes) => BodySource::Buffered(bytes),
                         Err(e) => {
                             warn!("Could not buffer {} for JSON field stripping: {}", path, e);
                             if let (Some(server), Some(ref pn)) = (&pool_server, &pool_name) {
@@ -4700,79 +4883,104 @@ async fn proxy_handler(
     }
 }
 
+/// How many mirrored requests may be in flight at once; past it a request
+/// is not mirrored. Each holds its body, so their number bounds the memory
+/// a slow or hung shadow backend can keep.
+const MAX_SHADOWS_IN_FLIGHT: usize = 256;
+
+static SHADOWS_IN_FLIGHT: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_SHADOWS_IN_FLIGHT)));
+
+/// A place among the mirrors in flight, on every listener; None when
+/// [`MAX_SHADOWS_IN_FLIGHT`] are, and the request is not mirrored.
+pub(crate) fn shadow_room() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let room = Arc::clone(&SHADOWS_IN_FLIGHT).try_acquire_owned().ok();
+    if room.is_none() {
+        debug!("Not mirrored: {MAX_SHADOWS_IN_FLIGHT} mirrors in flight");
+    }
+    room
+}
+
+/// What a mirror holds while it runs: its place among those in flight, and a
+/// share of its body's place in the body budget, which the forwarded body
+/// holds too.
+struct ShadowHold {
+    _room: tokio::sync::OwnedSemaphorePermit,
+    memory: Arc<crate::body_budget::Reservation>,
+}
+
+/// A body that holds something (a body-budget share) until it is sent or
+/// dropped.
+struct HoldingBody<T> {
+    body: Body,
+    _held: T,
+}
+
+impl<T: Unpin + Send + 'static> hyper::body::Body for HoldingBody<T> {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, axum::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// The request a mirror sends: the request's own, as its backend got it.
+struct ShadowRequest {
+    method: Method,
+    uri: String,
+    headers: HeaderMap,
+    body: bytes::Bytes,
+}
+
 /// Spawn a fire-and-forget shadow request to a secondary backend.
 ///
 /// The spawned task runs independently of the caller; the client never sees the shadow
-/// response.  All configurable values (timeout, marker header name/value, logging) come
-/// from [`ShadowConfig`] — nothing is hardcoded.
-#[expect(clippy::too_many_arguments)]
+/// response. The whole exchange, the response's body included, is held to the shadow's
+/// `timeout_ms`, and the body is read and let go piece by piece, never held. All
+/// configurable values (timeout, marker header name/value, logging) come from
+/// [`ShadowConfig`] — nothing is hardcoded.
 fn spawn_shadow_request(
     shadow_cfg: &ShadowConfig,
-    body_bytes: bytes::Bytes,
+    request: ShadowRequest,
+    held: ShadowHold,
     shadow_backend: &BackendConfig,
-    method: &Method,
-    headers: &HeaderMap,
-    host: &str,
-    path: &str,
-    query: &str,
-    client_addr: SocketAddr,
-    proxy_port: u16,
-    route_add_headers: &std::collections::HashMap<String, String>,
     backend_client: Arc<BackendClient<Body>>,
 ) {
     let shadow_backend = shadow_backend.clone();
-    let shadow_path = format!("{path}{query}");
-
-    // Clone all values needed inside the spawned task
     let timeout_ms = shadow_cfg.timeout_ms;
-    let shdr_name = shadow_cfg.shadow_header.clone();
-    let shdr_val = shadow_cfg.shadow_header_value.clone();
     let log_responses = shadow_cfg.log_responses;
     let backend_name = shadow_cfg.backend.clone();
-    let method = method.clone();
-    let headers = headers.clone();
-    let host = host.to_owned();
-    let add_headers = route_add_headers.clone();
+    let mut headers = request.headers;
+    // Shadow marker header — configurable name and value
+    if let (Ok(name), Ok(value)) = (
+        header::HeaderName::from_bytes(shadow_cfg.shadow_header.as_bytes()),
+        HeaderValue::from_str(&shadow_cfg.shadow_header_value),
+    ) {
+        headers.insert(name, value);
+    }
 
     tokio::task::spawn(async move {
+        let _held = held;
         let start = std::time::Instant::now();
-
-        let mut req_builder = Request::builder().method(method).uri(shadow_path.as_str());
-
-        if let Some(h) = req_builder.headers_mut() {
-            copy_forwardable_headers(&headers, h);
-            // Correct Host for shadow backend
-            if let Ok(v) = HeaderValue::from_str(&host) {
-                h.insert(header::HOST, v);
-            }
-            // Forwarded-for headers
-            if let Ok(v) = HeaderValue::from_str(&client_addr.ip().to_string()) {
-                h.insert("x-real-ip", v.clone());
-                h.insert("x-forwarded-for", v);
-            }
-            h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-            if let Ok(v) = HeaderValue::from_str(&proxy_port.to_string()) {
-                h.insert("x-forwarded-port", v);
-            }
-            // Route add_headers
-            for (key, value) in &add_headers {
-                if let (Ok(hn), Ok(hv)) = (
-                    header::HeaderName::from_bytes(key.as_bytes()),
-                    HeaderValue::from_str(value),
-                ) {
-                    h.insert(hn, hv);
-                }
-            }
-            // Shadow marker header — configurable name and value
-            if let (Ok(hn), Ok(hv)) = (
-                header::HeaderName::from_bytes(shdr_name.as_bytes()),
-                HeaderValue::from_str(&shdr_val),
-            ) {
-                h.insert(hn, hv);
-            }
+        let mut builder = Request::builder()
+            .method(request.method)
+            .uri(request.uri.as_str());
+        if let Some(h) = builder.headers_mut() {
+            *h = headers;
         }
-
-        let shadow_req = match req_builder.body(Body::from(body_bytes)) {
+        let shadow_req = match builder.body(Body::from(request.body)) {
             Ok(r) => r,
             Err(e) => {
                 warn!(
@@ -4783,22 +4991,25 @@ fn spawn_shadow_request(
             }
         };
 
-        let result = tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            backend_client.send(&shadow_backend, shadow_req),
-        )
-        .await;
-
-        match result {
-            Ok(Ok((resp, lease))) => {
-                let status = resp.status();
-                // Read to the end so the connection can be reused.
-                if http_body_util::BodyExt::collect(resp.into_body())
-                    .await
-                    .is_ok()
-                {
-                    lease.release();
+        let exchange = async {
+            let (resp, lease) = backend_client.send(&shadow_backend, shadow_req).await?;
+            let status = resp.status();
+            // Read to the end, and let go of, so the connection can be reused
+            let mut body = resp.into_body();
+            let whole = loop {
+                match http_body_util::BodyExt::frame(&mut body).await {
+                    None => break true,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break false,
                 }
+            };
+            if whole {
+                lease.release();
+            }
+            Ok::<_, anyhow::Error>(status)
+        };
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), exchange).await {
+            Ok(Ok(status)) => {
                 if log_responses {
                     info!(
                         "Shadow → '{}' status={} latency={}ms",
@@ -4819,6 +5030,15 @@ fn spawn_shadow_request(
             }
         }
     });
+}
+
+/// Whether `host` (a Host with its port taken off) may be named in a
+/// redirect: a host name, an IPv4 address, or a bracketed IPv6 address.
+fn redirect_host_is_valid(host: &str) -> bool {
+    if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return v6.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    host.parse::<std::net::Ipv4Addr>().is_ok() || crate::host_names::is_host_name(host)
 }
 
 /// Run HTTP redirect server (port 80 → HTTPS) with ACME HTTP-01 challenge support
@@ -4861,8 +5081,25 @@ pub async fn run_http_redirect_server<S: std::hash::BuildHasher + Send + Sync + 
         let challenges = acme_challenges.clone();
         let (permitted, redirect_to_https, redirect_status, canon) = {
             let config = config.borrow();
+            // The hosts a redirect may name: `allowed_domains`, or, when it
+            // lists none, the hosts the routes serve. A Host no route serves
+            // has nothing at the other end of the redirect
+            let mut permitted = lower(&config.http_redirect.allowed_domains);
+            // A route without a host serves every host: then any host may be
+            // named, as long as it is a host (redirect_host_is_valid)
+            let serves_any = config.routes.iter().any(|r| r.host.is_none());
+            if permitted.is_empty() && !serves_any {
+                permitted = config
+                    .routes
+                    .iter()
+                    .filter_map(|r| r.host.as_deref())
+                    .map(|h| crate::config::host_without_port(&h.to_ascii_lowercase()).to_string())
+                    .collect();
+                permitted.sort();
+                permitted.dedup();
+            }
             (
-                lower(&config.http_redirect.allowed_domains),
+                permitted,
                 config.http_redirect.redirect_to_https,
                 StatusCode::from_u16(config.http_redirect.redirect_status)
                     .unwrap_or(StatusCode::PERMANENT_REDIRECT),
@@ -4895,11 +5132,23 @@ pub async fn run_http_redirect_server<S: std::hash::BuildHasher + Send + Sync + 
             //   GET / HTTP/1.1
             //   Host: evil.com
             // and the server responds with Location: https://evil.com/...
+            // The name, without the port this request came to (the redirect
+            // names the HTTPS port), and only a name or an address: never
+            // userinfo, a path or anything else a Host can be made to carry
+            let host_lower = host.to_ascii_lowercase();
+            let host_name = crate::config::host_without_port(&host_lower).to_string();
+            if !redirect_host_is_valid(&host_name) {
+                debug!("HTTP redirect: refused a malformed Host: {}", host_lower);
+                return axum::http::StatusCode::BAD_REQUEST.into_response();
+            }
             if !permitted.is_empty() {
-                let host_lower = host.to_ascii_lowercase();
-                // Strip port suffix if present (e.g. "example.com:80" → "example.com")
-                let host_name = crate::config::host_without_port(&host_lower);
-                if !permitted.iter().any(|d| d.as_str() == host_name) {
+                // As a route matches its host: `*.example.com` covers the
+                // apex and every name under it
+                let named = |d: &String| match d.strip_prefix("*.") {
+                    Some(apex) => host_name == apex || host_name.ends_with(&d[1..]),
+                    None => d.as_str() == host_name,
+                };
+                if !permitted.iter().any(named) {
                     // At debug: scanners send an address or another name on
                     // port 80 all day, and each refusal was a warning
                     debug!(
@@ -4921,14 +5170,11 @@ pub async fn run_http_redirect_server<S: std::hash::BuildHasher + Send + Sync + 
 
             // Build HTTPS URL
             let https_url = if https_port_clone == 443 {
-                format!("https://{}{}{}", host.to_ascii_lowercase(), path, query)
+                format!("https://{}{}{}", host_name, path, query)
             } else {
                 format!(
                     "https://{}:{}{}{}",
-                    host.to_ascii_lowercase(),
-                    https_port_clone,
-                    path,
-                    query
+                    host_name, https_port_clone, path, query
                 )
             };
 
@@ -4998,13 +5244,16 @@ async fn serve_plain(
         let app = app.clone();
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
-            let _slot = slot;
-            let activity = crate::conn_limits::Activity::new();
+            let activity = crate::conn_limits::Activity::holding(slot);
             let exchanges = Arc::clone(&activity);
             let service =
                 hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
                     let router = app.clone();
                     let flight = exchanges.begin();
+                    req.extensions_mut()
+                        .insert(crate::conn_limits::ConnectionActivity(Arc::clone(
+                            &exchanges,
+                        )));
                     async move {
                         req.extensions_mut().insert(ConnectInfo(peer));
                         let (parts, body) = req.into_parts();
@@ -5571,10 +5820,14 @@ mod peek_tests {
     use tokio::io::AsyncWriteExt;
 
     /// A ClientHello record of `len` body bytes: the header, then the body
+    /// A handshake record of `len` bytes holding one whole ClientHello
     fn record(len: u16) -> Vec<u8> {
         let mut r = vec![22, 3, 1];
         r.extend_from_slice(&len.to_be_bytes());
-        r.extend(std::iter::repeat_n(1u8, usize::from(len)));
+        let body = len - 4;
+        r.extend_from_slice(&[1, 0]);
+        r.extend_from_slice(&body.to_be_bytes());
+        r.extend(std::iter::repeat_n(1u8, usize::from(body)));
         r
     }
 
@@ -5678,6 +5931,12 @@ mod peek_tests {
             14,
             "not a handshake"
         );
+        assert_eq!(client_hello_needs(&r, r.len()), r.len(), "whole");
+        // A hello whose first record holds its first bytes: the next record too
+        let mut split = vec![22, 3, 1, 0, 4, 1, 0, 1, 0];
+        let n = split.len();
+        split.resize(64, 0);
+        assert_eq!(client_hello_needs(&split, n), n + 5);
     }
 }
 
@@ -5981,5 +6240,138 @@ mod canonical_route_tests {
             String::from_utf8_lossy(&sent).starts_with("GET /admin/x "),
             "the origin is sent the canonical name"
         );
+    }
+}
+
+#[cfg(test)]
+mod redirect_host_tests {
+    use super::redirect_host_is_valid;
+
+    #[test]
+    fn only_a_name_or_an_address_is_named_in_a_redirect() {
+        for ok in [
+            "pqcrypta.com",
+            "www.pqcrypta.com",
+            "192.0.2.1",
+            "[2001:db8::1]",
+        ] {
+            assert!(redirect_host_is_valid(ok), "{ok}");
+        }
+        for bad in [
+            "pqcrypta.com@evil.example",
+            "evil.example/x",
+            "a b",
+            "",
+            "[not-v6]",
+            "192.0.2",
+            "x\\y",
+        ] {
+            assert!(!redirect_host_is_valid(bad), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod shadow_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// A backend that sends what it was asked on `seen`, then answers with
+    /// `answer`, or with nothing when it is None
+    async fn backend(
+        answer: Option<&'static [u8]>,
+    ) -> (BackendConfig, tokio::sync::mpsc::Receiver<Vec<u8>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen, heard) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 4096];
+            while !got.ends_with(b"payload") {
+                match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = seen.send(got).await;
+            match answer {
+                Some(answer) => {
+                    let _ = s.write_all(answer).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        });
+        let config = toml::from_str(&format!(
+            "name = \"m\"\ntype = \"http1\"\naddress = \"{address}\"\n"
+        ))
+        .unwrap();
+        (config, heard)
+    }
+
+    fn mirror(timeout_ms: u64) -> (ShadowConfig, ShadowRequest) {
+        let config = ShadowConfig {
+            backend: "m".into(),
+            timeout_ms,
+            log_responses: false,
+            ..ShadowConfig::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static("r-1"));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("7"));
+        let request = ShadowRequest {
+            method: Method::POST,
+            uri: "/orders".into(),
+            headers,
+            body: bytes::Bytes::from_static(b"payload"),
+        };
+        (config, request)
+    }
+
+    async fn released(memory: std::sync::Weak<crate::body_budget::Reservation>) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while memory.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// A mirror sends the request as its backend got it, with the marker,
+    /// and lets go of its room and its body once answered, or once its time
+    /// is up when no answer comes
+    #[tokio::test]
+    async fn a_mirror_sends_the_request_and_lets_go_when_done() {
+        let client = Arc::new(BackendClient::new(
+            Duration::from_secs(60),
+            8,
+            Duration::from_secs(5),
+        ));
+        for (answer, timeout_ms) in [
+            (
+                Some(&b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello"[..]),
+                5_000,
+            ),
+            (None, 200),
+        ] {
+            let (backend_config, mut heard) = backend(answer).await;
+            let (config, request) = mirror(timeout_ms);
+            let memory = Arc::new(crate::body_budget::Reservation::new());
+            let watch = Arc::downgrade(&memory);
+            let held = ShadowHold {
+                _room: shadow_room().unwrap(),
+                memory,
+            };
+            spawn_shadow_request(&config, request, held, &backend_config, Arc::clone(&client));
+            let sent = String::from_utf8(heard.recv().await.unwrap())
+                .unwrap()
+                .to_ascii_lowercase();
+            assert!(sent.starts_with("post /orders "), "{sent}");
+            assert!(sent.contains("x-request-id: r-1"), "{sent}");
+            assert!(sent.contains("x-shadow-request: 1"), "{sent}");
+            assert!(sent.ends_with("payload"), "{sent}");
+            assert!(released(watch).await, "answered or timed out: let go");
+        }
     }
 }

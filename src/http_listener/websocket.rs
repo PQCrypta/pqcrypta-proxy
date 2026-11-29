@@ -18,10 +18,15 @@ use crate::config::BackendConfig;
 /// Open the backend's side of a WebSocket, then answer the client (`101` to
 /// an HTTP/1.1 upgrade, `200` to an HTTP/2 extended CONNECT) with what the
 /// backend agreed to, and relay the two until either ends or nothing moves
-/// for the route's `ws_idle_timeout_secs` (0: no limit).
+/// for the route's `ws_idle_timeout_secs` (0: no limit). The tunnel is an
+/// exchange on its connection while it lasts, and counts against the
+/// connection limits as the connection did.
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn handle_websocket_tunnel(
     backend: &BackendConfig,
+    // Kept by the tunnel until it ends: its connection's place under the
+    // limits, and an exchange in flight on the connection
+    hold: crate::conn_limits::TunnelHold,
     forwarded: HeaderMap,
     client_key: Option<HeaderValue>,
     on_upgrade: OnUpgrade,
@@ -71,6 +76,7 @@ pub(super) async fn handle_websocket_tunnel(
 
     let idle = (idle_timeout_secs > 0).then(|| Duration::from_secs(idle_timeout_secs));
     tokio::spawn(async move {
+        let _hold = hold;
         // The client's stream, once hyper has sent the answer
         let client = match on_upgrade.await {
             Ok(upgraded) => upgraded,

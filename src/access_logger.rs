@@ -23,6 +23,27 @@ fn local_rfc3339(at: &ZonedDateTime) -> String {
 ///
 /// Prevents log injection attacks where `\n` in a path or header could inject
 /// fake log entries into structured log files or SIEM systems.
+/// A field as it is written between quotes in the combined format: sanitised
+/// (`sanitize_log_field`), with `\` written `\x5c` and `"` written `\x22`, as
+/// nginx writes them. A value a client wrote (a User-Agent, a Referer, a
+/// Host) can then neither end its field nor imitate another: the line splits
+/// on its quotes where the format puts them, and `host="..."` appears once.
+pub fn quoted_log_field(s: &str) -> String {
+    let clean = sanitize_log_field(s);
+    if !clean.contains(['"', '\\']) {
+        return clean;
+    }
+    let mut out = String::with_capacity(clean.len() + 8);
+    for c in clean.chars() {
+        match c {
+            '"' => out.push_str("\\x22"),
+            '\\' => out.push_str("\\x5c"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn sanitize_log_field(s: &str) -> String {
     s.chars()
         .filter(|c| !matches!(c, '\n' | '\r' | '\x00'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' | '\x7f'))
@@ -207,7 +228,7 @@ impl AccessLogger {
     /// client-controlled field is sanitised (M-1) against log injection.
     pub fn render(&self, entry: &AccessLogEntry<'_>) -> String {
         let trace_id = otel::current_trace_id();
-        let opt = |v: Option<&str>| v.map_or_else(|| "-".to_string(), sanitize_log_field);
+        let opt = |v: Option<&str>| v.map_or_else(|| "-".to_string(), quoted_log_field);
         match &self.format {
             LogFormat::Combined => {
                 let trace_field = if trace_id.is_empty() {
@@ -219,9 +240,9 @@ impl AccessLogger {
                     "{} - - [{}] \"{} {} {}\" {} {} \"{}\" \"{}\" host=\"{}\" time={}ms{}\n",
                     entry.remote_addr.ip(),
                     ZonedDateTime::now().strftime("%d/%b/%Y:%H:%M:%S %z"),
-                    sanitize_log_field(entry.method),
-                    sanitize_log_field(entry.path),
-                    sanitize_log_field(entry.protocol),
+                    quoted_log_field(entry.method),
+                    quoted_log_field(entry.path),
+                    quoted_log_field(entry.protocol),
                     entry.status,
                     entry.body_size,
                     opt(entry.referer),
@@ -464,6 +485,16 @@ impl Drop for StreamedBodyLogger {
 
 #[cfg(test)]
 mod tests {
+    /// A quote or backslash a client wrote cannot end its field
+    #[test]
+    fn a_quote_in_a_field_does_not_end_it() {
+        assert_eq!(
+            quoted_log_field(r#"Mozilla/5.0 host="pqcrypta.com" \x"#),
+            r"Mozilla/5.0 host=\x22pqcrypta.com\x22 \x5cx"
+        );
+        assert_eq!(quoted_log_field("plain"), "plain");
+    }
+
     use super::*;
 
     fn entry() -> AccessLogEntry<'static> {

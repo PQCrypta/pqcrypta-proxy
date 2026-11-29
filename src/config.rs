@@ -3006,6 +3006,16 @@ pub struct SecurityConfig {
     /// take the process past it is answered 503. 0 (the default): four
     /// bodies of `max_request_size`, and at least 256 MiB.
     pub max_buffered_body_bytes: usize,
+    /// How long a request body may take to arrive, in seconds, before it has
+    /// earned more: the allowance it starts with, extended one second for
+    /// every `body_min_rate` bytes received (as Apache's mod_reqtimeout
+    /// `body=20,MinRate=500`). A body that falls behind is answered 408 and
+    /// what it held is let go: one that stops arriving, or arrives a byte at
+    /// a time, cannot keep a backend slot or the body budget. 0: no limit.
+    pub body_timeout_secs: u64,
+    /// The rate, in bytes a second, that earns a request body more time
+    /// (`body_timeout_secs`).
+    pub body_min_rate: u64,
     /// Maximum header size in bytes
     pub max_header_size: usize,
     /// Connection timeout in seconds
@@ -3345,6 +3355,8 @@ impl Default for SecurityConfig {
         Self {
             max_request_size: 10 * 1024 * 1024, // 10MB
             max_buffered_body_bytes: 0,
+            body_timeout_secs: 20,
+            body_min_rate: 500,
             max_header_size: 64 * 1024, // 64KB
             connection_timeout_secs: 30,
             dos_protection: true,
@@ -4286,6 +4298,9 @@ impl ConfigManager {
         let mut config = Self::load_config(path)?;
         if let Some(ref overlay) = overrides.env_overlay {
             config = overlay_config(&config, overlay)?;
+            // As for the file alone: an overlay's server.max_request_body_bytes
+            // is the limit enforced
+            config.apply_body_size_override();
         }
         if let Some(port) = overrides.udp_port {
             config.server.udp_port = port;
@@ -4478,22 +4493,34 @@ pub fn same_settings<T: Serialize>(a: &T, b: &T) -> bool {
 
 /// `base` with the partial TOML file at `overlay_path` merged over it: tables
 /// merge recursively and every other value is replaced, so the overlay wins.
+///
+/// Merged as values, never as text: `base` goes to a [`toml::Value`] and the
+/// merge comes back from one. It went through TOML text both ways, and TOML
+/// text cannot write a value after a table, which a struct that declares a
+/// field after a map or a list of tables (a route, `[waf]`, `[otel]`) needs:
+/// every overlay failed with "values must be emitted before tables".
 fn overlay_config(base: &ProxyConfig, overlay_path: &Path) -> anyhow::Result<ProxyConfig> {
     let overlay_str = std::fs::read_to_string(overlay_path)
         .map_err(|e| anyhow::anyhow!("Failed to read env overlay {:?}: {}", overlay_path, e))?;
-    let base_str = toml::to_string(base)
-        .map_err(|e| anyhow::anyhow!("Failed to serialise base config: {}", e))?;
-    let base_val: toml::Value = toml::from_str(&base_str)
-        .map_err(|e| anyhow::anyhow!("Failed to re-parse base config: {}", e))?;
-    let overlay_val: toml::Value = toml::from_str(&overlay_str)
+    overlay_config_str(base, &overlay_str, overlay_path)
+}
+
+fn overlay_config_str(
+    base: &ProxyConfig,
+    overlay_str: &str,
+    overlay_path: &Path,
+) -> anyhow::Result<ProxyConfig> {
+    let base_val = toml::Value::try_from(base)
+        .map_err(|e| anyhow::anyhow!("Failed to represent the base config: {}", e))?;
+    let overlay_val: toml::Value = toml::from_str(overlay_str)
         .map_err(|e| anyhow::anyhow!("Failed to parse env overlay {:?}: {}", overlay_path, e))?;
-    let merged_str = toml::to_string(&merge_toml_values(base_val, overlay_val))
-        .map_err(|e| anyhow::anyhow!("Failed to serialise merged config: {}", e))?;
-    let overlay_ignored = parse_config_str(&overlay_str)
+    let overlay_ignored = parse_config_str(overlay_str)
         .map(|(_, ignored)| ignored)
         .unwrap_or_default();
     warn_ignored_keys(overlay_path, &overlay_ignored);
-    toml::from_str(&merged_str).map_err(|e| anyhow::anyhow!("Failed to parse merged config: {}", e))
+    merge_toml_values(base_val, overlay_val)
+        .try_into()
+        .map_err(|e| anyhow::anyhow!("Failed to read the merged config: {}", e))
 }
 
 /// Recursively merge two TOML values.
@@ -5042,6 +5069,66 @@ impl ProxyConfig {
         }
     }
 
+    /// `security.zero_trust_mode`'s constraints, every one that is not met:
+    /// no backend reached in plaintext (a `[backends]` entry or a pool's
+    /// server with tls_mode = "terminate"), no `trusted_internal_cidrs`, a
+    /// client certificate from every client, and an admin API that needs
+    /// proof of possession (a signature or a client certificate). Part of
+    /// [`Self::validate`], so a reload is held to them as startup was: they
+    /// were checked at startup alone, and over `[backends]` alone.
+    fn validate_zero_trust(&self) -> anyhow::Result<()> {
+        if !self.security.zero_trust_mode {
+            return Ok(());
+        }
+        let mut broken: Vec<String> = Vec::new();
+        for (name, backend) in &self.backends {
+            if backend.tls_mode == TlsMode::Terminate {
+                broken.push(format!(
+                    "backend '{name}' uses tls_mode=terminate (plaintext); \
+                     zero_trust_mode requires reencrypt or passthrough"
+                ));
+            }
+        }
+        for (pool, config) in &self.backend_pools {
+            for server in config
+                .servers
+                .iter()
+                .filter(|s| s.tls_mode == TlsMode::Terminate)
+            {
+                broken.push(format!(
+                    "pool '{pool}' server '{}' uses tls_mode=terminate (plaintext); \
+                     zero_trust_mode requires reencrypt or passthrough",
+                    server.address
+                ));
+            }
+        }
+        if !self.security.trusted_internal_cidrs.is_empty() {
+            broken.push(
+                "security.trusted_internal_cidrs must be empty in zero_trust_mode; \
+                 use mTLS client certificates for identity-based trust"
+                    .to_string(),
+            );
+        }
+        if !self.tls.require_client_cert {
+            broken.push("tls.require_client_cert must be true in zero_trust_mode".to_string());
+        }
+        if self.admin.hmac_secret.is_none() && !self.admin.require_mtls {
+            broken.push(
+                "admin.hmac_secret or admin.require_mtls must be set in zero_trust_mode; \
+                 bearer-only admin auth is insufficient for zero-trust"
+                    .to_string(),
+            );
+        }
+        if broken.is_empty() {
+            return Ok(());
+        }
+        Err(anyhow::anyhow!(
+            "{} zero_trust_mode constraint(s) violated: {}",
+            broken.len(),
+            broken.join("; ")
+        ))
+    }
+
     /// Validate the configuration
     /// Fold `server.max_request_body_bytes` into the limit that is actually
     /// enforced (`security.max_request_size`).
@@ -5323,6 +5410,8 @@ impl ProxyConfig {
                 ));
             }
         }
+
+        self.validate_zero_trust()?;
 
         // Admin mTLS needs a CA to verify client certificates against.
         if self.admin.require_mtls
@@ -5787,9 +5876,11 @@ impl ProxyConfig {
                 }
             }
 
-            // H-1: Require auth_token OR loopback-only allowed_ips for admin API.
-            // An admin API with no token and no IP restriction is unauthenticated.
-            if self.admin.auth_token.is_none() {
+            // H-1: Require auth_token, a client certificate (require_mtls),
+            // or loopback-only allowed_ips for admin API. An admin API with
+            // none of them is unauthenticated; under require_mtls the
+            // certificate is the credential and the token optional.
+            if self.admin.auth_token.is_none() && !self.admin.require_mtls {
                 let loopback_prefixes = ["127.", "::1", "localhost"];
                 let is_loopback_only = !self.admin.allowed_ips.is_empty()
                     && self.admin.allowed_ips.iter().all(|ip| {
@@ -6660,6 +6751,56 @@ mod tests {
         c.routes.push(r);
         let err = c.validate().unwrap_err().to_string();
         assert!(err.contains("security.hmac_secret is too short"), "{err}");
+    }
+
+    /// Zero-trust mode's constraints are the configuration's: a pool's
+    /// plaintext server breaks them as a backend's does
+    #[test]
+    fn zero_trust_holds_pools_to_it_too() {
+        let mut c: ProxyConfig = toml::from_str(
+            "[security]\nzero_trust_mode = true\n\n[tls]\nrequire_client_cert = true\n\n\
+             [admin]\nrequire_mtls = true\n\n[backend_pools.p]\nname = \"p\"\n\
+             [[backend_pools.p.servers]]\naddress = \"10.0.0.2:8080\"\ntls_mode = \"terminate\"\n",
+        )
+        .expect("a configuration");
+        let err = c.validate_zero_trust().unwrap_err().to_string();
+        assert!(err.contains("pool 'p' server '10.0.0.2:8080'"), "{err}");
+        c.backend_pools.get_mut("p").unwrap().servers[0].tls_mode = TlsMode::Reencrypt;
+        assert!(c.validate_zero_trust().is_ok());
+    }
+
+    /// An overlay merges over a whole configuration, its routes, WAF and
+    /// tracing included: the values it names win, and the rest is the base
+    #[test]
+    fn an_overlay_merges_over_a_whole_configuration() {
+        let example = include_str!("../config/example-config.toml");
+        let (base, _) = parse_config_str(example).expect("the example parses");
+        let overlay = "[server]\nudp_port = 4433\n\n[waf]\nenabled = false\n";
+        let merged =
+            overlay_config_str(&base, overlay, Path::new("config.test.toml")).expect("merged");
+        assert_eq!(merged.server.udp_port, 4433);
+        assert!(!merged.waf.enabled);
+        assert_eq!(merged.routes.len(), base.routes.len());
+        assert_eq!(merged.backends.len(), base.backends.len());
+        assert_eq!(merged.tls.cert_path, base.tls.cert_path);
+    }
+
+    /// Under require_mtls a client certificate is the credential: an admin
+    /// API open beyond loopback needs no bearer token, and one without
+    /// either is still refused
+    #[test]
+    fn a_client_certificate_is_an_admin_credential() {
+        let mut c = ProxyConfig::default();
+        c.admin.enabled = true;
+        c.admin.allowed_ips = vec!["10.0.0.5".into()];
+        c.admin.hmac_secret = Some("s".repeat(MIN_SECRET_CHARS));
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("`auth_token` must be configured"), "{err}");
+        c.admin.require_mtls = true;
+        c.admin.client_ca_path = Some("/etc/pqcrypta/admin-ca.pem".into());
+        if let Err(e) = c.validate() {
+            assert!(!e.to_string().contains("auth_token"), "{e}");
+        }
     }
 
     /// The metrics token is held to the token floor and must not be the admin

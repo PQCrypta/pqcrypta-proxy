@@ -157,6 +157,67 @@ impl ZeroRttNonceStore {
     }
 }
 
+/// What the TLS records at the start of a connection hold of its ClientHello.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HelloRecords<'a> {
+    /// The whole ClientHello handshake message, its header and its body, out
+    /// of as many handshake records as it took (RFC 8446 section 5.1 lets a
+    /// handshake message span records): borrowed where it is in one
+    Whole(std::borrow::Cow<'a, [u8]>),
+    /// Not all of it yet: the bytes the records begun so far need
+    Needs(usize),
+    /// Not a handshake record, a handshake message that is not a ClientHello,
+    /// or one spread over more records than any client sends
+    Not,
+}
+
+/// The most records one ClientHello is read from: more is no client's hello
+const HELLO_RECORDS_MAX: usize = 32;
+
+/// The ClientHello at the start of `data`, reassembled from its records.
+pub(crate) fn client_hello_records(data: &[u8]) -> HelloRecords<'_> {
+    let mut at = 0usize;
+    let mut joined: Vec<u8> = Vec::new();
+    for record in 0..HELLO_RECORDS_MAX {
+        let Some(header) = data.get(at..at + 5) else {
+            return HelloRecords::Needs(at + 5);
+        };
+        if header[0] != 22 {
+            return HelloRecords::Not;
+        }
+        let end = at + 5 + usize::from(u16::from_be_bytes([header[3], header[4]]));
+        let Some(payload) = data.get(at + 5..end) else {
+            return HelloRecords::Needs(end);
+        };
+        if record > 0 {
+            joined.extend_from_slice(payload);
+        }
+        let have: &[u8] = if record == 0 { payload } else { &joined };
+        if have.len() >= 4 {
+            if have[0] != 1 {
+                return HelloRecords::Not;
+            }
+            let message = 4
+                + ((usize::from(have[1]) << 16)
+                    | (usize::from(have[2]) << 8)
+                    | usize::from(have[3]));
+            if have.len() >= message {
+                return if record == 0 {
+                    HelloRecords::Whole(std::borrow::Cow::Borrowed(&payload[..message]))
+                } else {
+                    joined.truncate(message);
+                    HelloRecords::Whole(std::borrow::Cow::Owned(joined))
+                };
+            }
+        }
+        if record == 0 {
+            joined.extend_from_slice(payload);
+        }
+        at = end;
+    }
+    HelloRecords::Not
+}
+
 /// Whether `data` holds a whole ClientHello: one TLS handshake record, whole,
 /// carrying the whole ClientHello message (RFC 8446 section 5.1 lets a
 /// handshake message span records; such a hello is not whole here).
@@ -626,11 +687,25 @@ impl HandshakeFacts {
     ///
     /// One definition for everything that reports it: `x-pqc-enabled` on
     /// every transport and the handshake counters the monitor shows.
+    ///
+    /// An ML-KEM group, or one of the providers' key-encapsulation groups
+    /// (`pqc.experimental_groups`: HQC, FrodoKEM, and their hybrids), which
+    /// are post-quantum KEMs by what they are. Those were counted classical:
+    /// each handshake that agreed one was a classical downgrade in the audit
+    /// log and the metrics, `x-pqc-enabled: false`, and refused under
+    /// `downgrade_action = "block"`.
     pub fn is_post_quantum(&self) -> bool {
-        self.kex_group
-            .as_deref()
-            .and_then(crate::pqc_tls::PqcKemAlgorithm::from_str)
-            .is_some()
+        let Some(group) = self.kex_group.as_deref() else {
+            return false;
+        };
+        if crate::pqc_tls::PqcKemAlgorithm::from_str(group).is_some() {
+            return true;
+        }
+        #[cfg(feature = "pqc")]
+        if crate::provider_kx::is_kem_named(group) {
+            return true;
+        }
+        false
     }
 
     /// The headers [`inject_headers`](Self::inject_headers) owns.
@@ -707,7 +782,7 @@ impl HandshakeFacts {
                 .map(|s| format!("{:?}", s.suite())),
             kex_group: conn
                 .negotiated_key_exchange_group()
-                .map(|g| format!("{:?}", g.name())),
+                .map(|g| crate::tls::group_name(g.name())),
             alpn: conn
                 .alpn_protocol()
                 .map(|p| String::from_utf8_lossy(p).into_owned()),
@@ -1606,6 +1681,87 @@ mod tests {
         assert_eq!(client_hello_psk_identity(&plain), None);
         // Cut short, the extensions block is not all there: nothing is claimed.
         assert_eq!(client_hello_psk_identity(&ch[..ch.len() - 10]), None);
+    }
+
+    /// A provider's key-encapsulation group (pqc.experimental_groups) is
+    /// post-quantum by what it is, named as OpenSSL names it or as rustls
+    /// does; a classical group is not
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn a_provider_kem_is_post_quantum() {
+        let facts = |group: &str| HandshakeFacts {
+            kex_group: Some(group.to_string()),
+            ..HandshakeFacts::default()
+        };
+        assert!(!facts("secp384r1").is_post_quantum());
+        assert!(!facts("X25519").is_post_quantum());
+        assert!(facts("X25519MLKEM768").is_post_quantum());
+        for kem in crate::provider_kx::provider_groups()
+            .iter()
+            .filter(|g| g.kem)
+        {
+            assert!(facts(&kem.name).is_post_quantum(), "{}", kem.name);
+            // As the rustls and QUIC listeners name it: the provider's
+            // name where rustls does not know the group, its own where it does
+            let group = rustls::NamedGroup::from(kem.id);
+            let rustls_name = crate::tls::group_name(group);
+            if matches!(group, rustls::NamedGroup::Unknown(_)) {
+                assert_eq!(rustls_name, kem.name);
+            }
+            assert!(facts(&rustls_name).is_post_quantum(), "{rustls_name}");
+        }
+    }
+
+    /// A ClientHello split over records is reassembled, one record at a time
+    /// as it arrives; the bytes still needed are said until it is whole
+    #[test]
+    fn a_hello_split_over_records_is_reassembled() {
+        let hello: Vec<u8> = {
+            let body: Vec<u8> = (0..300u16).map(|n| n.to_le_bytes()[0]).collect();
+            let mut m = vec![1, 0, 1, 44];
+            m.extend_from_slice(&body);
+            m
+        };
+        let record = |payload: &[u8]| {
+            let mut r = vec![22, 3, 1];
+            r.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+            r.extend_from_slice(payload);
+            r
+        };
+        // One record: borrowed
+        let one = record(&hello);
+        assert_eq!(
+            client_hello_records(&one),
+            HelloRecords::Whole(hello.as_slice().into())
+        );
+        // The header alone in the first record, the rest in two more
+        let mut split = record(&hello[..4]);
+        split.extend(record(&hello[4..100]));
+        split.extend(record(&hello[100..]));
+        assert_eq!(
+            client_hello_records(&split),
+            HelloRecords::Whole(hello.into())
+        );
+        let second_ends = 9 + 5 + 96;
+        // The second record's header not yet whole, then its body
+        assert_eq!(client_hello_records(&split[..12]), HelloRecords::Needs(14));
+        assert_eq!(
+            client_hello_records(&split[..14]),
+            HelloRecords::Needs(second_ends)
+        );
+        assert_eq!(
+            client_hello_records(&split[..second_ends]),
+            HelloRecords::Needs(second_ends + 5)
+        );
+        // Not a hello
+        assert_eq!(
+            client_hello_records(&record(&[2, 0, 0, 0])),
+            HelloRecords::Not
+        );
+        assert_eq!(
+            client_hello_records(&[23, 3, 3, 0, 1, 0]),
+            HelloRecords::Not
+        );
     }
 
     #[test]

@@ -35,7 +35,7 @@ use crate::proxy::BackendPool;
 /// proxy stopped outright -- every listener, the admin port, SIGTERM -- until
 /// the hang watchdog restarted it, twice on 2026-09-25.
 #[derive(Debug)]
-struct OriginSlot(Arc<AtomicU32>);
+struct OriginSlot(Arc<AtomicU32>, String);
 
 impl OriginSlot {
     /// Take a slot for `origin`, or `None` when it already has `max` sessions.
@@ -55,13 +55,17 @@ impl OriginSlot {
                 (n < max).then_some(n + 1)
             })
             .ok()
-            .map(|_| Self(counter))
+            .map(|_| Self(counter, origin.to_string()))
     }
 }
 
 impl Drop for OriginSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        // The last session of an origin takes its entry with it: the table
+        // holds the origins in use
+        if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+            ORIGIN_SESSIONS.remove_if(&self.1, |_, n| n.load(Ordering::Acquire) == 0);
+        }
     }
 }
 
@@ -802,6 +806,34 @@ async fn proxy_request(
         _ => session.path.as_str(),
     };
 
+    // Each stream or datagram request is a request: refused from an address
+    // blocked since the session opened, or past its request rate
+    if let Some(sec) = security {
+        let ip = crate::security::canonical_addr(remote_addr).ip();
+        if !sec.admits_session_request(ip) {
+            return Err(format!("{ip}: blocked, or past its request rate").into());
+        }
+    }
+    // The route an operation forwards to, where it is not the session's own:
+    // a session cannot reach a path whose route would refuse the session's
+    // client (a client certificate, a signature, an internal route)
+    if forward_path != session.path {
+        if let Some(route) = config.find_route(session.host.as_deref(), forward_path, false) {
+            let gated = route.internal
+                || route.requires_client_cert()
+                || route
+                    .security
+                    .as_ref()
+                    .is_some_and(|s| s.hmac_secret.is_some());
+            if gated {
+                return Err(format!(
+                    "{forward_path}: its route is gated, and a session's operation does not pass the gate"
+                )
+                .into());
+            }
+        }
+    }
+
     // WAF inspection. A WebTransport stream/datagram payload is proxied to the
     // same backends (/encrypt, /decrypt, …) as an HTTP request, so it is an
     // attack surface on those backends and must clear the same WAF the HTTP and
@@ -948,6 +980,23 @@ async fn forward_to_backend(
 
 #[cfg(test)]
 mod tests {
+    /// An origin's entry is there while it has a session, and gone with its
+    /// last: the table holds the origins in use, not every one ever sent
+    #[test]
+    fn an_origin_without_sessions_leaves_the_table() {
+        let origin = format!("https://gone-{}.example", std::process::id());
+        let first = OriginSlot::reserve(&ORIGIN_SESSIONS, &origin, 2).expect("room");
+        let second = OriginSlot::reserve(&ORIGIN_SESSIONS, &origin, 2).expect("room");
+        assert!(
+            OriginSlot::reserve(&ORIGIN_SESSIONS, &origin, 2).is_none(),
+            "the cap"
+        );
+        drop(first);
+        assert!(ORIGIN_SESSIONS.contains_key(&origin), "one session left");
+        drop(second);
+        assert!(!ORIGIN_SESSIONS.contains_key(&origin), "none left");
+    }
+
     /// A stream that sends `left` bytes and then neither ends nor sends more:
     /// a peer withholding its FIN.
     struct Withholding {

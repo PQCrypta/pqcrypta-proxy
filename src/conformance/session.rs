@@ -1259,7 +1259,13 @@ impl Session {
     /// Kept whether or not a verdict exists yet: the driver posts this as it
     /// goes and the report is composed at the end, so the two arrive in no
     /// guaranteed order.
+    ///
+    /// For a test of the catalogue only: a session's tables hold what its
+    /// tests left.
     pub fn note_client_exit(&mut self, test_id: &str, elapsed_ms: u64, status: Option<i32>) {
+        if crate::conformance::catalog::find(test_id).is_none() {
+            return;
+        }
         self.client_exit_ms.insert(test_id.to_string(), elapsed_ms);
         match status {
             Some(code) => self.client_exit_status.insert(test_id.to_string(), code),
@@ -1297,6 +1303,11 @@ impl Session {
     /// report has one, and recomputed from the same evidence by anything that
     /// re-scores a stored run — the two cannot disagree, because there is only
     /// one oracle and it reads only what is stored.
+    /// Whether any connection has left evidence for `test_id` yet.
+    pub fn has_evidence(&self, test_id: &str) -> bool {
+        self.evidence.contains_key(test_id)
+    }
+
     pub fn record_evidence(&mut self, test: &'static Test, ev: Evidence) {
         // A connection that learned nothing must not overwrite one that did.
         //
@@ -1548,7 +1559,12 @@ impl Registry {
     /// client starting sessions as fast as it can cycles through its own and
     /// leaves everyone else's runs alone.
     pub fn create_for(&self, source: Option<std::net::IpAddr>) -> String {
-        self.sweep();
+        // The sessions, at most `max`, and not the source addresses, up to
+        // MAX_SOURCES, which their own ceiling sweeps (`associate`): swept in
+        // full on every session started, they made each request to start one
+        // a pass over every address
+        let ttl = self.ttl;
+        self.sessions.retain(|_, s| s.age() < ttl);
         let network = source.map(source_network);
         if let Some(network) = network {
             let mine: Vec<(String, Duration)> = self
@@ -1701,13 +1717,6 @@ impl Registry {
         Some(id.clone())
     }
 
-    fn sweep(&self) {
-        let ttl = self.ttl;
-        self.sessions.retain(|_, s| s.age() < ttl);
-        self.by_source
-            .retain(|_, (_, started)| started.elapsed() < ttl);
-    }
-
     pub fn len(&self) -> usize {
         self.sessions.len()
     }
@@ -1735,6 +1744,20 @@ fn new_session_id() -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A client's exit is noted for a test of the catalogue, and not for a
+    /// name the catalogue does not have
+    #[test]
+    fn only_a_catalogue_tests_exit_is_noted() {
+        let mut session = Session::new("s".into());
+        let real = crate::conformance::catalog::CATALOG[0].id;
+        session.note_client_exit(real, 12, Some(0));
+        assert_eq!(session.client_exit_ms(real), Some(12));
+        for n in 0..100 {
+            session.note_client_exit(&format!("not-a-test-{n}"), 1, None);
+        }
+        assert_eq!(session.client_exit_ms.len(), 1);
+    }
+
     /// One network cycles through its own sessions; everyone else's stay.
     #[test]
     fn one_network_cannot_push_out_other_runs() {

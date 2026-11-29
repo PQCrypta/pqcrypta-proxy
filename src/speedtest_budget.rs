@@ -50,8 +50,13 @@ const WINDOW: Duration = Duration::from_hours(1);
 pub const ANALYSES_AT_ONCE: usize = 4;
 /// The least time between two route analyses for one network.
 pub const ANALYSIS_COOLDOWN: Duration = Duration::from_secs(30);
-/// Networks whose usage is remembered before the oldest is let go.
+/// Networks whose usage is counted on its own.
 const NETWORKS: usize = 8192;
+/// Wider prefixes (an IPv6 /48, an IPv4 /16) whose usage is counted for the
+/// networks that found [`NETWORKS`] full.
+const WIDER: usize = 1024;
+/// The least time between two sweeps of a full table for windows that ended.
+const SWEEP_GAP: Duration = Duration::from_secs(1);
 
 /// Which way a transfer goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,12 +84,90 @@ struct Usage {
     uploaded: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Budget {
     streams: DashMap<IpAddr, usize>,
+    /// Each network's usage, while there is room for it
     usage: DashMap<IpAddr, Usage>,
+    /// The usage of the networks that found `usage` full of windows still
+    /// running, counted for their wider prefix ([`wider_prefix`]), and past
+    /// that for all of them together ([`SHARED`])
+    wider: DashMap<IpAddr, Usage>,
+    usage_room: crate::bounded::Ceiling,
+    wider_room: crate::bounded::Ceiling,
     last_analysis: DashMap<IpAddr, Instant>,
     analyses: AtomicU64,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            streams: DashMap::new(),
+            usage: DashMap::new(),
+            wider: DashMap::new(),
+            usage_room: crate::bounded::Ceiling::new(NETWORKS, SWEEP_GAP),
+            wider_room: crate::bounded::Ceiling::new(WIDER, SWEEP_GAP),
+            last_analysis: DashMap::new(),
+            analyses: AtomicU64::new(0),
+        }
+    }
+}
+
+/// The key the networks share that found both tables full.
+const SHARED: IpAddr = IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+
+/// Where a network's usage is counted: its own entry, or its wider
+/// prefix's (or the shared one) in the table for those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Account {
+    Own(IpAddr),
+    Wider(IpAddr),
+}
+
+/// The prefix a network is counted under when there is no room for its
+/// own: the /48 an IPv6 /64 is in (one site's allocation), the /16 of an
+/// IPv4 address.
+fn wider_prefix(network: IpAddr) -> IpAddr {
+    match network {
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & (!0u128 << 80))),
+        IpAddr::V4(v4) => IpAddr::V4(std::net::Ipv4Addr::from(u32::from(v4) & 0xffff_0000)),
+    }
+}
+
+impl Budget {
+    /// Where `network`'s usage is counted at `now`. Its own entry while the
+    /// table has room for it: a full table is swept of ended windows at most
+    /// once a [`SWEEP_GAP`], not on every call. Past that its wider prefix's,
+    /// and past that the shared one: both tables are bounded, and every
+    /// network is metered.
+    fn account(&self, network: IpAddr, now: Instant) -> Account {
+        let live = |usage: &Usage| now.duration_since(usage.window_start) < WINDOW;
+        if self.usage.contains_key(&network)
+            || self.usage_room.admits(self.usage.len(), || {
+                self.usage.retain(|_, usage| live(usage));
+                self.usage.len()
+            })
+        {
+            return Account::Own(network);
+        }
+        let wider = wider_prefix(network);
+        if self.wider.contains_key(&wider)
+            || self.wider_room.admits(self.wider.len(), || {
+                self.wider.retain(|_, usage| live(usage));
+                self.wider.len()
+            })
+        {
+            return Account::Wider(wider);
+        }
+        Account::Wider(SHARED)
+    }
+
+    fn table(&self, account: Account) -> (&DashMap<IpAddr, Usage>, IpAddr) {
+        match account {
+            Account::Own(key) => (&self.usage, key),
+            Account::Wider(key) => (&self.wider, key),
+        }
+    }
 }
 
 static BUDGET: LazyLock<Budget> = LazyLock::new(Budget::default);
@@ -120,7 +203,8 @@ pub fn enter_stream(ip: IpAddr) -> Option<StreamSlot> {
 pub struct Reservation {
     /// The budget it was taken from
     budget: &'static Budget,
-    network: IpAddr,
+    /// Where it is counted, decided once when it was taken
+    account: Account,
     direction: Direction,
     reserved: u64,
     used: u64,
@@ -146,11 +230,11 @@ impl Reservation {
         if needed > self.reserved {
             let short = needed - self.reserved;
             let block = short.max(DRAW_BLOCK);
-            let (window, taken) = match take(self.budget, self.network, self.direction, block, now)
+            let (window, taken) = match take(self.budget, self.account, self.direction, block, now)
             {
                 Ok(window) => (window, block),
                 Err(_) => (
-                    take(self.budget, self.network, self.direction, short, now)?,
+                    take(self.budget, self.account, self.direction, short, now)?,
                     short,
                 ),
             };
@@ -171,10 +255,9 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         let unused = self.reserved - self.used;
         if unused > 0 {
-            if let Some(mut usage) = self
-                .budget
-                .usage
-                .get_mut(&self.network)
+            let (table, key) = self.budget.table(self.account);
+            if let Some(mut usage) = table
+                .get_mut(&key)
                 .filter(|usage| usage.window_start == self.window)
             {
                 let taken = match self.direction {
@@ -203,11 +286,11 @@ fn reserve_in(
     bytes: u64,
     now: Instant,
 ) -> Result<Reservation, Refused> {
-    let network = network(ip);
-    let window = take(budget, network, direction, bytes, now)?;
+    let account = budget.account(network(ip), now);
+    let window = take(budget, account, direction, bytes, now)?;
     Ok(Reservation {
         budget,
-        network,
+        account,
         direction,
         reserved: bytes,
         used: 0,
@@ -215,21 +298,17 @@ fn reserve_in(
     })
 }
 
-/// Take `bytes` of `network`'s allowance in the window running at `now`,
+/// Take `bytes` of `account`'s allowance in the window running at `now`,
 /// which it returns, or refuse, taking nothing.
 fn take(
     budget: &'static Budget,
-    network: IpAddr,
+    account: Account,
     direction: Direction,
     bytes: u64,
     now: Instant,
 ) -> Result<Instant, Refused> {
-    if budget.usage.len() >= NETWORKS {
-        budget
-            .usage
-            .retain(|_, usage| now.duration_since(usage.window_start) < WINDOW);
-    }
-    let mut usage = budget.usage.entry(network).or_insert_with(|| Usage {
+    let (table, key) = budget.table(account);
+    let mut usage = table.entry(key).or_insert_with(|| Usage {
         window_start: now,
         downloaded: 0,
         uploaded: 0,
@@ -404,6 +483,38 @@ mod tests {
         let usage = budget.usage.get(&network(ip)).unwrap();
         assert_eq!(usage.window_start, later);
         assert_eq!(usage.downloaded, 10, "the new window keeps what it moved");
+    }
+
+    /// Networks past the table's room are counted for their wider prefix,
+    /// and past that together: neither table grows with them, and none of
+    /// them goes unmetered
+    #[test]
+    fn networks_past_the_room_are_counted_together() {
+        let budget: &'static Budget = Box::leak(Box::default());
+        let now = Instant::now();
+        let address = |n: u32| -> IpAddr {
+            let mut v6 = 0x2001_0db8_0000_0000_0000_0000_0000_0001u128;
+            v6 |= u128::from(n) << 64;
+            IpAddr::V6(std::net::Ipv6Addr::from(v6))
+        };
+        for n in 0..u32::try_from(NETWORKS).unwrap() {
+            let _ = reserve_in(budget, address(n), Direction::Upload, 1, now).unwrap();
+        }
+        assert_eq!(budget.usage.len(), NETWORKS);
+        // One more /64 of the same /48: its prefix is counted
+        let more = reserve_in(budget, address(70_000), Direction::Upload, 1, now).unwrap();
+        assert_eq!(
+            more.account,
+            Account::Wider(wider_prefix(network(address(70_000))))
+        );
+        assert_eq!(budget.usage.len(), NETWORKS, "no network's own entry");
+        // The prefix's allowance holds every network counted under it
+        let mut held = reserve_in(budget, address(70_001), Direction::Upload, 1, now).unwrap();
+        assert_eq!(held.account, more.account);
+        assert!(
+            held.draw_at(HOURLY_UPLOAD, now).is_err(),
+            "one allowance for the prefix"
+        );
     }
 
     #[test]
