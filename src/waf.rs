@@ -1191,7 +1191,10 @@ pub struct WafRequest<'a> {
     pub path: &'a str,
     pub query: &'a str,
     pub headers: &'a HeaderMap,
-    /// Request body bytes (already limited to `max_body_scan_bytes`)
+    /// The request body, whole: every listener reads it in full (within
+    /// `security.max_request_size`, or refuses the request) before the WAF
+    /// sees it. The native rules scan its first `max_body_scan_bytes`; CRS
+    /// parses all of it.
     pub body: Option<&'a [u8]>,
     /// Skip bot UA pattern check (set true for routes that allow automated clients)
     pub skip_bot_ua_check: bool,
@@ -2075,11 +2078,15 @@ impl WafEngine {
     }
 
     /// The body CRS reads: decoded when the native rules would decode it, and
-    /// none when it is incomplete. CRS parses a form, JSON or multipart body
-    /// whole, and denies one that does not parse (200002, 200003): a body
-    /// truncated to `max_body_scan_bytes`, or still compressed, would be
-    /// denied for that alone. Such a request is judged by CRS on its head and
-    /// URI, and its body by the native rules, which scan what they have.
+    /// none when it is incomplete or cannot be decoded. CRS parses a form,
+    /// JSON or multipart body whole, and denies one that does not parse
+    /// (200002, 200003), so a body shorter than the length its head declares
+    /// is judged on its head and URI alone.
+    ///
+    /// The body every caller hands over is whole, however it was framed:
+    /// with a Content-Length, chunked, an HTTP/2 or HTTP/3 body without a
+    /// length, a WebTransport message. Its length says nothing about whether
+    /// it is whole; only a Content-Length longer than it does.
     fn crs_body<'r>(&self, req: &WafRequest<'r>) -> Option<std::borrow::Cow<'r, [u8]>> {
         let body = req.body.filter(|b| !b.is_empty())?;
         let declared = req
@@ -2087,11 +2094,7 @@ impl WafEngine {
             .get(http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<usize>().ok());
-        let truncated = match declared {
-            Some(n) => n > body.len(),
-            None => body.len() >= self.config.max_body_scan_bytes,
-        };
-        if truncated {
+        if declared.is_some_and(|n| n > body.len()) {
             return None;
         }
         let encoding = req
@@ -3373,6 +3376,85 @@ mod tests {
             WafEngine::new(&WafConfig::default()).crs_current(),
             "no CRS configured"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// CRS reads a body past `max_body_scan_bytes` however it was framed:
+    /// with a Content-Length and without one (chunked, an HTTP/2 or HTTP/3
+    /// body without a length, a WebTransport message)
+    #[test]
+    fn crs_reads_the_whole_body_with_or_without_a_content_length() {
+        let dir = std::env::temp_dir().join(format!("waf-crs-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("main.conf");
+        std::fs::write(
+            &entry,
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecRule ARGS \"@contains crs-marker-7f3a\" \"id:990001,phase:2,deny,status:403\"\n",
+        )
+        .unwrap();
+        let cfg = WafConfig {
+            crs: crate::config::WafCrsConfig {
+                enabled: true,
+                mode: "block".into(),
+                entry: entry.to_str().unwrap().into(),
+            },
+            enabled: true,
+            max_body_scan_bytes: 1024,
+            ..WafConfig::default()
+        };
+        let engine = WafEngine::new(&cfg);
+        assert!(engine.crs.is_some(), "the rule set loaded");
+        // A form whose last field is past the scan limit
+        let mut body = b"pad=".to_vec();
+        body.extend(std::iter::repeat_n(b'a', 4096));
+        body.extend_from_slice(b"&q=crs-marker-7f3a");
+        let mut headers = browser_headers();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded".parse().unwrap(),
+        );
+        let mut with_length = headers.clone();
+        with_length.insert(http::header::CONTENT_LENGTH, body.len().into());
+        for (framing, h) in [
+            ("no Content-Length", &headers),
+            ("Content-Length", &with_length),
+        ] {
+            let v = engine.inspect(&WafRequest {
+                method: "POST",
+                path: "/submit",
+                query: "",
+                headers: h,
+                body: Some(&body),
+                skip_bot_ua_check: false,
+                generic_client_allowed: false,
+                mode_override: None,
+                version: Some(http::Version::HTTP_2),
+                authority: None,
+            });
+            assert!(
+                blocked(&v),
+                "{framing}: CRS read past max_body_scan_bytes, got {}",
+                rule_of(&v)
+            );
+        }
+        // A body shorter than it says it is: judged on its head
+        let mut longer = headers.clone();
+        longer.insert(http::header::CONTENT_LENGTH, (body.len() + 10).into());
+        assert!(engine
+            .crs_body(&WafRequest {
+                method: "POST",
+                path: "/submit",
+                query: "",
+                headers: &longer,
+                body: Some(&body),
+                skip_bot_ua_check: false,
+                generic_client_allowed: false,
+                mode_override: None,
+                version: None,
+                authority: None,
+            })
+            .is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
