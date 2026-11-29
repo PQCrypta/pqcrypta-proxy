@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.27.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.26.4...v0.27.0) (2026-11-29)
+
+
+### Features
+
+* **moq:** the upstream link uses the platform's post-quantum QUIC client ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+
+
+### Bug Fixes
+
+* **admin:** POST /reload without a body reloads the configuration; the mTLS admin listener takes its inherited socket and a client certificate is a credential; refusals are counted until a request is authenticated whole ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **backends:** a retried request keeps its Host; an HTTP/3 backend that sends GOAWAY is left for a new connection; HTTP/3 backends take their Initial suite on their own; a backend's TLS is rebuilt when its settings or files change; a response read whole is bounded in size and time ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **cache:** a lifetime too long to represent is 2^31 seconds, and a response with a field the cache cannot read is not stored ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **challenge:** the salt is signed with the challenge, and an expiry is never past the challenge lifetime ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **config:** environment overlays merge as values; zero-trust mode is validated on every load, pools included ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **conformance:** per-peer tables are bounded; black-holed datagrams are counted per peer; reordering ports send one datagram per transmit; q-retry watches each peer once; version negotiation is judged per peer; QPACK tests need room for their entries; client exits are recorded for catalogue tests ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **cors:** Vary keeps the backend's fields ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **crawler:** crawler verification lookups and their table are bounded ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **delegated-credentials:** a renewal run as the certificates' owner writes them itself ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **ech:** a node whose name does not resolve fails alone ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **fingerprint:** a ClientHello split over records is fingerprinted whole; both layers classify alike and refuse scanners on every transport; the suspicious rate is counted per window ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **http3:** an event stream's response carries the headers every response does ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **http3:** what remains of a request body after its answer is drained within set bounds ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **limits:** a request body is read against a pace on every listener (security.body_timeout_secs, body_min_rate) ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **limits:** IPv6 clients are grouped by /64 when unset; client-chosen keys have a table of their own; a route's own rate limit is its requests' bucket ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **listeners:** a handshake behind a load balancer is attributed to the client the PROXY header names ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **logs:** quotes and backslashes in quoted access-log fields are escaped; detect_bots_from_logs reads the Host at its place and handles IPv6 ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **moq:** a new group is asked for on the relay's subscription, once; the cache count follows every object out of the cache; an unanswered FETCH lets its sink go ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **moq:** object deltas never go negative; request updates are held to MAX_REQUEST_UPDATES and the rate limits; a fill's filters are held to a request's ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **openssl:** the SNI map's names are lowercased and a domain that fails to load keeps its context; an ML-DSA companion is loaded only with signatures on and only as a matching pair ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **pqc:** a handshake that agrees an experimental post-quantum group is post-quantum ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **redirect:** the plain-HTTP redirect names only a host it serves ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **security:** a verified crawler's first burst is not an abuse block ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **shadow:** mirrored requests read their body as every buffered body is read, and are bounded in number ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **speedtest:** a session's streams end with it and a command has a deadline; usage and meters are bounded per network ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **startup:** the mTLS probe reads the listener's verdict and says when it could not run ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **strip-json:** strip_response_json_fields applies to every JSON response on every listener ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **tls:** the session cache and ticketer survive TLS reloads; a reloaded configuration's TLS settings reach every TCP listener ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **waf:** scanner-probe path rules read the canonical path; every Content-Encoding line is decoded; multipart parts are read as a parser reads them ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **websocket:** a tunnel holds its connection's place and an exchange in flight until it ends ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **webtransport:** a peer's stream reaches its session when it opens; flow-control limits are sent only when they rise; a CONNECT stream that ends inside a capsule is reset ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+* **webtransport:** stream and datagram requests are held to the address's block, rate limit and the route gate; an origin's entry leaves with its last session ([bf65a4e](https://github.com/PQCrypta/pqcrypta-proxy/commit/bf65a4ef45711a7cf91b382fc77ed8156cd8e2ac))
+
 ## [0.26.4](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.26.3...v0.26.4) (2026-11-29)
 
 
