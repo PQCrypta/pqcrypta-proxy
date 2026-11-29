@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.26.4](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.26.3...v0.26.4) (2026-11-29)
+
+
+### Bug Fixes
+
+* **telemetry:** a cascade impairment's step count is bounded ([933c70a](https://github.com/PQCrypta/pqcrypta-proxy/commit/933c70abad302d1a7969b84c0a11fa087164615b))
+
 ## [0.26.3](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.26.2...v0.26.3) (2026-11-29)
 
 
