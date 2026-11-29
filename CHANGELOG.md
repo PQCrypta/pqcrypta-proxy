@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.26.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.26.0...v0.26.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **config:** a reload that could not read the config file is retried when its owner or mode changes ([f3b0a0a](https://github.com/PQCrypta/pqcrypta-proxy/commit/f3b0a0aa8bdc1b3cfd0d86ccae436b1d8eddeec6))
+
 ## [0.26.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.25.0...v0.26.0) (2026-11-28)
 
 
