@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.27.0...v0.27.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **openssl:** session tickets survive TLS reloads ([#329](https://github.com/PQCrypta/pqcrypta-proxy/issues/329)) ([86d3e29](https://github.com/PQCrypta/pqcrypta-proxy/commit/86d3e29451f56dd6e9d6cb229b5cc7328ea5cd8d))
+
 ## [0.27.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.26.4...v0.27.0) (2026-11-29)
 
 
