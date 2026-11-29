@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.26.3](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.26.2...v0.26.3) (2026-11-29)
+
+
+### Bug Fixes
+
+* **cache:** a 304 is never stored ([bce8c55](https://github.com/PQCrypta/pqcrypta-proxy/commit/bce8c553525a77b7aa4f2fe65e9384b02044ea13))
+* **waf:** CRS reads the whole body however it was framed ([552842c](https://github.com/PQCrypta/pqcrypta-proxy/commit/552842cb986a90833968259cc705502e27005833))
+
 ## [0.26.2](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.26.1...v0.26.2) (2026-11-29)
 
 
