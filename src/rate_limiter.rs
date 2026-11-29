@@ -145,8 +145,9 @@ pub struct AdvancedRateLimitConfig {
     #[serde(default)]
     pub adaptive: AdaptiveConfig,
 
-    /// IPv6 subnet grouping
-    #[serde(default)]
+    /// IPv6 subnet grouping: the prefix length an IPv6 client is counted by.
+    /// 64 when left out: a host holds its whole /64
+    #[serde(default = "default_ipv6_subnet_bits")]
     pub ipv6_subnet_bits: u8,
 
     /// Composite key configurations
@@ -248,6 +249,10 @@ impl AdvancedRateLimitConfig {
         }
         Ok(())
     }
+}
+
+fn default_ipv6_subnet_bits() -> u8 {
+    64
 }
 
 impl Default for AdvancedRateLimitConfig {
@@ -1901,8 +1906,17 @@ pub struct AdvancedRateLimiter {
     /// Global rate limiter (always in-process for fast DDoS protection)
     global_limiter: arc_swap::ArcSwap<RateLimiter<NotKeyed, InMemoryState, DefaultClock>>,
 
-    /// Per-key rate limit buckets (in-memory fallback / local-only path)
+    /// Per-key rate limit buckets (in-memory fallback / local-only path):
+    /// the keys a client cannot choose (its network, alone or with a route)
     buckets: Arc<DashMap<String, Arc<RateLimitBucket>>>,
+
+    /// The buckets of keys a client chooses (an API key, a header's value),
+    /// in a table of their own, apart from the networks' `buckets`
+    /// ([`Self::get_or_create_bucket`])
+    chosen_buckets: Arc<DashMap<String, Arc<RateLimitBucket>>>,
+
+    /// `chosen_buckets`' ceiling, swept of idle buckets as `buckets` is
+    chosen_ceiling: Arc<crate::bounded::Ceiling>,
 
     /// Per-route rate limit buckets
     route_buckets: Arc<DashMap<String, Arc<DashMap<String, Arc<RateLimitBucket>>>>>,
@@ -2028,6 +2042,11 @@ impl AdvancedRateLimiter {
             config: Arc::new(RwLock::new(config)),
             global_limiter: arc_swap::ArcSwap::from_pointee(global_limiter),
             buckets: Arc::new(DashMap::new()),
+            chosen_buckets: Arc::new(DashMap::new()),
+            chosen_ceiling: Arc::new(crate::bounded::Ceiling::new(
+                Self::MAX_TRACKED_KEYS,
+                Duration::from_secs(5),
+            )),
             route_buckets: Arc::new(DashMap::new()),
             overflow_buckets: Arc::new(DashMap::new()),
             network_ceiling: Arc::new(crate::bounded::Ceiling::new(
@@ -2362,27 +2381,45 @@ impl AdvancedRateLimiter {
 
     /// The bucket `charge` is counted in, made on first use.
     ///
-    /// The map holds at most [`Self::MAX_TRACKED_KEYS`] buckets. Past the
-    /// limit, a key the client chose is counted in a bucket of its own that is
-    /// not kept, so the map's size does not follow the number of values
-    /// clients send; the address's bucket is the one that holds such a
-    /// client. A network's own bucket is kept while there is room: a full map
-    /// is swept of buckets idle five minutes at most once a gap, and a network
-    /// that still finds it full is counted in its route's overflow bucket, so
-    /// the map does not follow the number of networks either (an IPv6 /48
-    /// holds 65,536 /64s) and none of them goes unlimited.
+    /// A key the client chose and a network each have a table of their own,
+    /// of at most [`Self::MAX_TRACKED_KEYS`] buckets. A full table is swept of
+    /// buckets idle five minutes at most once a gap. Past the limit, a key the client
+    /// chose is counted in a bucket of its own that is not kept, so the
+    /// table's size does not follow the number of values clients send; the
+    /// address's bucket is the one that holds such a client. A network that
+    /// still finds its table full is counted in its route's overflow bucket,
+    /// so the table does not follow the number of networks either (an IPv6
+    /// /48 holds 65,536 /64s) and none of them goes unlimited.
     fn get_or_create_bucket(
         &self,
         charge: &Charge,
         adaptive_cfg: &AdaptiveConfig,
     ) -> Arc<RateLimitBucket> {
+        if !charge.network_bound {
+            if let Some(bucket) = self.chosen_buckets.get(&charge.key_string) {
+                return Arc::clone(bucket.value());
+            }
+            let admitted = self.chosen_buckets.len() < Self::MAX_TRACKED_KEYS
+                || self.chosen_ceiling.admits(self.chosen_buckets.len(), || {
+                    self.chosen_buckets
+                        .retain(|_, bucket| bucket.last_request.read().elapsed() < BUCKET_IDLE);
+                    self.chosen_buckets.len()
+                });
+            if !admitted {
+                return Arc::new(RateLimitBucket::new(&charge.limits, Some(adaptive_cfg)));
+            }
+            return self
+                .chosen_buckets
+                .entry(charge.key_string.clone())
+                .or_insert_with(|| {
+                    Arc::new(RateLimitBucket::new(&charge.limits, Some(adaptive_cfg)))
+                })
+                .clone();
+        }
         if let Some(bucket) = self.buckets.get(&charge.key_string) {
             return Arc::clone(bucket.value());
         }
         if self.buckets.len() >= Self::MAX_TRACKED_KEYS {
-            if !charge.network_bound {
-                return Arc::new(RateLimitBucket::new(&charge.limits, Some(adaptive_cfg)));
-            }
             let admitted = self.network_ceiling.admits(self.buckets.len(), || {
                 self.buckets
                     .retain(|_, bucket| bucket.last_request.read().elapsed() < BUCKET_IDLE);
@@ -2705,7 +2742,10 @@ impl AdvancedRateLimiter {
             IpAddr::V6(v6) => {
                 // Apply subnet mask for IPv6
                 if ipv6_subnet_bits < 128 {
-                    let mask = !0u128 << (128 - ipv6_subnet_bits);
+                    // A prefix of 0 is the whole address space: one group
+                    let mask = (!0u128)
+                        .checked_shl(128 - u32::from(ipv6_subnet_bits))
+                        .unwrap_or(0);
                     let masked = u128::from(v6) & mask;
                     Ipv6Addr::from(masked).to_string()
                 } else {
@@ -2918,6 +2958,7 @@ impl AdvancedRateLimiter {
     /// Spawn background cleanup task
     fn spawn_cleanup_task(&self) {
         let buckets = self.buckets.clone();
+        let chosen_buckets = self.chosen_buckets.clone();
         let route_buckets = self.route_buckets.clone();
 
         tokio::spawn(async move {
@@ -2929,6 +2970,8 @@ impl AdvancedRateLimiter {
 
                 // Clean up idle buckets
                 // Buckets are added while this runs: the count is approximate
+                chosen_buckets
+                    .retain(|_, bucket| bucket.last_request.read().elapsed() < idle_threshold);
                 let before_count = buckets.len();
                 buckets.retain(|_, bucket| bucket.last_request.read().elapsed() < idle_threshold);
                 let removed = before_count.saturating_sub(buckets.len());
@@ -2985,7 +3028,7 @@ impl AdvancedRateLimiter {
             total_allowed: self.stats.total_allowed.load(Ordering::Relaxed),
             total_limited: self.stats.total_limited.load(Ordering::Relaxed),
             total_blocked: self.stats.total_blocked.load(Ordering::Relaxed),
-            keys_tracked: self.buckets.len(),
+            keys_tracked: self.buckets.len() + self.chosen_buckets.len(),
             global_baseline_mean: self.global_baseline.load().get_mean(),
             global_baseline_std_dev: self.global_baseline.load().get_std_dev(),
             redis_configured,
@@ -3024,6 +3067,11 @@ impl AdvancedRateLimiter {
         };
         let mut removed = 0;
         self.buckets.retain(|k, _| {
+            let hit = matches(k);
+            removed += usize::from(hit);
+            !hit
+        });
+        self.chosen_buckets.retain(|k, _| {
             let hit = matches(k);
             removed += usize::from(hit);
             !hit
@@ -3105,6 +3153,7 @@ impl AdvancedRateLimiter {
         *self.config.write() = config;
         if rebuilt {
             self.buckets.clear();
+            self.chosen_buckets.clear();
             self.route_buckets.clear();
             self.overflow_buckets.clear();
             info!(
@@ -4005,6 +4054,37 @@ mod tests {
             limiter.check(&other).await,
             RateLimitResult::Allowed { .. }
         ));
+    }
+
+    /// The keys a client chooses are kept apart from the networks': however
+    /// many API keys it sends, none takes a network's place
+    #[tokio::test]
+    async fn chosen_keys_take_no_networks_place() {
+        let limiter = AdvancedRateLimiter::new(layered_config(vec![
+            RateLimitKeyType::ApiKey,
+            RateLimitKeyType::SourceIp,
+        ]));
+        for n in 0..20 {
+            let key = format!("key-{n}");
+            let _ = limiter
+                .check(&ctx_from([203, 0, 113, 7], Some(&key), None))
+                .await;
+        }
+        assert!(!limiter.chosen_buckets.is_empty(), "the keys are counted");
+        assert!(
+            limiter
+                .buckets
+                .iter()
+                .all(|b| !b.key().starts_with("ApiKey")),
+            "and none of them where the networks are"
+        );
+        assert!(
+            limiter
+                .buckets
+                .iter()
+                .any(|b| b.key().contains("203.0.113.7")),
+            "the address has its own place"
+        );
     }
 
     /// Two addresses running the same client build each have their own

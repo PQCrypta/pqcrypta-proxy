@@ -87,16 +87,16 @@ impl UpstreamLink {
     ) -> anyhow::Result<Arc<Self>> {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        // The platform's client provider, as every other QUIC client here:
+        // ML-KEM key exchange first, AES-256-GCM and ChaCha20 for the
+        // handshake, the Initial packets' suite taken on its own
+        let mut crypto =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::build_pqc_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         crypto.alpn_protocols = Version::alpns();
-        let client = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(crypto)?,
-        ));
+        let client = quinn::ClientConfig::new(Arc::new(crate::tls::quic_client_config(crypto)?));
         Self::with_client(uri, relay, settings, client)
     }
 

@@ -102,12 +102,24 @@ struct SeenIds {
     above: BTreeSet<u64>,
 }
 
+/// The most of a peer's Request IDs kept above its lowest unused one: more
+/// than requests out of order on their streams could leave
+const MAX_IDS_AHEAD: usize = 1024;
+
 impl SeenIds {
     fn new(first: u64) -> Self {
         Self {
             below: first,
             above: BTreeSet::new(),
         }
+    }
+
+    /// Whether the IDs seen leave more of the peer's IDs below them unused
+    /// than requests arriving out of order could: each endpoint uses its IDs
+    /// in order, by 2 (section 9.1), so a peer that skips them (never using
+    /// 0, say) only grows what is kept of the ones it sent
+    fn too_sparse(&self) -> bool {
+        self.above.len() > MAX_IDS_AHEAD
     }
 
     /// False for a duplicate.
@@ -148,6 +160,10 @@ pub struct Session<T: Transport> {
     alias_added: Notify,
     next_alias: AtomicU64,
     fetches_out: Mutex<HashMap<u64, FetchSink>>,
+    /// The relay's subscriptions upstream through this session, held while
+    /// they are used: where a track's NEW_GROUP_REQUEST goes, as a
+    /// REQUEST_UPDATE on its subscription (section 9.19.19)
+    upstream_updates: Mutex<HashMap<TrackName, mpsc::Sender<u64>>>,
     goaway_received: AtomicBool,
     goaway_sent: AtomicBool,
     control: tokio::sync::Mutex<Option<T::Send>>,
@@ -258,6 +274,7 @@ impl<T: Transport> Session<T> {
             alias_added: Notify::new(),
             next_alias: AtomicU64::new(1),
             fetches_out: Mutex::new(HashMap::new()),
+            upstream_updates: Mutex::new(HashMap::new()),
             goaway_received: AtomicBool::new(false),
             goaway_sent: AtomicBool::new(false),
             control: tokio::sync::Mutex::new(None),
@@ -1027,13 +1044,21 @@ impl<T: Transport> Session<T> {
                 SessionError::new(C::InvalidRequestId, "a Request ID of the wrong parity").into(),
             );
         }
-        if !self
-            .peer_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(request_id)
         {
-            return Err(SessionError::new(C::InvalidRequestId, "a Request ID used before").into());
+            let mut ids = self
+                .peer_ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !ids.insert(request_id) {
+                return Err(
+                    SessionError::new(C::InvalidRequestId, "a Request ID used before").into(),
+                );
+            }
+            if ids.too_sparse() {
+                return Err(
+                    SessionError::new(C::InvalidRequestId, "Request IDs left unused").into(),
+                );
+            }
         }
         let send: Shared<T::Send> = Arc::new(tokio::sync::Mutex::new(send));
         if !self.within_rate_limits(kind).await {
@@ -1154,12 +1179,23 @@ impl<T: Transport> Session<T> {
 
     /// Range Filter checks shared by SUBSCRIBE, FETCH and SUBSCRIBE_TRACKS
     /// (sections 3.3.2, 9.1.6).
+    ///
+    /// FILL_PARAMETERS' own filters too, which the fill fetch takes over the
+    /// subscription's: they went unchecked, so a fill ran with filters a
+    /// request would have refused. Its Location Filter is evaluated as a
+    /// FETCH's (section 3.4), where a relative one has no meaning.
     fn filter_refusal(&self, params: &Params) -> Option<&'static str> {
         if let Some(why) = params.filter_error {
             return Some(why);
         }
         if params.range_count() as u64 > self.settings.max_filter_ranges {
             return Some("more Ranges than MAX_FILTER_RANGES");
+        }
+        if let Some(fill) = params.fill.as_deref() {
+            if fill.location_filter.is_some_and(|f| f.is_relative()) {
+                return Some("a relative Location Filter in FILL_PARAMETERS");
+            }
+            return self.filter_refusal(fill);
         }
         None
     }
@@ -1318,8 +1354,12 @@ impl<T: Transport> Session<T> {
                     else {
                         unreachable!()
                     };
-                    self.check_update_id(request_id)?;
+                    self.check_update_id(request_id, recv.buffer())?;
                     let _ = self.tokens_for(&params)?;
+                    if self.update_refused(&send).await? {
+                        state.send_modify(|s| s.failed = true);
+                        return Ok(());
+                    }
                     if let Some(why) = self.filter_refusal(&params) {
                         self.write(
                             &send,
@@ -1377,21 +1417,58 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// A REQUEST_UPDATE consumes a Request ID of the requester's parity.
-    fn check_update_id(&self, request_id: u64) -> Result<(), Abort> {
+    /// A REQUEST_UPDATE consumes a Request ID of the requester's parity, and
+    /// is one of at most MAX_REQUEST_UPDATES outstanding on its stream
+    /// (section 9.1.7): it and those `buffered` behind it, sent and not yet
+    /// answered, which this side answers one at a time, in order. The limit
+    /// was advertised in SETUP and held to nothing.
+    fn check_update_id(&self, request_id: u64, buffered: &[u8]) -> Result<(), Abort> {
         let parity = u64::from(!self.peer_is_client());
-        if request_id % 2 != parity
-            || !self
-                .peer_ids
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(request_id)
-        {
+        let mut ids = self
+            .peer_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if request_id % 2 != parity || !ids.insert(request_id) {
             return Err(
                 SessionError::new(C::InvalidRequestId, "a REQUEST_UPDATE's Request ID").into(),
             );
         }
+        if ids.too_sparse() {
+            return Err(SessionError::new(C::InvalidRequestId, "Request IDs left unused").into());
+        }
+        drop(ids);
+        let limit = self.settings.max_request_updates;
+        if limit > 0 {
+            let outstanding =
+                1 + message::messages_buffered(buffered, self.version, message::REQUEST_UPDATE);
+            if outstanding as u64 > limit {
+                return Err(SessionError::new(
+                    C::TooManyRequestUpdates,
+                    "more REQUEST_UPDATEs outstanding than MAX_REQUEST_UPDATES",
+                )
+                .into());
+            }
+        }
         Ok(())
+    }
+
+    /// Whether a REQUEST_UPDATE is past the peer's rate limits, which hold it
+    /// as they hold a request: past them it is answered REQUEST_ERROR
+    /// EXCESSIVE_LOAD, which ends the request (section 9.5.1).
+    async fn update_refused(&self, send: &Shared<T::Send>) -> Result<bool, Abort> {
+        if self.within_rate_limits(message::REQUEST_UPDATE).await {
+            return Ok(false);
+        }
+        self.write(
+            send,
+            &update_error(
+                self.version,
+                RequestCode::ExcessiveLoad,
+                "over this address's rate limit",
+            ),
+        )
+        .await?;
+        Ok(true)
     }
 
     /// REQUEST_ERROR UNSUPPORTED_EXTENSION for a track with a Mandatory
@@ -1944,8 +2021,11 @@ impl<T: Transport> Session<T> {
                     else {
                         unreachable!()
                     };
-                    self.check_update_id(request_id)?;
+                    self.check_update_id(request_id, recv.buffer())?;
                     let tokens = self.tokens_for(&params)?;
+                    if self.update_refused(&send).await? {
+                        break Ok(());
+                    }
                     match self.publish_allowed(&tokens, &r.prefix) {
                         Ok(()) => {
                             self.write(
@@ -2068,8 +2148,12 @@ impl<T: Transport> Session<T> {
                 frame = read_frame(&mut recv, self.version, limit), if recv_open => match frame {
                     Ok(Some((message::REQUEST_UPDATE, body))) => {
                         let Message::RequestUpdate { request_id, params } = Message::decode(message::REQUEST_UPDATE, &body, self.version, &ctx)? else { unreachable!() };
-                        self.check_update_id(request_id)?;
+                        self.check_update_id(request_id, recv.buffer())?;
                         let _ = self.tokens_for(&params)?;
+                        if self.update_refused(&send).await? {
+                            let _ = send.lock().await.shutdown().await;
+                            return Ok(());
+                        }
                         if let Some(p) = params.track_namespace_prefix {
                             if Self::reserved(&p) {
                                 self.write(&send, &update_error(self.version, RequestCode::DoesNotExist, "a reserved namespace")).await?;
@@ -2160,8 +2244,19 @@ impl<T: Transport> Session<T> {
                 frame = read_frame(&mut recv, self.version, limit), if recv_open => match frame {
                     Ok(Some((message::REQUEST_UPDATE, body))) => {
                         let Message::RequestUpdate { request_id, params } = Message::decode(message::REQUEST_UPDATE, &body, self.version, &ctx)? else { unreachable!() };
-                        self.check_update_id(request_id)?;
+                        self.check_update_id(request_id, recv.buffer())?;
                         let _ = self.tokens_for(&params)?;
+                        if self.update_refused(&send).await? {
+                            let _ = send.lock().await.shutdown().await;
+                            return Ok(());
+                        }
+                        // Its filters held to what a SUBSCRIBE_TRACKS' are
+                        // (MAX_FILTER_RANGES), as an update of any request is
+                        if let Some(why) = self.filter_refusal(&params) {
+                            self.write(&send, &update_error(self.version, RequestCode::InvalidFilter, why)).await?;
+                            let _ = send.lock().await.shutdown().await;
+                            return Ok(());
+                        }
                         if let Some(p) = params.track_namespace_prefix {
                             prefix = p;
                             self.relay.update_track_watch(watch_id, prefix.clone());
@@ -2430,6 +2525,12 @@ impl<T: Transport> Session<T> {
             id: self.id,
         });
         track.attach_publisher(upstream);
+        // Where the track's requests for a new group go while it is held
+        let (updates_tx, mut updates) = mpsc::channel::<u64>(8);
+        self.upstream_updates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(track.name.clone(), updates_tx.clone());
         // Hold the upstream subscription while anyone downstream uses it
         let me = Arc::clone(&self);
         tokio::spawn(async move {
@@ -2437,6 +2538,19 @@ impl<T: Transport> Session<T> {
             let mut idle_since: Option<Instant> = None;
             loop {
                 tokio::select! {
+                    // A NEW_GROUP_REQUEST, on this subscription: a REQUEST_UPDATE
+                    Some(value) = updates.recv() => {
+                        let update = Message::RequestUpdate {
+                            request_id: me.next_request_id.fetch_add(2, Ordering::Relaxed),
+                            params: Params {
+                                new_group_request: Some(value),
+                                ..Params::default()
+                            },
+                        };
+                        if send.write_all(&update.encode(me.version)).await.is_err() {
+                            break;
+                        }
+                    }
                     frame = read_frame(&mut recv, me.version, limit) => match frame {
                         Ok(Some((message::PUBLISH_DONE, _)) | None) | Err(_) => break,
                         Ok(Some((message::PUBLISH_STATE_NOTIFY, body))) => {
@@ -2444,6 +2558,14 @@ impl<T: Transport> Session<T> {
                                 if let Some(l) = p.largest_object { track.note_largest(l); }
                             }
                         }
+                        // An update's answer: an OK, or an error, which ends
+                        // the subscription (section 9.5.1)
+                        Ok(Some((message::REQUEST_OK, body))) => {
+                            if let Ok(Message::RequestOk { params, .. }) = Message::decode(message::REQUEST_OK, &body, me.version, &Context::default()) {
+                                if let Some(l) = params.largest_object { track.note_largest(l); }
+                            }
+                        }
+                        Ok(Some((message::REQUEST_ERROR, _))) => break,
                         Ok(Some(_)) => {
                             me.fail(&SessionError::new(C::UnexpectedMessage, "an unexpected message on a subscription"));
                             break;
@@ -2468,6 +2590,19 @@ impl<T: Transport> Session<T> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&track_alias);
+            {
+                // This subscription's, not one made for the track since
+                let mut held = me
+                    .upstream_updates
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if held
+                    .get(&track.name)
+                    .is_some_and(|tx| tx.same_channel(&updates_tx))
+                {
+                    held.remove(&track.name);
+                }
+            }
             track.detach_publisher(me.id);
         });
         Ok(())
@@ -2560,7 +2695,17 @@ impl<T: Transport> Session<T> {
                 {
                     if let Err(e) = Message::decode(kind, &body, me.version, &ctx) {
                         me.fail(&e);
+                        return;
                     }
+                    // Its data stream follows the answer, and takes the sink
+                    // when it opens: one that has not come in the fetch's
+                    // time leaves the range vouched for by nothing, and its
+                    // sink is let go, where it was kept for the session's life
+                    tokio::select! {
+                        () = tokio::time::sleep(timeout) => {}
+                        () = me.closing.cancelled() => {}
+                    }
+                    unanswered(&me);
                 }
                 _ => unanswered(&me),
             }
@@ -2656,13 +2801,28 @@ impl<T: Transport> Upstream for SessionUpstream<T> {
             .fetch_upstream(track, start, end, timeout)
     }
 
+    /// A REQUEST_UPDATE carrying NEW_GROUP_REQUEST on the relay's
+    /// subscription to the track (section 9.19.19), where it holds one; a
+    /// SUBSCRIBE that carries it where it does not. Each request was a new
+    /// SUBSCRIBE, held as long as the first: one more upstream subscription
+    /// for the track per request, and the end of any of them detached the
+    /// publisher from the track for every subscriber.
     fn new_group(&self, track: &TrackName, value: u64) {
-        // A REQUEST_UPDATE on the upstream subscription would carry it; the
-        // relay asks with a new SUBSCRIBE carrying NEW_GROUP_REQUEST instead,
-        // which an original publisher honours the same way (9.19.19)
         let Some(s) = self.session.upgrade() else {
             return;
         };
+        let held = s
+            .upstream_updates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(track)
+            .cloned();
+        if let Some(updates) = held {
+            // A full queue has requests in it already, which this one would
+            // repeat
+            let _ = updates.try_send(value);
+            return;
+        }
         let Some(t) = s.relay.existing(track) else {
             return;
         };
@@ -3012,8 +3172,14 @@ impl<T: Transport> Delivery_<T> {
                                 // The next object of an open stream: from the
                                 // same upstream stream in order, or the next ID
                                 // (section 11.3.2)
+                                // Only an object after the stream's last: one at or
+                                // before it (a duplicate, or an upstream that
+                                // went back) gets a stream of its own, so the
+                                // delta to its predecessor is never negative
                                 let reuse = open.get(&key).is_some_and(|s| {
-                                    (s.upstream.is_some() && s.upstream == upstream_stream) || object.location.object == s.last + 1
+                                    let after = object.location.object > s.last;
+                                    (after && s.upstream.is_some() && s.upstream == upstream_stream)
+                                        || s.last.checked_add(1) == Some(object.location.object)
                                 });
                                 if !reuse {
                                     if let Some(old) = open.remove(&key) {
@@ -3589,6 +3755,21 @@ mod tests {
         assert!(!seen.insert(2));
         assert!(!seen.insert(4));
         assert!(seen.insert(6));
+    }
+
+    /// A peer that leaves its IDs unused is found out: its IDs pile up
+    /// above the lowest unused, past any reordering
+    #[test]
+    fn request_ids_left_unused_are_too_sparse() {
+        let mut seen = SeenIds::new(0);
+        for id in (2..).step_by(2).take(MAX_IDS_AHEAD) {
+            assert!(seen.insert(id));
+        }
+        assert!(!seen.too_sparse(), "as far as reordering could leave them");
+        assert!(seen.insert(2 * (MAX_IDS_AHEAD as u64 + 1)));
+        assert!(seen.too_sparse(), "0 never used");
+        assert!(seen.insert(0));
+        assert!(!seen.too_sparse(), "once it is, they are all in order");
     }
 
     #[test]

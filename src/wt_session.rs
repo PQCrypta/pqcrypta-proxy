@@ -217,6 +217,97 @@ impl<R: AsyncRead + Unpin> AsyncRead for Prefixed<R> {
     }
 }
 
+/// A peer's stream as its session reads it: what arrived with its header,
+/// then the rest.
+///
+/// Where h3 read past the header and the read is still in flight (h3-noq's
+/// `PendingRead`: the header came, its Stream Body not yet), the stream is
+/// handed to its session at once all the same, and its first read completes
+/// that read: it is counted against WT_MAX_STREAMS when it opens, a
+/// bidirectional stream on which the server speaks first reaches the session
+/// before the peer sends, and it ends with the session as every stream
+/// does.
+pub struct PeerRecv(PeerState);
+
+enum PeerState {
+    Ready(Prefixed<quinn::RecvStream>),
+    Pending {
+        prefix: Bytes,
+        read: Pin<Box<h3_quinn::PendingRead>>,
+    },
+    /// Stopped while its read was in flight: the stream is inside that read,
+    /// so it was let go, which stops it (with code 0)
+    Stopped,
+}
+
+impl PeerRecv {
+    pub const fn ready(prefix: Bytes, stream: quinn::RecvStream) -> Self {
+        Self(PeerState::Ready(Prefixed::new(prefix, stream)))
+    }
+
+    pub fn pending(prefix: Bytes, read: h3_quinn::PendingRead) -> Self {
+        Self(PeerState::Pending {
+            prefix,
+            read: Box::pin(read),
+        })
+    }
+
+    /// STOP_SENDING with `code`.
+    fn stop(&mut self, code: quinn::VarInt) {
+        match &mut self.0 {
+            PeerState::Ready(ready) => {
+                let _ = ready.inner.stop(code);
+            }
+            PeerState::Pending { .. } => self.0 = PeerState::Stopped,
+            PeerState::Stopped => {}
+        }
+    }
+
+    /// The final size the peer gave the stream when it reset it.
+    fn reset_final_size(&self) -> Option<u64> {
+        match &self.0 {
+            PeerState::Ready(ready) => ready.inner.reset_final_size(),
+            _ => None,
+        }
+    }
+}
+
+impl AsyncRead for PeerRecv {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            match &mut this.0 {
+                PeerState::Ready(ready) => return Pin::new(ready).poll_read(cx, buf),
+                PeerState::Pending { prefix, read } => {
+                    let (stream, first) = std::task::ready!(read.as_mut().poll(cx));
+                    let prefix = std::mem::take(prefix);
+                    // What it read follows what came with the header; a
+                    // stream that finished or was reset says so on the next
+                    // read of the stream itself, after what came
+                    let prefix = match first {
+                        Ok(Some(more)) if prefix.is_empty() => more,
+                        Ok(Some(more)) => {
+                            let mut joined = Vec::with_capacity(prefix.len() + more.len());
+                            joined.extend_from_slice(&prefix);
+                            joined.extend_from_slice(&more);
+                            Bytes::from(joined)
+                        }
+                        Ok(None) | Err(_) => prefix,
+                    };
+                    this.0 = PeerState::Ready(Prefixed::new(prefix, stream));
+                }
+                PeerState::Stopped => {
+                    return Poll::Ready(Err(std::io::Error::other("the stream was stopped")))
+                }
+            }
+        }
+    }
+}
+
 /// A session on the HTTP/3 port, as its handlers see it.
 pub struct H3Session {
     session_id: u64,
@@ -274,7 +365,7 @@ pub struct H3Send {
 /// stream's final size included (section 5.4), and it is stopped with
 /// WT_SESSION_GONE if it outlives the session (section 6).
 pub struct H3Recv {
-    inner: Prefixed<quinn::RecvStream>,
+    inner: PeerRecv,
     flow: Arc<Flow>,
     ended: CancellationToken,
     /// The stream header's length where the peer opened it, 0 otherwise
@@ -336,7 +427,6 @@ impl AsyncRead for H3Recv {
             // as sent, read or not (section 5.4)
             Poll::Ready(Err(_)) => this
                 .inner
-                .inner
                 .reset_final_size()
                 .map_or(0, |size| size.saturating_sub(this.header + this.read)),
             Poll::Pending => 0,
@@ -353,10 +443,7 @@ impl AsyncRead for H3Recv {
 impl Drop for H3Recv {
     fn drop(&mut self) {
         if self.ended.is_cancelled() {
-            let _ = self
-                .inner
-                .inner
-                .stop(quinn::VarInt::from_u32(WT_SESSION_GONE));
+            self.inner.stop(quinn::VarInt::from_u32(WT_SESSION_GONE));
         }
     }
 }
@@ -450,13 +537,13 @@ impl H3SessionFeed {
     /// WT_BUFFERED_STREAM_REJECTED when it cannot take one now, and the
     /// session closed with WT_FLOW_CONTROL_ERROR when it is one more than the
     /// peer may open (section 5.6.2).
-    pub fn deliver_bi(&self, mut send: quinn::SendStream, mut recv: Prefixed<quinn::RecvStream>) {
+    pub fn deliver_bi(&self, mut send: quinn::SendStream, mut recv: PeerRecv) {
         let slot = match self.flow.peer_opened(true) {
             Ok(slot) => slot,
             Err(e) => {
                 let code = quinn::VarInt::from_u32(WT_BUFFERED_STREAM_REJECTED);
                 let _ = send.reset(code);
-                let _ = recv.inner.stop(code);
+                recv.stop(code);
                 self.flow.violate(e);
                 return;
             }
@@ -474,19 +561,17 @@ impl H3SessionFeed {
             let (mut send, mut recv) = e.into_inner();
             let code = quinn::VarInt::from_u32(WT_BUFFERED_STREAM_REJECTED);
             let _ = send.inner.reset(code);
-            let _ = recv.inner.inner.stop(code);
+            recv.inner.stop(code);
         }
     }
 
     /// Hand a unidirectional stream to the session; refused as
     /// [`Self::deliver_bi`].
-    pub fn deliver_uni(&self, mut recv: Prefixed<quinn::RecvStream>) {
+    pub fn deliver_uni(&self, mut recv: PeerRecv) {
         let slot = match self.flow.peer_opened(false) {
             Ok(slot) => slot,
             Err(e) => {
-                let _ = recv
-                    .inner
-                    .stop(quinn::VarInt::from_u32(WT_BUFFERED_STREAM_REJECTED));
+                recv.stop(quinn::VarInt::from_u32(WT_BUFFERED_STREAM_REJECTED));
                 self.flow.violate(e);
                 return;
             }
@@ -494,19 +579,12 @@ impl H3SessionFeed {
         let recv = self.receiving(recv, peer_header_len(self.session_id), Some(slot));
         if let Err(e) = self.uni.try_send(recv) {
             let mut recv = e.into_inner();
-            let _ = recv
-                .inner
-                .inner
+            recv.inner
                 .stop(quinn::VarInt::from_u32(WT_BUFFERED_STREAM_REJECTED));
         }
     }
 
-    fn receiving(
-        &self,
-        inner: Prefixed<quinn::RecvStream>,
-        header: u64,
-        slot: Option<StreamSlot>,
-    ) -> H3Recv {
+    fn receiving(&self, inner: PeerRecv, header: u64, slot: Option<StreamSlot>) -> H3Recv {
         H3Recv {
             inner,
             flow: Arc::clone(&self.flow),
@@ -577,7 +655,7 @@ impl WtSession for H3Session {
             .map_err(|e| WtClosed(e.to_string()))?;
         // The peer's direction carries no header: all of it is Stream Body
         let recv = H3Recv {
-            inner: Prefixed::new(Bytes::new(), recv),
+            inner: PeerRecv::ready(Bytes::new(), recv),
             flow: Arc::clone(&self.flow),
             ended: self.ended.clone(),
             header: 0,
@@ -593,9 +671,7 @@ impl WtSession for H3Session {
     }
 
     fn stop(recv: &mut Self::Recv, code: u32) {
-        let _ = recv
-            .inner
-            .inner
+        recv.inner
             .stop(quinn::VarInt::from_u64(wt_application_code(code)).expect("below 2^62"));
     }
 
@@ -703,8 +779,18 @@ pub async fn hold_connect_stream<F: Future>(
                 e = &mut violation => break 'read SessionEnd::Error(e),
                 data = recv.recv_data() => data,
             };
-            let Ok(Some(mut data)) = data else {
-                break SessionEnd::StreamEnded;
+            let mut data = match data {
+                Ok(Some(data)) => data,
+                // Ended inside a capsule: a truncated capsule is malformed
+                // (RFC 9297 section 3.3), which resets the stream with
+                // H3_MESSAGE_ERROR, where it was taken for a clean end
+                Ok(None) if reader.has_pending() => {
+                    break SessionEnd::Error(FlowError {
+                        code: crate::wt_flow::H3_MESSAGE_ERROR,
+                        reason: "the CONNECT stream ended inside a capsule",
+                    });
+                }
+                _ => break SessionEnd::StreamEnded,
             };
             let data = data.copy_to_bytes(data.remaining());
             let read = match reader.push(data) {
@@ -734,10 +820,20 @@ pub async fn hold_connect_stream<F: Future>(
                                 }
                             }
                         };
-                        if tokio::time::timeout(CLOSE_FIN_WAIT, fin).await == Ok(false) {
-                            break 'read SessionEnd::Error(after());
+                        // The FIN, or data after the capsule, or neither in
+                        // the time a FIN takes: a peer that sends no FIN after
+                        // WT_CLOSE_SESSION (which it MUST send at once) has
+                        // its stream reset too, not closed as if it had
+                        match tokio::time::timeout(CLOSE_FIN_WAIT, fin).await {
+                            Ok(true) => break 'read SessionEnd::PeerClosed { code, reason },
+                            Ok(false) => break 'read SessionEnd::Error(after()),
+                            Err(_) => {
+                                break 'read SessionEnd::Error(FlowError {
+                                    code: crate::wt_flow::H3_MESSAGE_ERROR,
+                                    reason: "no FIN after WT_CLOSE_SESSION",
+                                })
+                            }
                         }
-                        break 'read SessionEnd::PeerClosed { code, reason };
                     }
                     Ok(Capsule::Drain) => {
                         tracing::debug!("WebTransport session drained by the peer");
@@ -1021,6 +1117,35 @@ mod tests {
         }
     }
 
+    /// A CONNECT stream that ends inside a capsule resets with
+    /// H3_MESSAGE_ERROR (RFC 9297 section 3.3), not as a clean end
+    #[tokio::test]
+    async fn a_capsule_cut_by_the_fin_is_a_message_error() {
+        let limits = Limits {
+            streams_uni: 1,
+            streams_bidi: 1,
+            data: 10,
+        };
+        let (mut stream, serving, release, _client) =
+            loopback_session(limits, capsule_u64(WT_MAX_DATA, 10)).await;
+        let _ = release.send(());
+        // A WT_MAX_DATA capsule's type and length, its value missing
+        let whole = capsule_u64(WT_MAX_DATA, 5000);
+        stream
+            .send_data(whole.slice(..whole.len() - 1))
+            .await
+            .unwrap();
+        stream.finish().await.unwrap();
+        let (end, _) = tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("the session ends")
+            .unwrap();
+        match end {
+            SessionEnd::Error(e) => assert_eq!(e.code, crate::wt_flow::H3_MESSAGE_ERROR),
+            other => panic!("ended otherwise: {other:?}"),
+        }
+    }
+
     #[test]
     fn varints_take_the_shortest_form() {
         let enc = |v| {
@@ -1063,6 +1188,84 @@ mod tests {
         assert_eq!(&c[..], &[0x68, 0x43, 0x07, 0, 0, 0, 7, b'b', b'y', b'e']);
         let long = close_session_capsule(1, &"é".repeat(600));
         assert!(long.len() <= 2 + 2 + 4 + 1024);
+    }
+
+    /// A stream whose read was left in flight past its header is read whole
+    /// once its data comes, and one stopped meanwhile reads as stopped
+    #[tokio::test]
+    async fn a_stream_with_its_read_in_flight_is_read_whole() {
+        use crate::conformance::zero_rtt::{throwaway_cert, OneCert, PinnedTo};
+        use h3::quic::RecvStream as _;
+        use std::net::{Ipv4Addr, SocketAddr};
+        use tokio::io::AsyncReadExt as _;
+
+        let throwaway = throwaway_cert();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(OneCert(throwaway.key.clone())));
+        server_tls.alpn_protocols = vec![b"t".to_vec()];
+        let server = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+            )),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedTo(throwaway.der.clone(), provider)))
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"t".to_vec()];
+        let client = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+        )));
+        let (conn, accepted) = tokio::join!(
+            async { client.connect(addr, "localhost").unwrap().await.unwrap() },
+            async { server.accept().await.unwrap().await.unwrap() }
+        );
+
+        // Its header, and nothing else yet: the read past it is left in flight
+        let pending = |accepted: quinn::Connection| async move {
+            let stream = accepted.accept_uni().await.unwrap();
+            let mut h3: h3_quinn::RecvStream = stream.into();
+            let header = std::future::poll_fn(|cx| h3.poll_data(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&header[..], b"H");
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(h3.poll_data(&mut cx).is_pending(), "nothing more yet");
+            // In an Option: the read is a future itself
+            match h3.into_inner_or_pending() {
+                Err(pending) => Some(pending),
+                Ok(_) => panic!("the read is in flight"),
+            }
+        };
+
+        let mut first = conn.open_uni().await.unwrap();
+        first.write_all(b"H").await.unwrap();
+        let mut recv = PeerRecv::pending(
+            Bytes::from_static(b"after-header:"),
+            pending(accepted.clone()).await.unwrap(),
+        );
+        first.write_all(b"data").await.unwrap();
+        first.finish().unwrap();
+        let mut all = Vec::new();
+        recv.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, b"after-header:data");
+
+        let mut second = conn.open_uni().await.unwrap();
+        second.write_all(b"H").await.unwrap();
+        let mut stopped = PeerRecv::pending(Bytes::new(), pending(accepted.clone()).await.unwrap());
+        stopped.stop(quinn::VarInt::from_u32(WT_SESSION_GONE));
+        assert!(stopped.read_to_end(&mut Vec::new()).await.is_err());
     }
 
     /// What arrived with a stream's header is read before the rest.

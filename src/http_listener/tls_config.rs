@@ -71,10 +71,11 @@ pub(super) fn build_rustls_server_config(
     alpn: &[&[u8]],
 ) -> Result<rustls::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
     let mut config = policy.builder()?.with_cert_resolver(resolver);
+    // The protocols first: the resumption state is shared by them
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     policy.apply_tickets(&mut config)?;
     policy.apply_group_tuples(&mut config);
     policy.apply_tcp_early_data(&mut config);
-    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     config.ech = crate::ech_config::load();
     crate::cert_compression::apply(&mut config);
     Ok(config)
@@ -136,11 +137,11 @@ async fn early_data_accepted(
 
 impl<A, S> axum_server::accept::Accept<tokio::net::TcpStream, S> for EarlyRustlsAcceptor<A>
 where
-    A: axum_server::accept::Accept<tokio::net::TcpStream, S, Stream = tokio::net::TcpStream>,
+    A: axum_server::accept::Accept<tokio::net::TcpStream, S, Stream = super::PeerStream>,
     A::Future: Send + 'static,
     A::Service: Send + 'static,
 {
-    type Stream = crate::early_data::EarlyRustls<tokio::net::TcpStream>;
+    type Stream = crate::early_data::EarlyRustls<super::PeerStream>;
     type Service = A::Service;
     type Future = std::pin::Pin<
         Box<
@@ -156,14 +157,17 @@ where
         Box::pin(async move {
             let (stream, service) = inner.await?;
             let tls = tokio::time::timeout(timeout, async {
-                let config =
-                    if early_data_accepted(&stream, &replay, tokio::time::Instant::now() + timeout)
-                        .await?
-                    {
-                        config
-                    } else {
-                        crate::tls_acceptor::without_early_data(&config)
-                    };
+                let config = if early_data_accepted(
+                    stream.tcp(),
+                    &replay,
+                    tokio::time::Instant::now() + timeout,
+                )
+                .await?
+                {
+                    config
+                } else {
+                    crate::tls_acceptor::without_early_data(&config)
+                };
                 crate::early_data::EarlyRustls::accept(config, stream, timeout).await
             })
             .await
@@ -208,11 +212,11 @@ impl<A> EarlyOpensslAcceptor<A> {
 #[cfg(feature = "pqc")]
 impl<A, S> axum_server::accept::Accept<tokio::net::TcpStream, S> for EarlyOpensslAcceptor<A>
 where
-    A: axum_server::accept::Accept<tokio::net::TcpStream, S, Stream = tokio::net::TcpStream>,
+    A: axum_server::accept::Accept<tokio::net::TcpStream, S, Stream = super::PeerStream>,
     A::Future: Send + 'static,
     A::Service: Send + 'static,
 {
-    type Stream = crate::early_data::EarlyOpenssl<tokio::net::TcpStream>;
+    type Stream = crate::early_data::EarlyOpenssl<super::PeerStream>;
     type Service = A::Service;
     type Future = std::pin::Pin<
         Box<
@@ -230,8 +234,12 @@ where
             let mut ssl =
                 openssl::ssl::Ssl::new(acceptor.context()).map_err(std::io::Error::other)?;
             let tls = tokio::time::timeout(timeout, async {
-                if !early_data_accepted(&stream, &replay, tokio::time::Instant::now() + timeout)
-                    .await?
+                if !early_data_accepted(
+                    stream.tcp(),
+                    &replay,
+                    tokio::time::Instant::now() + timeout,
+                )
+                .await?
                 {
                     // This connection's early data is declined: OpenSSL
                     // skips it and completes the handshake

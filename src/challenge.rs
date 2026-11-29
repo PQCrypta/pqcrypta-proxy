@@ -182,7 +182,7 @@ impl Challenger {
         );
         let number = rand::random_range(0..=max_number);
         let challenge = hex::encode(Sha256::digest(format!("{salt}{number}")));
-        let signature = self.signature(config, &challenge, ip);
+        let signature = self.signature(config, &challenge, &salt, ip);
         self.issued.fetch_add(1, Ordering::Relaxed);
         Issued {
             challenge,
@@ -192,10 +192,23 @@ impl Challenger {
         }
     }
 
-    fn signature(&self, config: &ChallengeConfig, challenge: &str, ip: IpAddr) -> String {
+    /// What vouches for an issued challenge: its hash, the salt it was
+    /// issued with (and so its expiry), and the client's network. The hash is
+    /// of the salt and the number run together, as the widget computes it;
+    /// the salt is signed on its own so that no part of one can be read as
+    /// part of the other, and an expiry is the one it was issued with.
+    fn signature(
+        &self,
+        config: &ChallengeConfig,
+        challenge: &str,
+        salt: &str,
+        ip: IpAddr,
+    ) -> String {
         let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&self.key(config, b"issue"))
             .expect("32-byte key");
         mac.update(challenge.as_bytes());
+        mac.update(&u64::try_from(salt.len()).unwrap_or(u64::MAX).to_be_bytes());
+        mac.update(salt.as_bytes());
         mac.update(&network_bytes(ip));
         hex::encode(mac.finalize().into_bytes())
     }
@@ -231,7 +244,12 @@ impl Challenger {
         if now > expires {
             return Err(Refusal::Expired);
         }
-        let expected = self.signature(config, &solution.challenge, ip);
+        // No challenge is issued to last longer: one that says so was not
+        // issued as it is (and its spent entry would never be swept)
+        if expires > now.saturating_add(CHALLENGE_TTL_SECS) {
+            return Err(Refusal::Malformed);
+        }
+        let expected = self.signature(config, &solution.challenge, &solution.salt, ip);
         if !bool::from(
             expected
                 .as_bytes()
@@ -533,6 +551,41 @@ mod tests {
         let neighbour = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 200));
         let again = solve(&c.issue(&cfg, IP, now));
         assert_eq!(c.redeem(&cfg, &again, neighbour, now), Ok(()));
+    }
+
+    /// A solution is held to the salt it was issued with: one whose salt is
+    /// not the one signed is refused, and so is an expiry past any a
+    /// challenge is issued with
+    #[test]
+    fn a_salt_other_than_the_one_signed_is_refused() {
+        let c = Challenger::new();
+        let cfg = config();
+        let now = 1_000_000;
+        let solution = loop {
+            let s = solve(&c.issue(&cfg, IP, now));
+            // Two digits or more, the second not 0: the number left after
+            // the first is moved keeps every digit it had
+            if s.number >= 10 && s.number.to_string().as_bytes()[1] != b'0' {
+                break s;
+            }
+        };
+        let digits = solution.number.to_string();
+        let moved = Solution {
+            salt: format!("{}{}", solution.salt, &digits[..1]),
+            number: digits[1..].parse().unwrap(),
+            ..solution.clone()
+        };
+        assert_eq!(
+            hex::encode(Sha256::digest(format!("{}{}", moved.salt, moved.number))),
+            moved.challenge,
+            "the same hash"
+        );
+        assert!(c.redeem(&cfg, &moved, IP, now).is_err());
+        assert_eq!(
+            c.redeem(&cfg, &solution, IP, now),
+            Ok(()),
+            "the honest one stands"
+        );
     }
 
     #[test]

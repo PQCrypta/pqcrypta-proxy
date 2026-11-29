@@ -1823,6 +1823,44 @@ mod server_policy_tests {
         assert_eq!(group, NamedGroup::MLKEM1024);
     }
 
+    /// A configuration rebuilt by a reload opens the tickets the one before
+    /// it issued, and one that offers other application protocols does not
+    #[test]
+    fn a_rebuilt_configuration_opens_the_tickets_before_it() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        let ck = rcgen::generate_simple_self_signed(vec!["t.invalid".to_string()]).unwrap();
+        let tls = TlsConfig {
+            pqc_session_tickets: true,
+            session_ticket_lifetime_secs: 4321,
+            ..tls("1.3")
+        };
+        let policy =
+            ServerTlsPolicy::from_config(&tls, &PqcConfig::default(), true, ClientAuth::None)
+                .unwrap();
+        let build = |protocols: &[&[u8]]| {
+            let mut config = policy
+                .builder()
+                .unwrap()
+                .with_single_cert(
+                    vec![CertificateDer::from(ck.cert.der().to_vec())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der())),
+                )
+                .unwrap();
+            config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+            policy.apply_tickets(&mut config).unwrap();
+            config
+        };
+        let before = build(&[b"h2", b"http/1.1"]);
+        let ticket = before.ticketer.encrypt(b"a session").expect("a ticket");
+        let rebuilt = build(&[b"h2", b"http/1.1"]);
+        assert_eq!(
+            rebuilt.ticketer.decrypt(&ticket).as_deref(),
+            Some(&b"a session"[..])
+        );
+        let quic = build(&[b"h3"]);
+        assert_eq!(quic.ticketer.decrypt(&ticket), None, "QUIC's are its own");
+    }
+
     /// With 0-RTT on, TCP tickets allow early data and rustls resumption stays
     /// stateful even under `pqc_session_tickets`: rustls writes no early-data
     /// allowance into a stateless ticket, so 0-RTT would do nothing.
@@ -2810,6 +2848,19 @@ pub fn server_provider(post_quantum: bool, pqc: &PqcConfig) -> CryptoProvider {
     provider
 }
 
+/// A negotiated group as a handshake's facts name it.
+///
+/// A provider's key-encapsulation group by the provider's name
+/// (`frodo1344shake`, as the OpenSSL listener names it), where rustls has
+/// only `Unknown(id)`; any other by its rustls name.
+pub fn group_name(group: rustls::NamedGroup) -> String {
+    #[cfg(feature = "pqc")]
+    if let Some(name) = crate::provider_kx::kem_name(group) {
+        return name.to_string();
+    }
+    format!("{group:?}")
+}
+
 /// One of the experimental KEMs a provider of the linked OpenSSL carries
 /// (`crate::provider_kx`).
 fn is_experimental_group(group: rustls::NamedGroup) -> bool {
@@ -3050,9 +3101,21 @@ impl ServerTlsPolicy {
     /// once, so 0-RTT with ML-KEM-sealed tickets was a setting that did nothing
     /// on every rustls listener, QUIC included. A stateful ticket carries
     /// nothing to seal, which is what the sealed tickets exist to achieve.
+    ///
+    /// The session cache and the ticketer outlive the configuration: one of
+    /// each for every set of application protocols a configuration offers
+    /// (TCP's h2 and http/1.1, HTTP/1.1 alone, QUIC's h3) and its size or key
+    /// lifetime, shared by every configuration built with them and kept while
+    /// one is in use. A configuration rebuilt by a TLS reload (an ECH key
+    /// rotated, a certificate renewed) resumes the sessions and opens the
+    /// tickets the one before it issued; each build made its own, and every
+    /// reload ended every client's resumption.
     pub fn apply_tickets(&self, config: &mut RustlsServerConfig) -> anyhow::Result<()> {
-        config.session_storage =
-            rustls::server::ServerSessionMemoryCache::new(self.session_cache_entries.max(1));
+        let protocols = config.alpn_protocols.clone();
+        let entries = self.session_cache_entries.max(1);
+        config.session_storage = shared(&SESSION_CACHES, (entries, protocols.clone()), || {
+            Ok::<_, anyhow::Error>(rustls::server::ServerSessionMemoryCache::new(entries))
+        })?;
         if self.pqc_session_tickets && self.zero_rtt {
             info!(
                 "0-RTT on: rustls resumption is stateful and single-use rather than \
@@ -3061,17 +3124,52 @@ impl ServerTlsPolicy {
             return Ok(());
         }
         if self.pqc_session_tickets {
-            let ticketer = crate::pqc_tickets::PqcTicketer::new(self.session_ticket_lifetime_secs)
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "pqc_session_tickets is enabled but the ticketer could not start: {}",
-                        e
-                    )
-                })?;
-            config.ticketer = Arc::new(ticketer);
+            let lifetime = self.session_ticket_lifetime_secs;
+            config.ticketer = shared(&TICKETERS, (lifetime, protocols), || {
+                crate::pqc_tickets::PqcTicketer::new(lifetime)
+                    .map(Arc::new)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "pqc_session_tickets is enabled but the ticketer could not start: {}",
+                            e
+                        )
+                    })
+            })?;
         }
         Ok(())
     }
+}
+
+/// Resumption state shared by the configurations built with the same
+/// setting and application protocols ([`ServerTlsPolicy::apply_tickets`]),
+/// held weakly: it goes with the last configuration that uses it.
+type SharedByProtocols<K, T> = std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<(K, Vec<Vec<u8>>), std::sync::Weak<T>>>,
+>;
+
+static SESSION_CACHES: SharedByProtocols<usize, rustls::server::ServerSessionMemoryCache> =
+    std::sync::LazyLock::new(Default::default);
+
+static TICKETERS: SharedByProtocols<u32, crate::pqc_tickets::PqcTicketer> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The one in `table` for `key` while it is in use, or a new one from `make`.
+fn shared<K, T>(
+    table: &SharedByProtocols<K, T>,
+    key: (K, Vec<Vec<u8>>),
+    make: impl FnOnce() -> anyhow::Result<Arc<T>>,
+) -> anyhow::Result<Arc<T>>
+where
+    K: Eq + std::hash::Hash,
+{
+    let mut table = table.lock();
+    table.retain(|_, held| held.strong_count() > 0);
+    if let Some(live) = table.get(&key).and_then(std::sync::Weak::upgrade) {
+        return Ok(live);
+    }
+    let made = make()?;
+    table.insert(key, Arc::downgrade(&made));
+    Ok(made)
 }
 
 impl TlsProvider {
@@ -3382,10 +3480,11 @@ impl TlsProvider {
         }
 
         let mut config = policy.builder()?.with_cert_resolver(resolver);
+        // The protocols first: the resumption state is shared by them
+        config.alpn_protocols = applications.to_vec();
         policy.apply_tickets(&mut config)?;
         policy.apply_group_tuples(&mut config);
 
-        config.alpn_protocols = applications.to_vec();
         info!(
             "QUIC application protocols: {:?}",
             applications

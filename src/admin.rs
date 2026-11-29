@@ -360,7 +360,9 @@ impl AdminServer {
                 on_shutdown.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
             });
             // NoDelayAcceptor for the same reason as the plain listener below.
-            return axum_server::bind(addr)
+            // The socket systemd holds for the address where it passed one
+            // (socket activation), as the plain listener takes it.
+            return axum_server::from_tcp(crate::inherited::std_tcp_listener(addr)?)?
                 .acceptor(
                     axum_server::tls_rustls::RustlsAcceptor::new(tls)
                         .acceptor(axum_server::accept::NoDelayAcceptor),
@@ -462,6 +464,95 @@ fn reads_metrics_only(request: &axum::extract::Request) -> bool {
 }
 
 impl AdminAuthState {
+    /// A request refused (its token, or its signature, not accepted): it is
+    /// counted against its address and the process, and answered 429 while
+    /// either is past its limit, 401 otherwise. Every refusal is counted the
+    /// same way, the signature's as the token's.
+    fn fail(&self, client_ip: &str, reason: &str) -> axum::response::Response {
+        // AUD-10: while the global cooldown is armed, a failing request is
+        // refused cheaply and not counted again.
+        {
+            let cooldown_until = self.global_cooldown_until.read();
+            if let Some(until) = *cooldown_until {
+                if Instant::now() < until {
+                    warn!(
+                        "Admin API: global auth cooldown active — rejecting failed auth from {}",
+                        client_ip
+                    );
+                    return StatusCode::TOO_MANY_REQUESTS.into_response();
+                }
+            }
+        }
+
+        // SEC-005: per-IP limit over a sliding window, then record this failure.
+        {
+            let now = Instant::now();
+            let mut entry = self
+                .failed_attempts
+                .entry(client_ip.to_string())
+                .or_insert((0, now));
+            let (ref mut count, ref mut window_start) = *entry;
+            if now.duration_since(*window_start) >= ADMIN_AUTH_WINDOW {
+                *count = 0;
+                *window_start = now;
+            }
+            if *count >= ADMIN_AUTH_MAX_FAILURES {
+                warn!(
+                    "Admin API: rate limit exceeded for {} ({} failures in 60s) — blocking",
+                    client_ip, count
+                );
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+            *count += 1;
+            warn!(
+                "Admin API unauthorized access attempt from {} ({}/{})",
+                client_ip, *count, ADMIN_AUTH_MAX_FAILURES
+            );
+        }
+        self.refused(client_ip, reason);
+
+        // AUD-10 / F-08: Increment global failure counter and trigger cooldown
+        // if threshold hit.  The cooldown duration doubles on each successive
+        // trigger (exponential back-off) up to ADMIN_GLOBAL_COOLDOWN_MAX.
+        let global = self
+            .global_failure_count
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if global >= ADMIN_GLOBAL_MAX_FAILURES {
+            let trigger_count = self
+                .global_cooldown_count
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            // Exponential back-off: base * 2^(trigger_count-1), capped at max
+            let backoff_secs = ADMIN_GLOBAL_COOLDOWN_BASE.as_secs()
+                * (1u64 << trigger_count.saturating_sub(1).min(5));
+            let cooldown_duration =
+                Duration::from_secs(backoff_secs.min(ADMIN_GLOBAL_COOLDOWN_MAX.as_secs()));
+            let mut cooldown_until = self.global_cooldown_until.write();
+            *cooldown_until = Some(Instant::now() + cooldown_duration);
+            self.global_failure_count.store(0, Ordering::Relaxed);
+            warn!(
+                "Admin API: global failure threshold reached ({} total, trigger #{}) — \
+             activating {}s global cooldown for failing requests (F-08 exponential back-off)",
+                global,
+                trigger_count,
+                cooldown_duration.as_secs()
+            );
+        }
+        StatusCode::UNAUTHORIZED.into_response()
+    }
+
+    /// A request authenticated whole (its token and, where one is asked,
+    /// its signature): its address's refusals and the process's are
+    /// cleared. F-08: this also resets the exponential back-off to its base
+    /// duration.
+    fn succeeded(&self, client_ip: &str) {
+        self.failed_attempts.remove(client_ip);
+        self.global_failure_count.store(0, Ordering::Relaxed);
+        self.global_cooldown_count.store(0, Ordering::Relaxed);
+        *self.global_cooldown_until.write() = None;
+    }
+
     /// Record a request the admin API refused, with how many this address
     /// has had refused in the current window.
     fn refused(&self, client_ip: &str, reason: &str) {
@@ -593,86 +684,8 @@ async fn auth_middleware(
         let provided_bytes = provided_token.unwrap_or("").as_bytes();
         let authorized: bool = provided_bytes.ct_eq(expected_token.as_bytes()).into();
 
-        if authorized {
-            // Clear this IP's failures and the global counters. F-08: this also
-            // resets the exponential back-off to its base duration.
-            auth.failed_attempts.remove(&client_ip);
-            auth.global_failure_count.store(0, Ordering::Relaxed);
-            auth.global_cooldown_count.store(0, Ordering::Relaxed);
-            *auth.global_cooldown_until.write() = None;
-        } else {
-            // AUD-10: while the global cooldown is armed, a failing request is
-            // refused cheaply and not counted again.
-            {
-                let cooldown_until = auth.global_cooldown_until.read();
-                if let Some(until) = *cooldown_until {
-                    if Instant::now() < until {
-                        warn!(
-                            "Admin API: global auth cooldown active — rejecting failed auth from {}",
-                            client_ip
-                        );
-                        return StatusCode::TOO_MANY_REQUESTS.into_response();
-                    }
-                }
-            }
-
-            // SEC-005: per-IP limit over a sliding window, then record this failure.
-            {
-                let now = Instant::now();
-                let mut entry = auth
-                    .failed_attempts
-                    .entry(client_ip.clone())
-                    .or_insert((0, now));
-                let (ref mut count, ref mut window_start) = *entry;
-                if now.duration_since(*window_start) >= ADMIN_AUTH_WINDOW {
-                    *count = 0;
-                    *window_start = now;
-                }
-                if *count >= ADMIN_AUTH_MAX_FAILURES {
-                    warn!(
-                        "Admin API: rate limit exceeded for {} ({} failures in 60s) — blocking",
-                        client_ip, count
-                    );
-                    return StatusCode::TOO_MANY_REQUESTS.into_response();
-                }
-                *count += 1;
-                warn!(
-                    "Admin API unauthorized access attempt from {} ({}/{})",
-                    client_ip, *count, ADMIN_AUTH_MAX_FAILURES
-                );
-            }
-            auth.refused(&client_ip, "bearer token not accepted");
-
-            // AUD-10 / F-08: Increment global failure counter and trigger cooldown
-            // if threshold hit.  The cooldown duration doubles on each successive
-            // trigger (exponential back-off) up to ADMIN_GLOBAL_COOLDOWN_MAX.
-            let global = auth
-                .global_failure_count
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1);
-            if global >= ADMIN_GLOBAL_MAX_FAILURES {
-                let trigger_count = auth
-                    .global_cooldown_count
-                    .fetch_add(1, Ordering::Relaxed)
-                    .saturating_add(1);
-                // Exponential back-off: base * 2^(trigger_count-1), capped at max
-                let backoff_secs = ADMIN_GLOBAL_COOLDOWN_BASE.as_secs()
-                    * (1u64 << trigger_count.saturating_sub(1).min(5));
-                let cooldown_duration =
-                    Duration::from_secs(backoff_secs.min(ADMIN_GLOBAL_COOLDOWN_MAX.as_secs()));
-                let mut cooldown_until = auth.global_cooldown_until.write();
-                *cooldown_until = Some(Instant::now() + cooldown_duration);
-                auth.global_failure_count.store(0, Ordering::Relaxed);
-                warn!(
-                    "Admin API: global failure threshold reached ({} total, trigger #{}) — \
-                     activating {}s global cooldown for failing requests (F-08 exponential back-off)",
-                    global,
-                    trigger_count,
-                    cooldown_duration.as_secs()
-                );
-            }
-
-            return StatusCode::UNAUTHORIZED.into_response();
+        if !authorized {
+            return auth.fail(&client_ip, "bearer token not accepted");
         }
     }
 
@@ -699,8 +712,7 @@ async fn auth_middleware(
                 "Admin API HMAC request from {} carries no usable nonce",
                 client_ip
             );
-            auth.refused(&client_ip, "request nonce missing");
-            return StatusCode::UNAUTHORIZED.into_response();
+            return auth.fail(&client_ip, "request nonce missing");
         };
 
         // Validate timestamp freshness (±300 s replay window).
@@ -714,8 +726,7 @@ async fn auth_middleware(
                 "Admin API HMAC timestamp out of {ADMIN_HMAC_WINDOW_SECS}s window from {}",
                 client_ip
             );
-            auth.refused(&client_ip, "request signature timestamp outside its window");
-            return StatusCode::UNAUTHORIZED.into_response();
+            return auth.fail(&client_ip, "request signature timestamp outside its window");
         }
 
         // Sign path + query string, and the body: a signature over the rest
@@ -730,7 +741,8 @@ async fn auth_middleware(
         let req_method = request.method().as_str().to_owned();
         let (parts, body) = request.into_parts();
         let Ok(body) = axum::body::to_bytes(body, ADMIN_MAX_BODY).await else {
-            auth.refused(&client_ip, "request body unreadable or too large");
+            // Counted as a refusal, answered with why
+            let _ = auth.fail(&client_ip, "request body unreadable or too large");
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         };
 
@@ -747,18 +759,17 @@ async fn auth_middleware(
         let sig_valid: bool = sig.as_bytes().ct_eq(expected.as_bytes()).into();
         if !sig_valid {
             warn!("Admin API HMAC signature invalid from {}", client_ip);
-            auth.refused(&client_ip, "request signature not accepted");
-            return StatusCode::UNAUTHORIZED.into_response();
+            return auth.fail(&client_ip, "request signature not accepted");
         }
 
         // Nonce deduplication: reject replays within the 300s window.
         if auth.hmac_nonce_store.check_and_insert(nonce_val) {
             warn!("Admin API HMAC nonce replay detected from {}", client_ip);
-            auth.refused(&client_ip, "request nonce already used");
-            return StatusCode::UNAUTHORIZED.into_response();
+            return auth.fail(&client_ip, "request nonce already used");
         }
     }
 
+    auth.succeeded(&client_ip);
     next.run(request).await.into_response()
 }
 
@@ -976,7 +987,7 @@ struct ErrorsSnapshot {
 }
 
 /// Configuration reload request
-#[derive(Deserialize)]
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 struct ReloadRequest {
     #[serde(default)]
     tls_only: bool,
@@ -989,13 +1000,26 @@ struct ReloadResponse {
     message: String,
 }
 
-/// Configuration reload endpoint
+/// Configuration reload endpoint.
+///
+/// The body is optional: a request without one, and so without a
+/// Content-Type (the admin client's `--admin POST /reload` without
+/// `--admin-body`), reloads the whole configuration, and one with a JSON
+/// body is a [`ReloadRequest`].
 async fn reload_handler(
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AdminState>>,
-    Json(request): Json<Option<ReloadRequest>>,
+    request: Option<Json<ReloadRequest>>,
 ) -> Json<ReloadResponse> {
-    let tls_only = request.map(|r| r.tls_only).unwrap_or(false);
+    let tls_only = request.is_some_and(|Json(r)| r.tls_only);
+    reload(remote_addr, &state, tls_only).await
+}
+
+async fn reload(
+    remote_addr: SocketAddr,
+    state: &AdminState,
+    tls_only: bool,
+) -> Json<ReloadResponse> {
     let action = if tls_only {
         "tls_reload"
     } else {
@@ -2489,6 +2513,40 @@ mod health_tests {
 #[cfg(test)]
 mod auth_tests {
     use super::*;
+
+    /// A reload without a body (the CLI's `--admin POST /reload`) is a whole
+    /// reload; a JSON body is the request
+    #[tokio::test]
+    async fn a_reload_needs_no_body() {
+        let app = axum::Router::new().route(
+            "/reload",
+            post(|request: Option<Json<ReloadRequest>>| async move {
+                format!("{}", request.is_some_and(|Json(r)| r.tls_only))
+            }),
+        );
+        let call = |body: &'static str, json: bool| {
+            let app = app.clone();
+            async move {
+                let mut req = axum::http::Request::builder().method("POST").uri("/reload");
+                if json {
+                    req = req.header("content-type", "application/json");
+                }
+                let resp = app
+                    .oneshot(req.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let text = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+                (status, String::from_utf8(text.to_vec()).unwrap())
+            }
+        };
+        assert_eq!(call("", false).await, (StatusCode::OK, "false".into()));
+        assert_eq!(
+            call(r#"{"tls_only": true}"#, true).await,
+            (StatusCode::OK, "true".into())
+        );
+        assert!(call("tls_only", true).await.0.is_client_error());
+    }
     use axum::body::Body;
     use tower::ServiceExt;
 
@@ -2614,6 +2672,25 @@ mod auth_tests {
         assert_eq!(
             call_route(&auth, "GET", "/metrics", TOKEN).await,
             StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// A correct token whose request is not signed as asked is refused and
+    /// counted, as a wrong token is, and clears no count; a request whose
+    /// token and signature are both right is never refused
+    #[tokio::test]
+    async fn a_signature_refused_is_counted() {
+        let signed = Arc::new(AdminAuthState {
+            hmac_secret: Some("s".repeat(crate::config::MIN_SECRET_CHARS)),
+            ..(*state()).clone()
+        });
+        for _ in 0..ADMIN_AUTH_MAX_FAILURES {
+            assert_eq!(call(&signed, TOKEN).await, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(
+            call(&signed, TOKEN).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "past the limit: a correct token cleared nothing"
         );
     }
 

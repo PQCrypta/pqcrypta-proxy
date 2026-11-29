@@ -103,6 +103,29 @@ struct Streams {
     max: AtomicU64,
 }
 
+/// The largest value a variable-length integer carries (RFC 9000 section 16).
+const VARINT_MAX: u64 = (1 << 62) - 1;
+
+/// How much a grant must raise a limit by to be sent.
+#[derive(Clone, Copy)]
+enum Grant {
+    /// Half a window: the grants made as the peer's streams close and its
+    /// data is read
+    Batched,
+    /// Any raise: what the peer has earned, when it says it is blocked
+    Earned,
+}
+
+impl Grant {
+    /// Never 0, so a grant always raises the limit
+    fn step(self, window: u64) -> u64 {
+        match self {
+            Self::Batched => window.div_ceil(2).max(1),
+            Self::Earned => 1,
+        }
+    }
+}
+
 /// A session's flow control.
 #[derive(Debug)]
 pub struct Flow {
@@ -224,20 +247,55 @@ impl Flow {
         if !self.enabled {
             return;
         }
+        let s = if bidi { &self.in_bidi } else { &self.in_uni };
+        s.closed.fetch_add(1, Ordering::AcqRel);
+        self.grant_streams(bidi, Grant::Batched);
+    }
+
+    /// The peer's stream limit raised to what its closed streams have
+    /// earned, and said in WT_MAX_STREAMS, where that raises it by half a
+    /// window (`Batched`) or at all (`Earned`). Never a capsule that does
+    /// not raise the limit: the peer closes the session on one (section
+    /// 5.6.2).
+    fn grant_streams(&self, bidi: bool, grant: Grant) {
         let (s, window, kind) = if bidi {
             (&self.in_bidi, self.window.streams_bidi, WT_MAX_STREAMS_BIDI)
         } else {
             (&self.in_uni, self.window.streams_uni, WT_MAX_STREAMS_UNI)
         };
-        let closed = s.closed.fetch_add(1, Ordering::AcqRel) + 1;
-        let new_max = closed.saturating_add(window).min(MAX_STREAMS_CEILING);
+        let earned = s
+            .closed
+            .load(Ordering::Acquire)
+            .saturating_add(window)
+            .min(MAX_STREAMS_CEILING);
         let current = s.max.load(Ordering::Acquire);
-        if new_max >= current.saturating_add(window.div_ceil(2))
+        if earned >= current.saturating_add(grant.step(window))
             && s.max
-                .compare_exchange(current, new_max, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(current, earned, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            self.send(kind, new_max);
+            self.send(kind, earned);
+        }
+    }
+
+    /// The peer's data limit raised to what it has sent and this side read,
+    /// and a window, as [`Self::grant_streams`] raises a stream limit
+    /// (section 5.6.4).
+    fn grant_data(&self, grant: Grant) {
+        let window = self.window.data;
+        let earned = self
+            .in_data
+            .load(Ordering::Acquire)
+            .saturating_add(window)
+            .min(VARINT_MAX);
+        let current = self.in_data_max.load(Ordering::Acquire);
+        if earned >= current.saturating_add(grant.step(window))
+            && self
+                .in_data_max
+                .compare_exchange(current, earned, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.send(WT_MAX_DATA, earned);
         }
     }
 
@@ -249,20 +307,10 @@ impl Flow {
             return Ok(());
         }
         let received = self.in_data.fetch_add(n, Ordering::AcqRel) + n;
-        let current = self.in_data_max.load(Ordering::Acquire);
-        if received > current {
+        if received > self.in_data_max.load(Ordering::Acquire) {
             return Err(FlowError::flow("Stream Body beyond WT_MAX_DATA"));
         }
-        let window = self.window.data;
-        let new_max = received.saturating_add(window);
-        if new_max >= current.saturating_add(window.div_ceil(2))
-            && self
-                .in_data_max
-                .compare_exchange(current, new_max, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            self.send(WT_MAX_DATA, new_max);
-        }
+        self.grant_data(Grant::Batched);
         Ok(())
     }
 
@@ -441,21 +489,16 @@ impl Flow {
             WT_STREAMS_BLOCKED_BIDI | WT_STREAMS_BLOCKED_UNI if n > MAX_STREAMS_CEILING => {
                 return Err(FlowError::flow("a Maximum Streams above 2^60"));
             }
-            // The peer is blocked at our limit: what it may open is granted
-            // as its streams close, and said again here so a lost update
-            // does not hold it (section 5.6: never wait for BLOCKED)
-            WT_STREAMS_BLOCKED_BIDI => {
-                self.send(
-                    WT_MAX_STREAMS_BIDI,
-                    self.in_bidi.max.load(Ordering::Acquire),
-                );
-            }
-            WT_STREAMS_BLOCKED_UNI => {
-                self.send(WT_MAX_STREAMS_UNI, self.in_uni.max.load(Ordering::Acquire));
-            }
-            WT_DATA_BLOCKED => {
-                self.send(WT_MAX_DATA, self.in_data_max.load(Ordering::Acquire));
-            }
+            // The peer is blocked at our limit. Grants go out in batches as
+            // it earns them, without waiting for BLOCKED (section 5.6); a
+            // BLOCKED has what it has earned since the last batch granted at
+            // once. Nothing is said where it has earned nothing more: a
+            // capsule is delivered in order, so no grant was lost, and one
+            // that does not raise the limit closes the session at the peer
+            // (sections 5.6.2 and 5.6.4).
+            WT_STREAMS_BLOCKED_BIDI => self.grant_streams(true, Grant::Earned),
+            WT_STREAMS_BLOCKED_UNI => self.grant_streams(false, Grant::Earned),
+            WT_DATA_BLOCKED => self.grant_data(Grant::Earned),
             _ => {}
         }
         Ok(Capsule::Handled)
@@ -682,6 +725,29 @@ mod tests {
         assert_eq!(sent(&mut rx), [], "one stream still open");
         drop(a2);
         assert_eq!(sent(&mut rx), [(WT_MAX_STREAMS_BIDI, 6)]);
+    }
+
+    /// A BLOCKED has what the peer has earned since the last grant granted
+    /// at once, and nothing where it has earned nothing: a limit that does
+    /// not increase is a session error at the peer (section 5.6.2)
+    #[test]
+    fn blocked_is_answered_only_with_a_raise() {
+        let (f, mut rx) = flow(OURS);
+        f.capsule(WT_STREAMS_BLOCKED_BIDI, &[4]).unwrap();
+        f.capsule(WT_DATA_BLOCKED, &[0x43, 0xe8]).unwrap();
+        assert_eq!(sent(&mut rx), [], "nothing earned: nothing said");
+        let a = f.peer_opened(true).unwrap();
+        drop(a);
+        f.peer_data(100).unwrap();
+        assert_eq!(sent(&mut rx), [], "below half a window");
+        f.capsule(WT_STREAMS_BLOCKED_BIDI, &[4]).unwrap();
+        f.capsule(WT_DATA_BLOCKED, &[0x43, 0xe8]).unwrap();
+        assert_eq!(
+            sent(&mut rx),
+            [(WT_MAX_STREAMS_BIDI, 5), (WT_MAX_DATA, 1100)]
+        );
+        f.capsule(WT_STREAMS_BLOCKED_BIDI, &[5]).unwrap();
+        assert_eq!(sent(&mut rx), [], "said once");
     }
 
     /// Data past WT_MAX_DATA is a session error; reading earns more

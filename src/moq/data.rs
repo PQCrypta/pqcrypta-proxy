@@ -235,7 +235,13 @@ pub fn encode_subgroup_object(
     with_properties: bool,
 ) {
     let id = object.location.object;
-    put_vi64(out, prior.map_or(id, |p| id - p - 1));
+    // An object follows its predecessor on a stream (the session opens a new
+    // stream for one that does not); checked all the same, never wrapped
+    debug_assert!(prior.is_none_or(|p| id > p), "object {id} after {prior:?}");
+    put_vi64(
+        out,
+        prior.map_or(id, |p| id.saturating_sub(p).saturating_sub(1)),
+    );
     if with_properties {
         put_vi64(out, object.properties.len() as u64);
         out.extend_from_slice(&object.properties);
@@ -520,6 +526,17 @@ impl FetchState {
                 let _ = order;
             }
             FetchEntry::EndOfRange { kind, end } => {
+                // A range that ends at or before what was already sent in its
+                // group covers nothing (after an End of Group, every object of
+                // the group was): there is nothing to say, and no delta to
+                // say it with
+                if v23
+                    && self
+                        .prior
+                        .is_some_and(|p| p.group == end.group && end.object <= p.object)
+                {
+                    return;
+                }
                 let kind = if !v23 && *kind == RangeKind::Gone {
                     RangeKind::Unknown
                 } else {
@@ -966,6 +983,44 @@ mod tests {
         for seed in [subgroup, fetch, datagram] {
             crate::fuzz_support::fuzz_bytes(&seed, 20_000, crate::moq::check::data);
         }
+    }
+
+    /// An End of Range that ends inside what was already sent in its group
+    /// (after the group's end, or before its last object) covers nothing: it
+    /// is not written, and what follows reads back as sent
+    #[tokio::test]
+    async fn an_end_of_range_behind_the_last_object_is_not_written() {
+        let v = Version::Draft23;
+        let order = GroupOrder::Ascending;
+        let mut wire = Vec::new();
+        let mut enc = FetchState::default();
+        for e in [
+            FetchEntry::Object(obj(1, 5, 0, b"x")),
+            FetchEntry::Object(obj(1, 7, 0, b"y")),
+            FetchEntry::EndOfGroup,
+            FetchEntry::EndOfRange {
+                kind: RangeKind::Unknown,
+                end: Location::new(1, 6),
+            },
+            FetchEntry::Object(obj(2, 0, 0, b"z")),
+        ] {
+            enc.encode(&mut wire, &e, order, v);
+        }
+        let mut r = &wire[..];
+        let mut dec = FetchState::default();
+        let mut back = Vec::new();
+        while let Some(e) = dec.read(&mut r, order, v, 1 << 20).await.unwrap() {
+            back.push(e);
+        }
+        assert_eq!(
+            back,
+            [
+                FetchEntry::Object(obj(1, 5, 0, b"x")),
+                FetchEntry::Object(obj(1, 7, 0, b"y")),
+                FetchEntry::EndOfGroup,
+                FetchEntry::Object(obj(2, 0, 0, b"z")),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -168,6 +168,10 @@ mod libc_codes {
 /// until its response body has been sent or dropped.
 #[derive(Debug)]
 pub struct Activity {
+    /// The connection's place under the limits, where it is this one's to
+    /// hold: given back when the last holder of the connection's activity
+    /// goes, which a tunnel opened from one of its exchanges is
+    _slot: Option<ConnectionSlot>,
     in_flight: AtomicUsize,
     idle_since: Mutex<Instant>,
     /// Whether any exchange has begun on the connection, and the wake-up for
@@ -178,7 +182,17 @@ pub struct Activity {
 
 impl Activity {
     pub fn new() -> Arc<Self> {
+        Self::with_slot(None)
+    }
+
+    /// A connection's activity that holds its place under the limits.
+    pub fn holding(slot: ConnectionSlot) -> Arc<Self> {
+        Self::with_slot(Some(slot))
+    }
+
+    fn with_slot(slot: Option<ConnectionSlot>) -> Arc<Self> {
         Arc::new(Self {
+            _slot: slot,
             in_flight: AtomicUsize::new(0),
             idle_since: Mutex::new(Instant::now()),
             begun: std::sync::atomic::AtomicBool::new(false),
@@ -223,6 +237,39 @@ impl Activity {
 #[derive(Debug)]
 pub struct InFlight(Arc<Activity>);
 
+/// A request's connection's activity (a request extension), for what goes on
+/// past the exchange's answer.
+#[derive(Clone)]
+pub struct ConnectionActivity(pub Arc<Activity>);
+
+/// A request's connection's place under the limits (a request extension),
+/// where the connection's service holds it rather than its activity.
+#[derive(Clone)]
+pub struct HeldSlot(pub Arc<ConnectionSlot>);
+
+/// What a tunnel opened from an exchange (a WebSocket) holds of its
+/// connection until it ends.
+///
+/// An exchange in flight, so the connection is
+/// not idle while the tunnel moves, and the connection's place under the
+/// limits, which an HTTP/1.1 connection otherwise gives back once it is
+/// upgraded and its service is dropped.
+pub struct TunnelHold {
+    _flight: Option<InFlight>,
+    _slot: Option<Arc<ConnectionSlot>>,
+}
+
+impl TunnelHold {
+    pub fn of(extensions: &http::Extensions) -> Self {
+        Self {
+            _flight: extensions
+                .get::<ConnectionActivity>()
+                .map(|activity| activity.0.begin()),
+            _slot: extensions.get::<HeldSlot>().map(|held| Arc::clone(&held.0)),
+        }
+    }
+}
+
 impl Drop for InFlight {
     fn drop(&mut self) {
         // The time first: a reader that sees the count reach zero then finds
@@ -235,6 +282,39 @@ impl Drop for InFlight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tunnel opened from an exchange keeps its connection busy and its
+    /// place under the limits taken until the tunnel ends, after the
+    /// connection's own holders have gone
+    #[test]
+    fn a_tunnel_holds_its_connection_until_it_ends() {
+        let slot = admit("198.51.100.77".parse().unwrap(), true).expect("exempt");
+        let activity = Activity::holding(slot);
+        let mut extensions = http::Extensions::new();
+        extensions.insert(ConnectionActivity(Arc::clone(&activity)));
+        let held = Arc::new(admit("198.51.100.78".parse().unwrap(), true).expect("exempt"));
+        extensions.insert(HeldSlot(Arc::clone(&held)));
+
+        let hold = TunnelHold::of(&extensions);
+        drop(extensions);
+        assert!(activity.idle_for().is_none(), "the tunnel is in flight");
+        let connection = Arc::downgrade(&activity);
+        let service_slot = Arc::downgrade(&held);
+        drop(activity);
+        drop(held);
+        assert!(
+            connection.upgrade().is_some(),
+            "the slot the activity owns is held"
+        );
+        assert!(
+            service_slot.upgrade().is_some(),
+            "the service's slot is held"
+        );
+
+        drop(hold);
+        assert!(connection.upgrade().is_none());
+        assert!(service_slot.upgrade().is_none());
+    }
 
     #[test]
     fn a_connection_is_idle_only_with_nothing_in_flight() {

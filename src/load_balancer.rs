@@ -365,6 +365,15 @@ enum Placement<T> {
 }
 
 impl CohortBook {
+    /// The book as it stands, for a pool rebuilt from this one's
+    fn copy(&self) -> Self {
+        Self {
+            generation: self.generation,
+            members: self.members.clone(),
+            on: self.on.clone(),
+        }
+    }
+
     /// The canary `key` is on, placing it if it is new or if a canary's
     /// share has risen past what it holds.
     fn place<T: Clone>(
@@ -1123,6 +1132,32 @@ struct WeightedRoundRobinState {
 }
 
 impl BackendPool {
+    /// The sessions `old` holds, carried into this pool, rebuilt from it by
+    /// a reload: its sticky sessions (by cookie, address and header), its
+    /// canary sessions and its cohort book with the rollout it belongs to.
+    /// A rebuilt pool began with none, so every client lost its server at
+    /// each reload that changed the pool, and a server the reload removed,
+    /// which drains by keeping the sessions it has, kept none.
+    fn keep_sessions_of(&self, old: &BackendPool) {
+        let copy = |from: &DashMap<String, (String, Instant)>,
+                    to: &DashMap<String, (String, Instant)>| {
+            for entry in from {
+                to.insert(entry.key().clone(), entry.value().clone());
+            }
+        };
+        copy(&old.cookie_sessions, &self.cookie_sessions);
+        copy(&old.header_sessions, &self.header_sessions);
+        copy(&old.canary_sessions, &self.canary_sessions);
+        for entry in &old.ip_sessions {
+            self.ip_sessions.insert(*entry.key(), entry.value().clone());
+        }
+        self.cohort_generation.store(
+            old.cohort_generation.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        *self.cohort_book.lock() = old.cohort_book.lock().copy();
+    }
+
     /// Create pool from configuration
     pub fn from_config(config: &BackendPoolConfig, lb_config: &LoadBalancerConfig) -> Self {
         let algorithm = Self::create_algorithm(&config.algorithm);
@@ -2780,6 +2815,7 @@ impl LoadBalancer {
             }
             let rebuilt = Arc::new(BackendPool::from_config(pool_config, &self.config));
             if let Some(old) = current {
+                rebuilt.keep_sessions_of(&old);
                 let old_servers = old.servers.read().clone();
                 let settings_for = |pool: &BackendPoolConfig, addr: SocketAddr| {
                     pool.servers
@@ -3164,6 +3200,14 @@ mod tests {
         let first = lb.get_pool("api").expect("added");
         let kept = first.servers.read()[0].clone();
         kept.health.write().healthy = false;
+        // A client's sticky session, which the rebuilt pool keeps
+        let sticky_ip: IpAddr = "198.51.100.30".parse().unwrap();
+        first
+            .ip_sessions
+            .insert(sticky_ip, (kept.id.clone(), Instant::now()));
+        first
+            .cookie_sessions
+            .insert("c-1".into(), (kept.id.clone(), Instant::now()));
 
         // One server's weight changes, a third server joins, another pool appears.
         configured.insert(
@@ -3200,6 +3244,12 @@ mod tests {
             "a changed server takes its new settings"
         );
         assert!(lb.get_pool("web").is_some(), "a new pool is added");
+        assert_eq!(
+            rebuilt.ip_sessions.get(&sticky_ip).map(|s| s.0.clone()),
+            Some(kept.id.clone()),
+            "a client keeps its server across the reload"
+        );
+        assert!(rebuilt.cookie_sessions.contains_key("c-1"));
 
         // Unchanged settings: the pool itself is kept.
         lb.reconcile_pools(&configured);

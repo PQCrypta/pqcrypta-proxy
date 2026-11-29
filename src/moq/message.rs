@@ -1326,6 +1326,30 @@ fn properties(r: &mut Reader<'_>) -> SessionResult<Bytes> {
     Ok(Bytes::copy_from_slice(raw))
 }
 
+/// How many whole control messages of type `kind` `buf` begins with.
+///
+/// One after another: what a peer has sent on a stream that this side has
+/// not yet read (MAX_REQUEST_UPDATES' outstanding updates, section 9.1.7).
+pub fn messages_buffered(buf: &[u8], version: Version, kind: u64) -> usize {
+    let mut r = crate::moq::codec::Reader::new(buf, C::MalformedMessage);
+    let mut whole = 0;
+    while let Ok(t) = r.vi64() {
+        let len = if version.varint_message_length() {
+            r.vi64()
+        } else {
+            r.u16().map(u64::from)
+        };
+        let Some(len) = len.ok().and_then(|l| usize::try_from(l).ok()) else {
+            break;
+        };
+        if t != kind || r.bytes(len).is_err() {
+            break;
+        }
+        whole += 1;
+    }
+    whole
+}
+
 /// Read one framed message's type and body from a stream; `None` at a clean
 /// end of stream before the type. `limit` is this endpoint's
 /// MAX_CONTROL_MESSAGE_SIZE.
@@ -1382,6 +1406,29 @@ impl From<std::io::Error> for FrameError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The REQUEST_UPDATEs a buffer holds whole, one after another, in either
+    /// draft's framing
+    #[test]
+    fn buffered_updates_are_counted_whole() {
+        for version in [Version::Draft22, Version::Draft23] {
+            let update = Message::RequestUpdate {
+                request_id: 4,
+                params: Params::default(),
+            }
+            .encode(version);
+            let mut buf = update.clone();
+            buf.extend_from_slice(&update);
+            assert_eq!(messages_buffered(&buf, version, REQUEST_UPDATE), 2);
+            buf.extend_from_slice(&update[..update.len() - 1]);
+            assert_eq!(
+                messages_buffered(&buf, version, REQUEST_UPDATE),
+                2,
+                "the third is not whole"
+            );
+            assert_eq!(messages_buffered(&[], version, REQUEST_UPDATE), 0);
+        }
+    }
 
     fn round_trip(m: &Message, version: Version, ctx: &Context) -> Message {
         let wire = m.encode(version);

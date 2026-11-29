@@ -405,6 +405,8 @@
     "blocked_regions": [],
     "blocklist_dir": "/var/lib/pqcrypta-proxy/blocklists",
     "blocklist_files": [],
+    "body_min_rate": 500,
+    "body_timeout_secs": 20,
     "challenge": {
       "enabled": false,
       "max_number": 100000,

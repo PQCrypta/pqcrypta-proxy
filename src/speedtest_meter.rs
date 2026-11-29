@@ -181,14 +181,17 @@ pub fn open_stream(test: &str, client: IpAddr) -> Option<MeterStream> {
     }
     let mut meters = registry();
     meters.retain(|_, m| m.created.elapsed() < METER_TTL);
+    // A client is its network, as under every other speed-test limit: an
+    // IPv6 host holds its whole /64
+    let network = crate::conn_limits::client_network(client);
     let meter = if let Some(m) = meters.get(test) {
         m.clone()
     } else {
-        let held = meters.values().filter(|m| m.owner == client).count();
+        let held = meters.values().filter(|m| m.owner == network).count();
         if meters.len() >= MAX_METERS || held >= MAX_METERS_PER_ADDRESS {
             return None;
         }
-        let m = Arc::new(Meter::new(client));
+        let m = Arc::new(Meter::new(network));
         meters.insert(test.to_string(), m.clone());
         m
     };

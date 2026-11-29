@@ -114,6 +114,27 @@ pub struct CachedFingerprint {
     pub first_seen: Instant,
     pub last_seen: Instant,
     pub request_count: u64,
+    /// The suspicious-rate window running (`suspicious_rate_window_secs`):
+    /// when it began, and the connections seen in it. The rate is what one
+    /// window holds; the count since the first sighting, against the time
+    /// since then, stopped counting once one window had passed.
+    pub window_start: Instant,
+    pub window_count: u64,
+}
+
+impl CachedFingerprint {
+    /// One more connection, `now`, counted in the window of `window` running
+    /// then; the count in that window.
+    fn seen(&mut self, now: Instant, window: Duration) -> u64 {
+        self.last_seen = now;
+        self.request_count += 1;
+        if now.saturating_duration_since(self.window_start) >= window {
+            self.window_start = now;
+            self.window_count = 0;
+        }
+        self.window_count += 1;
+        self.window_count
+    }
 }
 
 /// Known fingerprint database
@@ -374,6 +395,26 @@ impl FingerprintExtractor {
     pub fn classify(&self, ja3_hash: &str) -> (FingerprintClass, Option<String>) {
         self.known_fingerprints.classify(ja3_hash)
     }
+
+    /// What a connection's fingerprint is, at the TLS layer and the HTTP
+    /// layer alike: the operator's database (`fingerprint_db_path`) by JA3
+    /// and JA4 first, then the built-in table by the pair. The HTTP layer
+    /// asked the built-in table by JA3 alone, which holds JA4 entries only:
+    /// its scanner and malicious decisions never matched, and a browser
+    /// known by its JA4 was "suspicious" there.
+    pub fn classify_connection(
+        &self,
+        ja3_hash: &str,
+        ja4_hash: Option<&str>,
+        security: &SecurityState,
+    ) -> (FingerprintClass, Option<String>) {
+        let from_file = security.ja3_db.load().classify_pair(ja3_hash, ja4_hash);
+        if matches!(from_file, crate::security::FingerprintClass::Suspicious) {
+            self.known_fingerprints.classify_pair(ja3_hash, ja4_hash)
+        } else {
+            (from_file, None)
+        }
+    }
 }
 
 /// Which transport carried the ClientHello.
@@ -413,19 +454,15 @@ impl FingerprintExtractor {
             return None;
         }
 
-        // Parse TLS record layer
-        let (handshake, tls_version) = if client_hello[0] == 0x16 {
-            // TLS record header: type(1) + version(2) + length(2)
-            if client_hello.len() < 5 {
-                return None;
+        // The ClientHello from its records, as many as it spans (RFC 8446
+        // section 5.1)
+        let record_version = u16::from_be_bytes([*client_hello.get(1)?, *client_hello.get(2)?]);
+        match crate::tls_acceptor::client_hello_records(client_hello) {
+            crate::tls_acceptor::HelloRecords::Whole(handshake) => {
+                self.extract_from_handshake(&handshake, record_version, Ja4Transport::Tcp)
             }
-            let record_version = u16::from_be_bytes([client_hello[1], client_hello[2]]);
-            (&client_hello[5..], record_version)
-        } else {
-            return None;
-        };
-
-        self.extract_from_handshake(handshake, tls_version, Ja4Transport::Tcp)
+            _ => None,
+        }
     }
 
     /// Extract a fingerprint from a bare ClientHello handshake message.
@@ -507,12 +544,13 @@ impl FingerprintExtractor {
         let compression_len = client_hello_data[offset] as usize;
         offset += 1 + compression_len;
 
-        // Extensions
-        if offset + 2 > client_hello_data.len() {
-            return None;
-        }
-        let extensions_len =
-            u16::from_be_bytes([client_hello_data[offset], client_hello_data[offset + 1]]) as usize;
+        // Extensions: none at all is a hello too (TLS 1.2 makes the block
+        // optional), whose fingerprint has empty extension fields
+        let extensions_len = match client_hello_data.get(offset..offset + 2) {
+            Some(len) => usize::from(u16::from_be_bytes([len[0], len[1]])),
+            None if offset == client_hello_data.len() => 0,
+            None => return None,
+        };
         offset += 2;
 
         let mut extensions = Vec::new();
@@ -747,26 +785,17 @@ impl FingerprintExtractor {
         // came from the small hardcoded table below, so entries added to the
         // file changed no decision whatever they said. That is why populating
         // the file could never make block_malicious fire.
-        let (classification, client_name) = {
-            let from_file = security
-                .ja3_db
-                .load()
-                .classify_pair(&ja3_hash, ja4_hash.as_deref());
-            if matches!(from_file, crate::security::FingerprintClass::Suspicious) {
-                self.known_fingerprints
-                    .classify_pair(&ja3_hash, ja4_hash.as_deref())
-            } else {
-                (from_file, None)
-            }
-        };
+        let (classification, client_name) =
+            self.classify_connection(&ja3_hash, ja4_hash.as_deref(), security);
 
         // Update cache: a new fingerprint only while there is room, a full
         // cache swept of fingerprints older than `cache_max_age_secs` at most
         // once a gap
         let now = Instant::now();
+        let window = Duration::from_secs(config.suspicious_rate_window_secs);
+        let mut in_window = 1;
         if let Some(mut cached) = self.cache.get_mut(&ja3_hash) {
-            cached.last_seen = now;
-            cached.request_count += 1;
+            in_window = cached.seen(now, window);
         } else if self.cache_ceiling.admits(self.cache.len(), || {
             let max_age = Duration::from_secs(config.cache_max_age_secs);
             self.cache
@@ -782,6 +811,8 @@ impl FingerprintExtractor {
                     first_seen: now,
                     last_seen: now,
                     request_count: 1,
+                    window_start: now,
+                    window_count: 1,
                 });
         }
 
@@ -932,32 +963,36 @@ impl FingerprintExtractor {
                 );
                     true
                 }
-                FingerprintClass::Suspicious => {
-                    // Check request rate for suspicious fingerprints (configurable thresholds)
-                    if let Some(cached) = self.cache.get(&ja3_hash) {
-                        if cached.request_count > config.suspicious_rate_threshold
-                            && cached.first_seen.elapsed()
-                                < Duration::from_secs(config.suspicious_rate_window_secs)
-                        {
-                            warn!(
-                                "High rate from suspicious fingerprint {} (IP: {})",
-                                ja3_hash, client_ip
-                            );
-                            security.block_ip(
-                                client_ip,
-                                BlockReason::SuspiciousFingerprint,
-                                Some(Duration::from_secs(config.suspicious_block_duration_secs)),
-                            );
-                            // With the challenge on, the connection stays: its
-                            // page loads get the interstitial in place of the
-                            // block, everything else the block (challenge.rs)
-                            security.config.read().challenge.enabled
-                        } else {
-                            true
-                        }
-                    } else {
-                        true
-                    }
+                // block_scanners, on every transport. The connection is
+                // refused; the address is not blocked, as at the HTTP layer.
+                // Our own hosts' scans (the analyzer of our zones, the
+                // pentest runner) are not refused.
+                FingerprintClass::Scanner
+                    if config.block_scanners && !security.is_limit_exempt(&client_ip) =>
+                {
+                    info!(
+                        "Refusing scanner fingerprint {} from {} (block_scanners)",
+                        ja3_hash, client_ip
+                    );
+                    false
+                }
+                // Check request rate for suspicious fingerprints
+                // (configurable thresholds): the connections in the window
+                // running now
+                FingerprintClass::Suspicious if in_window > config.suspicious_rate_threshold => {
+                    warn!(
+                        "High rate from suspicious fingerprint {} (IP: {})",
+                        ja3_hash, client_ip
+                    );
+                    security.block_ip(
+                        client_ip,
+                        BlockReason::SuspiciousFingerprint,
+                        Some(Duration::from_secs(config.suspicious_block_duration_secs)),
+                    );
+                    // With the challenge on, the connection stays: its
+                    // page loads get the interstitial in place of the
+                    // block, everything else the block (challenge.rs)
+                    security.config.read().challenge.enabled
                 }
                 _ => true,
             };
@@ -1172,9 +1207,11 @@ impl FingerprintInfo {
         ja3_hash: Option<String>,
         ja4_hash: Option<String>,
         extractor: &FingerprintExtractor,
+        security: &SecurityState,
     ) -> Self {
         if let Some(ref ja3) = ja3_hash {
-            let (classification, client_name) = extractor.classify(ja3);
+            let (classification, client_name) =
+                extractor.classify_connection(ja3, ja4_hash.as_deref(), security);
             let is_browser = matches!(classification, FingerprintClass::Browser);
             let is_legitimate_bot = matches!(classification, FingerprintClass::LegitimateBot);
 
@@ -1276,8 +1313,12 @@ pub async fn fingerprint_middleware(
     }
 
     // Create fingerprint info
-    let fp_info =
-        FingerprintInfo::from_headers(ja3_hash.clone(), ja4_hash.clone(), &state.extractor);
+    let fp_info = FingerprintInfo::from_headers(
+        ja3_hash.clone(),
+        ja4_hash.clone(),
+        &state.extractor,
+        &state.security,
+    );
 
     // Check if we should block based on fingerprint
     if let Some(ref classification) = fp_info.classification {
@@ -1315,7 +1356,10 @@ pub async fn fingerprint_middleware(
                     );
                 }
             }
-            FingerprintClass::Scanner if state.config.block_scanners => {
+            FingerprintClass::Scanner
+                if state.config.block_scanners
+                    && !state.security.is_limit_exempt(&client_addr.ip()) =>
+            {
                 if let Some(ref ja3) = fp_info.ja3_hash {
                     info!(
                         "Blocking scanner fingerprint {} from {} (client: {:?})",
@@ -1605,6 +1649,64 @@ fn ja4_alpn(first: Option<&[u8]>) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// `hello` (a record header, a handshake header, a ClientHello) with the
+    /// record's and the handshake's lengths what its bytes are
+    fn framed(mut hello: Vec<u8>) -> Vec<u8> {
+        let record = u16::try_from(hello.len() - 5).unwrap();
+        hello[3..5].copy_from_slice(&record.to_be_bytes());
+        let message = u32::try_from(hello.len() - 9).unwrap().to_be_bytes();
+        hello[6..9].copy_from_slice(&message[1..]);
+        hello
+    }
+
+    /// The HTTP layer classifies as the TLS layer does: a scanner or a
+    /// browser known by its JA4 is one there too
+    #[tokio::test]
+    async fn both_layers_classify_by_the_pair() {
+        let extractor = FingerprintExtractor::new();
+        let security = SecurityState::new(&crate::config::ProxyConfig::default());
+        let scanner = "t12d640400_e31a90cd0803_3549fbaf615c";
+        let info = FingerprintInfo::from_headers(
+            Some("0123456789abcdef0123456789abcdef".into()),
+            Some(scanner.into()),
+            &extractor,
+            &security,
+        );
+        assert_eq!(info.classification, Some(FingerprintClass::Scanner));
+    }
+
+    /// The suspicious rate is what the window running now holds: a
+    /// fingerprint first seen long ago is counted again in each window
+    #[test]
+    fn the_suspicious_rate_is_counted_per_window() {
+        let start = Instant::now();
+        let mut cached = CachedFingerprint {
+            ja3_hash: "h".into(),
+            ja4_hash: None,
+            classification: FingerprintClass::Suspicious,
+            first_seen: start,
+            last_seen: start,
+            request_count: 1,
+            window_start: start,
+            window_count: 1,
+        };
+        let window = Duration::from_secs(60);
+        for _ in 0..5 {
+            cached.seen(start + Duration::from_secs(10), window);
+        }
+        assert_eq!(cached.window_count, 6);
+        let later = start + Duration::from_secs(3600);
+        assert_eq!(cached.seen(later, window), 1, "a new window");
+        for _ in 0..200 {
+            cached.seen(later + Duration::from_secs(5), window);
+        }
+        assert_eq!(
+            cached.window_count, 201,
+            "counted in it, an hour after first seen"
+        );
+        assert_eq!(cached.request_count, 207);
+    }
+
     use super::*;
 
     /// A browser's fingerprint from many networks is a browser; a tool's
@@ -1986,6 +2088,7 @@ mod tests {
         client_hello.extend_from_slice(&[0x00, 0x00]);
 
         let extractor = FingerprintExtractor::new();
+        let client_hello = framed(client_hello);
         let result = extractor.extract_ja3(&client_hello);
         assert!(result.is_some());
 
@@ -2037,6 +2140,7 @@ mod tests {
         client_hello.extend_from_slice(&sni_ext);
 
         let extractor = FingerprintExtractor::new();
+        let client_hello = framed(client_hello);
         let result = extractor.extract_ja3(&client_hello);
         assert!(result.is_some());
 
@@ -2071,6 +2175,7 @@ mod tests {
         client_hello.extend_from_slice(&exts);
 
         let extractor = FingerprintExtractor::new();
+        let client_hello = framed(client_hello);
         let result = extractor.extract_ja3(&client_hello);
         assert!(result.is_some());
 
@@ -2095,6 +2200,7 @@ mod tests {
         client_hello.extend_from_slice(&[0x00, 0x00]);
 
         let extractor = FingerprintExtractor::new();
+        let client_hello = framed(client_hello);
         let result1 = extractor.extract_ja3(&client_hello);
         let result2 = extractor.extract_ja3(&client_hello);
 

@@ -578,6 +578,17 @@ impl TestListener {
             // counter, which is the only place a Stateless Reset is observable.
             let endpoint = self.endpoint.clone();
 
+            // Not from a blocked address, before anything is answered: q-retry's
+            // Retry answered a blocked address, its check coming after it
+            let peer = crate::security::canonical_addr(incoming.remote_address()).ip();
+            if !self.security.is_trusted(&peer)
+                && (self.security.is_blocked(&peer).is_some()
+                    || self.security.is_geo_blocked(&peer))
+            {
+                debug!("conformance: {} refuses blocked {}", test.id, peer);
+                incoming.refuse();
+                continue;
+            }
             // Source-address validation, on only for the test that measures it
             // (RFC 9000 §8.1.2). The client re-sends its Initial echoing the
             // token, and that second Incoming arrives already validated and is
@@ -590,14 +601,18 @@ impl TestListener {
                 } else {
                     match incoming.retry() {
                         Ok(()) => {
-                            let n = retries.sent(peer);
-                            tokio::spawn(watch_retry_answered(
-                                test,
-                                conformance,
-                                retries.clone(),
-                                peer,
-                                n,
-                            ));
+                            // One watch for a peer's first Retry outstanding,
+                            // and at most MAX_RETRIES_WATCHED at once: each
+                            // Initial was a watch, an entry and a task
+                            if let Some(n) = retries.sent(peer) {
+                                tokio::spawn(watch_retry_answered(
+                                    test,
+                                    conformance,
+                                    retries.clone(),
+                                    peer,
+                                    n,
+                                ));
+                            }
                         }
                         // retry() consumes the Incoming even when it fails, so
                         // there is nothing left to accept; the client will try
@@ -612,16 +627,7 @@ impl TestListener {
             // blocked address, and with a place under the connection limits
             // (per client, in all, and none while memory is critically
             // short), held for as long as the connection is. These ports are
-            // as open to the Internet as the proxy's own.
-            let peer = crate::security::canonical_addr(incoming.remote_address()).ip();
-            if !self.security.is_trusted(&peer)
-                && (self.security.is_blocked(&peer).is_some()
-                    || self.security.is_geo_blocked(&peer))
-            {
-                debug!("conformance: {} refuses blocked {}", test.id, peer);
-                incoming.refuse();
-                continue;
-            }
+            // as open to the Internet as the proxy's own (the block above).
             let Some(slot) = crate::conn_limits::admit(peer, self.security.is_limit_exempt(&peer))
             else {
                 debug!(
@@ -660,6 +666,9 @@ const RETRY_ANSWER_WAIT: Duration = Duration::from_secs(3);
 /// Numbered, because a client whose first flight spans two datagrams can be
 /// sent a second Retry before it has read the first; only the latest one to an
 /// address can still be answered, so only its watcher may conclude anything.
+/// The most Retries watched for their answer at once.
+const MAX_RETRIES_WATCHED: usize = 4096;
+
 #[derive(Default)]
 struct RetriesOutstanding {
     by_peer: std::sync::Mutex<std::collections::HashMap<SocketAddr, u64>>,
@@ -667,11 +676,16 @@ struct RetriesOutstanding {
 }
 
 impl RetriesOutstanding {
-    /// Note a Retry sent to `peer`, and return its number.
-    fn sent(&self, peer: SocketAddr) -> u64 {
+    /// Note a Retry sent to `peer`, and return its number to watch: `None`
+    /// where one to it is watched already, or MAX_RETRIES_WATCHED are.
+    fn sent(&self, peer: SocketAddr) -> Option<u64> {
+        let mut by_peer = self.lock();
+        if by_peer.contains_key(&peer) || by_peer.len() >= MAX_RETRIES_WATCHED {
+            return None;
+        }
         let n = self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        self.lock().insert(peer, n);
-        n
+        by_peer.insert(peer, n);
+        Some(n)
     }
 
     /// `peer` came back with a token: whatever happens next is the handshake's
@@ -723,10 +737,18 @@ async fn watch_retry_answered(
         return;
     }
     // The handshake never began, so there is no server name to file under:
-    // the address that started the session is the only handle.
+    // the address that started the session is the only handle. An Initial's
+    // address is not validated, which is what the Retry is for, so this files
+    // only into a session that address has, never making one, and only where
+    // no connection has left evidence for the test.
     let peer_ip = crate::security::canonical_addr(peer).ip();
-    let session_id = resolve_session(None, peer_ip, &conformance);
+    let Some(session_id) = conformance.sessions.for_source(peer_ip) else {
+        return;
+    };
     conformance.sessions.with(&session_id, |s| {
+        if s.has_evidence(test.id) {
+            return;
+        }
         s.record_evidence(
             test,
             Evidence {
@@ -760,13 +782,22 @@ async fn watch_retry_answered(
     );
 }
 
-/// Judge the version-negotiation test from the socket.
+/// Judge the version-negotiation test from the socket, peer by peer.
 ///
 /// This port advertises only a reserved version, so a client offering QUIC v1
 /// gets a Version Negotiation packet and nothing else ever happens: no
-/// handshake, no connection, no request. The RFC's requirement is precisely
-/// that the client gives up, so "nothing happened" *is* the pass — but only if
-/// the client actually tried, which is what the inbound datagram count proves.
+/// handshake, no connection, no request. RFC 9000 section 6.2 has a client
+/// that supports no version offered abandon the attempt: once this port has
+/// answered a peer with Version Negotiation, the peer's Initials stop. So a
+/// peer is judged [`VN_SETTLE`] after its first Version Negotiation: Initials
+/// past the one or two already in flight when it arrived mean the client
+/// persisted, a violation, and none that it gave up, the pass.
+///
+/// It was judged on the port's datagrams, any of them, from whichever peer
+/// sent the last: every look that saw one recorded the pass, a client that
+/// went on sending Initials included, and two peers inside one look were
+/// one verdict for the last. A peer's verdict goes into the session its
+/// address has, never one made for it: no packet here is validated.
 ///
 /// Sampled rather than event-driven because there is no event to hook: the
 /// stack answers the Initial and discards it without ever surfacing an
@@ -776,68 +807,94 @@ async fn watch_version_negotiation(
     conformance: Arc<Conformance>,
     counters: Arc<Counters>,
 ) {
-    let mut last_seen = 0u64;
+    // Peers answered with Version Negotiation: their Initials when it was
+    // first seen, and when
+    let mut answered: std::collections::HashMap<SocketAddr, (u64, std::time::Instant)> =
+        std::collections::HashMap::new();
+    // Peers judged, for as long as the port remembers a peer, so each is once
+    let mut judged: std::collections::HashMap<SocketAddr, std::time::Instant> =
+        std::collections::HashMap::new();
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let now = counters.datagrams_in();
-        if now == last_seen {
-            continue;
-        }
-
-        // Somebody tried since the last look. They were answered with Version
-        // Negotiation and did not come back, because a connection on this port
-        // is not possible.
-        let arrived = now - last_seen;
-        last_seen = now;
-
-        // Filed against the session the client actually started, not a fresh
-        // one.
-        //
-        // This used to call `create()`, which put every version-negotiation
-        // verdict into a throwaway session nobody would ever ask for — so the
-        // client that earned the result saw the test as never having run. There
-        // is no SNI to recover a session from here, because there is no TLS
-        // handshake, so the source address is the only handle. It is also the
-        // one the rest of the suite falls back to.
-        let peer = counters
-            .last_peer()
-            .map(|peer| crate::security::canonical_addr(peer).ip());
-        let session_id = peer
-            .and_then(|ip| conformance.sessions.for_source(ip))
-            .unwrap_or_else(|| conformance.sessions.create_for(peer));
-        conformance.sessions.with(&session_id, |s| {
-            s.record_evidence(
-                test,
-                Evidence {
-                    test_id: test.id.to_string(),
-                    test_version: 1,
-                    observation: Observation::Signalled(format!(
-                        "sent Version Negotiation for {arrived} datagram(s); the client did not \
-                         persist with an unsupported version"
-                    )),
-                    expected_code: None,
-                    read_proof: None,
-                    early_data_accepted: false,
-                    zero_rtt_datagrams_in: 0,
-                    path_challenges_in: 0,
-                    // No connection followed, so the stimulus and the
-                    // observation are the same instant.
-                    t_anomaly_ms: 0,
-                    t_exchange_completed_ms: None,
-                    t_observation_end_ms: 0,
-                    t_exit_ms: None,
-                    exit_status: None,
-                    connection_seq: 0,
-                    recorded_at_ms: 0,
-                },
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = std::time::Instant::now();
+        judged.retain(|_, at| now.duration_since(*at) < VN_PEER_MEMORY);
+        let peers = counters.peer_snapshot();
+        answered.retain(|addr, _| peers.iter().any(|(a, _)| a == addr));
+        for (addr, peer) in peers {
+            if judged.contains_key(&addr)
+                || peer
+                    .version_negotiations_out
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 0
+            {
+                continue;
+            }
+            let initials = peer.initials_in.load(std::sync::atomic::Ordering::Relaxed);
+            let (at_answer, since) = *answered.entry(addr).or_insert((initials, now));
+            if now.duration_since(since) < VN_SETTLE {
+                continue;
+            }
+            answered.remove(&addr);
+            judged.insert(addr, now);
+            let more = initials.saturating_sub(at_answer);
+            let observation = if more > VN_IN_FLIGHT {
+                Observation::Violated(format!(
+                    "sent {more} more Initial(s) with an unsupported version in the {}s after \
+                     Version Negotiation, where RFC 9000 §6.2 has a client abandon the attempt",
+                    VN_SETTLE.as_secs()
+                ))
+            } else {
+                Observation::Signalled(
+                    "answered with Version Negotiation, the client did not persist with an \
+                     unsupported version"
+                        .to_string(),
+                )
+            };
+            let ip = crate::security::canonical_addr(addr).ip();
+            let Some(session_id) = conformance.sessions.for_source(ip) else {
+                continue;
+            };
+            conformance.sessions.with(&session_id, |s| {
+                s.record_evidence(
+                    test,
+                    Evidence {
+                        test_id: test.id.to_string(),
+                        test_version: 1,
+                        observation,
+                        expected_code: None,
+                        read_proof: None,
+                        early_data_accepted: false,
+                        zero_rtt_datagrams_in: 0,
+                        path_challenges_in: 0,
+                        // No connection followed: the clock starts at the
+                        // Version Negotiation
+                        t_anomaly_ms: 0,
+                        t_exchange_completed_ms: None,
+                        t_observation_end_ms: VN_SETTLE.as_millis().try_into().unwrap_or(u64::MAX),
+                        t_exit_ms: None,
+                        exit_status: None,
+                        connection_seq: 0,
+                        recorded_at_ms: 0,
+                    },
+                );
+            });
+            info!(
+                "conformance: {} session={session_id} {addr}: {more} Initial(s) after Version Negotiation",
+                test.id
             );
-        });
-        info!(
-            "conformance: {} observed {arrived} datagram(s), no connection followed",
-            test.id
-        );
+        }
     }
 }
+
+/// How long after a peer's first Version Negotiation its Initials are
+/// counted: past a persisting client's next retransmissions (RFC 9002's PTO
+/// backs off from about a second)
+const VN_SETTLE: Duration = Duration::from_secs(3);
+/// The Initials a client that gives up can still send after the Version
+/// Negotiation was sent to it: those already in flight when it arrived
+const VN_IN_FLIGHT: u64 = 1;
+/// How long a peer, once judged, is not judged again
+const VN_PEER_MEMORY: Duration = Duration::from_mins(5);
 
 /// Drive one client through one test.
 async fn run_one(
@@ -3021,8 +3078,15 @@ impl QpackLimits {
     /// across two streams with no ordering between them, we cannot guarantee for
     /// a section written moments after the insertions. Referencing anyway would
     /// be our §2.1.2 violation, scored against the client.
+    ///
+    /// The table must hold both entries the test inserts, as RFC 9204
+    /// section 3.2.1 sizes them ([`DYNAMIC_ENTRIES_SIZE`]): granted less, the
+    /// insertions exceed the table or evict the first before both are
+    /// referenced, and below 32 bytes the Required Insert Count cannot be
+    /// encoded at all, each an encoding error of this side's scored against
+    /// the client. Any capacity above 0 was taken as enough.
     fn dynamic_table_usable(&self) -> bool {
-        self.capacity() > 0 && self.blocked_streams() > 0
+        self.capacity() >= DYNAMIC_ENTRIES_SIZE && self.blocked_streams() > 0
     }
 
     /// Why the dynamic table could not be used, in the words of the settings
@@ -3042,6 +3106,11 @@ impl QpackLimits {
                 "the client advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY of 0, which \
                  forbids the server's encoder from using the dynamic table at all, \
                  though it would have permitted {blocked} blocked stream(s)"
+            ),
+            (capacity, _) if capacity < DYNAMIC_ENTRIES_SIZE => format!(
+                "the client granted a {capacity}-byte QPACK dynamic table, smaller than \
+                 the {DYNAMIC_ENTRIES_SIZE} bytes the test's two entries take \
+                 (RFC 9204 §3.2.1)"
             ),
             (capacity, _) => format!(
                 "the client granted a {capacity}-byte QPACK dynamic table but \
@@ -4902,6 +4971,18 @@ const DYNAMIC_ENTRIES: &[(&str, &str)] = &[
 /// How many entries `h-qpack-dynamic-table` inserts before referencing them.
 const DYNAMIC_INSERTS: u64 = 2;
 
+/// The dynamic-table bytes [`DYNAMIC_ENTRIES`] take: each its name's and its
+/// value's length and 32 (RFC 9204 section 3.2.1).
+const DYNAMIC_ENTRIES_SIZE: u64 = {
+    let mut size = 0;
+    let mut i = 0;
+    while i < DYNAMIC_ENTRIES.len() {
+        size += (DYNAMIC_ENTRIES[i].0.len() + DYNAMIC_ENTRIES[i].1.len() + 32) as u64;
+        i += 1;
+    }
+    size
+};
+
 // The Required Insert Count written into the field section has to be the number
 // of entries actually inserted; a mismatch is a decode failure the client would
 // be blamed for.
@@ -5540,6 +5621,30 @@ pub fn catalog_json(conformance: &Conformance) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The dynamic-table tests need a table both their entries fit in
+    #[test]
+    fn a_table_too_small_for_both_entries_is_not_used() {
+        assert_eq!(DYNAMIC_ENTRIES_SIZE, 159);
+        for (capacity, usable) in [
+            (16, false),
+            (64, false),
+            (158, false),
+            (159, true),
+            (4096, true),
+        ] {
+            let limits = QpackLimits::default();
+            limits.observe(crate::conformance::h3_frames::ClientQpackLimits {
+                capacity,
+                blocked_streams: 1,
+                max_field_section_size: None,
+            });
+            assert_eq!(limits.dynamic_table_usable(), usable, "{capacity}");
+            if !usable {
+                assert!(limits.why_unusable().contains("159 bytes"), "{capacity}");
+            }
+        }
+    }
+
     use super::*;
 
     fn test(id: &str) -> &'static Test {
@@ -5583,35 +5688,37 @@ mod tests {
         }
     }
 
-    /// A Retry nobody answered is reported once, and only by the watcher of
-    /// the latest Retry to that address; an answered one is not reported at
-    /// all.
+    /// A Retry nobody answered is reported once; an answered one is not
+    /// reported at all; a peer has one Retry watched at a time, and the
+    /// watches are bounded.
     #[test]
-    fn only_the_latest_unanswered_retry_is_reported_abandoned() {
+    fn an_unanswered_retry_is_reported_once_and_watched_once() {
         let peer: SocketAddr = "192.0.2.7:50000".parse().expect("an address");
         let other: SocketAddr = "192.0.2.7:50001".parse().expect("an address");
         let retries = RetriesOutstanding::default();
 
-        let n = retries.sent(peer);
+        let n = retries.sent(peer).expect("watched");
         assert!(retries.abandoned(peer, n), "nothing came back");
         assert!(!retries.abandoned(peer, n), "and it is reported once");
 
-        let n = retries.sent(peer);
+        let n = retries.sent(peer).expect("watched");
         retries.answered(peer);
         assert!(!retries.abandoned(peer, n), "the token came back");
 
-        let first = retries.sent(peer);
-        let second = retries.sent(peer);
-        let elsewhere = retries.sent(other);
-        assert!(
-            !retries.abandoned(peer, first),
-            "a later Retry to the same address superseded it"
-        );
-        assert!(retries.abandoned(peer, second));
+        let first = retries.sent(peer).expect("watched");
+        assert_eq!(retries.sent(peer), None, "one watch for a peer at a time");
+        let elsewhere = retries.sent(other).expect("watched");
+        assert!(retries.abandoned(peer, first));
         assert!(
             retries.abandoned(other, elsewhere),
             "addresses are separate"
         );
+
+        for port in 0..MAX_RETRIES_WATCHED {
+            let addr = SocketAddr::from(([198, 51, 100, 1], u16::try_from(port).unwrap()));
+            assert!(retries.sent(addr).is_some());
+        }
+        assert_eq!(retries.sent(peer), None, "past the bound, not watched");
     }
 
     /// A client that stops the request stream refused the oversized section

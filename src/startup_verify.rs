@@ -790,13 +790,16 @@ pub fn probe_bound_listener(
     }
 }
 
-fn connect_and_read_params(
+/// A probe client's connection to the bound listener at `addr`, named
+/// `sni`, its TLS not begun: retried while the listener comes up. A wildcard
+/// route host (`*.example.com`) is probed as one name it covers, which a
+/// client can ask for, where the wildcard itself is no server name at all.
+fn probe_client(
     addr: std::net::SocketAddr,
     sni: &str,
     provider: Arc<CryptoProvider>,
     tls13_only: bool,
-) -> Result<(String, String, String)> {
-    use std::io::Write;
+) -> Result<(ClientConnection, std::net::TcpStream)> {
     use std::net::TcpStream;
     use std::time::Duration;
 
@@ -813,8 +816,12 @@ fn connect_and_read_params(
         .with_custom_certificate_verifier(Arc::new(ProbeVerifier))
         .with_no_client_auth();
 
-    let server_name = ServerName::try_from(sni.to_string())?;
-    let mut conn = ClientConnection::new(Arc::new(config), server_name)
+    let sni = match sni.strip_prefix("*.") {
+        Some(covered) => format!("startup-probe.{covered}"),
+        None => sni.to_string(),
+    };
+    let server_name = ServerName::try_from(sni)?;
+    let conn = ClientConnection::new(Arc::new(config), server_name)
         .context("probe client: connection setup")?;
 
     // Short and absolute: this runs on the startup path, and a listener that cannot
@@ -827,7 +834,7 @@ fn connect_and_read_params(
     // serve perfectly — a self-test that cries wolf is worse than none, because the
     // next person to see it will start ignoring the section.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut sock = loop {
+    let sock = loop {
         match TcpStream::connect_timeout(&addr, timeout) {
             Ok(s) => break s,
             Err(e) if std::time::Instant::now() < deadline => {
@@ -844,7 +851,18 @@ fn connect_and_read_params(
     };
     sock.set_read_timeout(Some(timeout))?;
     sock.set_write_timeout(Some(timeout))?;
+    Ok((conn, sock))
+}
 
+fn connect_and_read_params(
+    addr: std::net::SocketAddr,
+    sni: &str,
+    provider: Arc<CryptoProvider>,
+    tls13_only: bool,
+) -> Result<(String, String, String)> {
+    use std::io::Write;
+
+    let (mut conn, mut sock) = probe_client(addr, sni, provider, tls13_only)?;
     while conn.is_handshaking() {
         if conn.wants_write() {
             conn.write_tls(&mut sock).context("probe: write")?;
@@ -1325,15 +1343,98 @@ pub fn probe_mtls(
         return ProbeOutcome::NotConfigured;
     }
     // A probe client offers no client certificate, so a listener that demands one must
-    // refuse the handshake. Success here would mean mTLS is configured and not enforced.
-    match connect_and_read_params(addr, sni, provider, tls13_only) {
-        Ok((group, _, _)) => ProbeOutcome::NotEnforced(format!(
-            "handshake completed without a client certificate (group {group})"
+    // refuse it: its verdict is read after the client's last flight (the
+    // empty Certificate), which in TLS 1.3 follows the end of the client's
+    // handshake. A probe that cannot reach or name the listener is
+    // inconclusive.
+    let (mut conn, mut sock) = match probe_client(addr, sni, provider, tls13_only) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return ProbeOutcome::Inconclusive(format!(
+                "the probe could not reach the listener: {}",
+                e.to_string().lines().next().unwrap_or("no connection")
+            ))
+        }
+    };
+    match mtls_verdict(&mut conn, &mut sock) {
+        Ok(MtlsVerdict::Refused(why)) => ProbeOutcome::Enforced(format!(
+            "a handshake without a client certificate was refused ({why})"
         )),
-        Err(e) => ProbeOutcome::Enforced(format!(
-            "handshake without a client certificate was refused ({})",
-            e.to_string().lines().next().unwrap_or("rejected")
-        )),
+        Ok(MtlsVerdict::Accepted) => ProbeOutcome::NotEnforced(
+            "a handshake without a client certificate was accepted".to_string(),
+        ),
+        Err(e) => ProbeOutcome::Inconclusive(format!("the probe failed: {e}")),
+    }
+}
+
+/// What a listener made of a client without a certificate.
+enum MtlsVerdict {
+    /// An alert, or the connection closed
+    Refused(String),
+    /// The exchange went on, and nothing refused it in the time a refusal
+    /// takes
+    Accepted,
+}
+
+/// Run the handshake on `conn` over `sock` and write the client's whole
+/// flight, then wait for the listener's verdict.
+fn mtls_verdict(
+    conn: &mut ClientConnection,
+    sock: &mut std::net::TcpStream,
+) -> Result<MtlsVerdict> {
+    use std::io::Write;
+    use std::time::Duration;
+
+    let refused = |e: &rustls::Error| MtlsVerdict::Refused(e.to_string());
+    let mut reads_after_handshake = 0;
+    loop {
+        while conn.wants_write() {
+            conn.write_tls(sock).context("probe: write")?;
+            sock.flush().ok();
+        }
+        if !conn.is_handshaking() {
+            if reads_after_handshake == 0 {
+                // A refusal takes a round trip after the client's flight:
+                // waited for this long, its absence is an acceptance
+                sock.set_read_timeout(Some(Duration::from_secs(1)))?;
+            }
+            reads_after_handshake += 1;
+            if reads_after_handshake > 8 {
+                return Ok(MtlsVerdict::Accepted);
+            }
+        }
+        match conn.read_tls(sock) {
+            Ok(0) => {
+                return Ok(MtlsVerdict::Refused(
+                    "the listener closed the connection".into(),
+                ))
+            }
+            Ok(_) => {
+                if let Err(e) = conn.process_new_packets() {
+                    return Ok(refused(&e));
+                }
+            }
+            Err(e)
+                if !conn.is_handshaking()
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                return Ok(MtlsVerdict::Accepted)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return Ok(MtlsVerdict::Refused(format!(
+                    "the connection was reset ({e})"
+                )))
+            }
+            Err(e) => return Err(anyhow!("probe: read: {e}")),
+        }
     }
 }
 
@@ -1406,6 +1507,88 @@ mod rate_probe_tests {
         assert!(
             matches!(connection, ProbeOutcome::NotConfigured),
             "{connection:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod mtls_probe_tests {
+    use super::*;
+
+    /// A TLS 1.3 listener on loopback that asks every client for a
+    /// certificate (`require`) or none, served for one connection
+    fn listener(require: bool) -> std::net::SocketAddr {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap();
+        let builder = if require {
+            let ca = rcgen::generate_simple_self_signed(vec!["client-ca".to_string()]).unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ca.cert.der().clone()).unwrap();
+            builder.with_client_cert_verifier(
+                rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider,
+                )
+                .build()
+                .unwrap(),
+            )
+        } else {
+            builder.with_no_client_auth()
+        };
+        let config = Arc::new(
+            builder
+                .with_single_cert(
+                    vec![server.cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        rustls::pki_types::PrivatePkcs8KeyDer::from(
+                            server.signing_key.serialize_der(),
+                        ),
+                    ),
+                )
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(config).unwrap();
+            // Serve until the client goes or the handshake is refused
+            while conn.complete_io(&mut sock).is_ok() {
+                if !conn.is_handshaking() {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    break;
+                }
+            }
+        });
+        addr
+    }
+
+    /// Enforced mTLS reads as enforced (the refusal comes after the end of
+    /// the client's TLS 1.3 handshake), none as not enforced, and a
+    /// listener the probe cannot reach as inconclusive
+    #[test]
+    fn the_mtls_probe_reads_the_listeners_verdict() {
+        let provider = || Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let enforced = probe_mtls(true, listener(true), "localhost", provider(), true);
+        assert!(
+            matches!(enforced, ProbeOutcome::Enforced(_)),
+            "{enforced:?}"
+        );
+        let open = probe_mtls(true, listener(false), "localhost", provider(), true);
+        assert!(matches!(open, ProbeOutcome::NotEnforced(_)), "{open:?}");
+        let gone = {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = free.local_addr().unwrap();
+            drop(free);
+            addr
+        };
+        let unreachable = probe_mtls(true, gone, "localhost", provider(), true);
+        assert!(
+            matches!(unreachable, ProbeOutcome::Inconclusive(_)),
+            "{unreachable:?}"
         );
     }
 }

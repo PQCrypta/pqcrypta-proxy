@@ -113,17 +113,22 @@ ossl x509 -req -in "$work/leaf.csr" -CA "$CA_DIR/ca.crt" -CAkey "$CA_DIR/ca.key"
 cat "$work/leaf.crt" "$CA_DIR/ca.crt" >"$work/chain.crt"
 
 # Written as the certificate directory's owner: the directory is the proxy's
-# (its ACME client renews there), and each directory has one writer. The
-# content crosses on stdin, so the account needs nothing of ours (the work
-# directory and the CA stay root's). On a node whose proxy runs as root the
-# owner is root and this is a plain write.
+# (its ACME client renews there), and each directory has one writer. Run as
+# that owner (the unit's User=, the proxy's account, with the CA in its own
+# StateDirectory), this is a plain write: switching to the account it already
+# is would take CAP_SETGID, which the unit does not have (setresgid: EPERM).
+# Run as root, the content crosses to the owner on stdin, so the account
+# needs nothing of ours. Any other account cannot write there at all.
 owner=$(stat -c %u "$CERTS_DIR")
 group=$(stat -c %g "$CERTS_DIR")
 as_owner() {
-    if [ "$owner" = 0 ]; then
+    if [ "$owner" = "$(id -u)" ]; then
         "$@"
-    else
+    elif [ "$(id -u)" = 0 ]; then
         setpriv --reuid="$owner" --regid="$group" --clear-groups "$@"
+    else
+        log "$CERTS_DIR belongs to uid $owner; run as it or as root"
+        return 1
     fi
 }
 # put MODE SOURCE TARGET: the file at TARGET, made with MODE, from SOURCE

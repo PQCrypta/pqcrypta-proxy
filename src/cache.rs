@@ -174,6 +174,10 @@ impl Queues {
 // Cache lookup result
 // ============================================================================
 
+/// The longest lifetime a response is kept for: 2^31 seconds, which RFC 9111
+/// section 1.2.2 has a cache take for any delta-seconds it cannot represent.
+const DELTA_SECONDS_MAX: u64 = 1 << 31;
+
 /// Result of a cache lookup
 pub enum CacheLookup {
     /// Cache hit — serve stored response
@@ -844,14 +848,18 @@ impl ResponseCache {
                 trace!("Not caching {}: a lifetime of zero", key);
                 return;
             }
-            Some(secs) => Some(Duration::from_secs(secs)),
+            // RFC 9111 section 1.2.2: a delta-seconds past what a cache can
+            // represent, or whose sums overflow, is taken as 2^31
+            Some(secs) => Some(Duration::from_secs(secs.min(DELTA_SECONDS_MAX))),
             None => match expires.as_deref() {
                 Some(expires) => {
                     let left = http_date(expires)
                         .map(|at| at.duration_since(jiff::Timestamp::now()).as_secs())
                         .unwrap_or(0);
                     match u64::try_from(left) {
-                        Ok(secs) if secs > 0 => Some(Duration::from_secs(secs)),
+                        Ok(secs) if secs > 0 => {
+                            Some(Duration::from_secs(secs.min(DELTA_SECONDS_MAX)))
+                        }
                         // In the past, or not a date: already stale
                         _ => {
                             trace!("Not caching {}: Expires is not in the future", key);
@@ -915,7 +923,10 @@ impl ResponseCache {
                 last_modified,
                 cache_control: cache_control_val,
                 created_at: now,
-                expires_at: now + ttl,
+                // Bounded above (DELTA_SECONDS_MAX), and the sum checked
+                expires_at: now
+                    .checked_add(ttl)
+                    .unwrap_or_else(|| now + Duration::from_secs(DELTA_SECONDS_MAX)),
                 explicit,
                 cost,
                 id: self.next_id.fetch_add(1, Ordering::Relaxed),
@@ -1380,6 +1391,12 @@ pub(crate) fn may_store(headers: &axum::http::HeaderMap, max_body: usize) -> boo
     if !crate::memory_pressure::caches() {
         return false;
     }
+    // A field the cache cannot read as text is one its decision would not
+    // see: a Set-Cookie, or a Cache-Control saying private or no-store,
+    // with a byte outside visible ASCII. Such a response is not stored.
+    if headers.values().any(|v| v.to_str().is_err()) {
+        return false;
+    }
     let d = CacheControlDirectives::of(headers);
     let refused = d.no_store || d.is_private || d.no_cache;
     let too_long = headers
@@ -1700,6 +1717,20 @@ mod freshness_tests {
         c.stats().0 > 0
     }
 
+    /// A response with a field the cache cannot read as text is not stored:
+    /// the field may be the Set-Cookie or Cache-Control its decision reads
+    #[test]
+    fn a_field_the_cache_cannot_read_keeps_the_response_out() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("cache-control", "public, max-age=60".parse().unwrap());
+        assert!(may_store(&h, 1 << 20));
+        h.insert(
+            "set-cookie",
+            axum::http::HeaderValue::from_bytes(b"session=abc; display=J\xe9").unwrap(),
+        );
+        assert!(!may_store(&h, 1 << 20));
+    }
+
     /// A 304, however long the origin says to keep it, is not stored: the
     /// key holds no request validators, and a request without one would be
     /// answered with no body
@@ -1714,6 +1745,18 @@ mod freshness_tests {
         }
         assert!(!stored(&[("cache-control", "max-age=60")], 103, false));
         assert!(stored(&[("cache-control", "max-age=60")], 200, false));
+    }
+
+    /// A lifetime past what an Instant can add (RFC 9111 section 1.2.2) is
+    /// kept as 2^31 seconds, from max-age and s-maxage alike
+    #[test]
+    fn a_lifetime_too_long_to_represent_is_two_to_the_31() {
+        for h in [
+            ("cache-control", "max-age=18446744073709551615"),
+            ("cache-control", "public, s-maxage=18446744073709551615"),
+        ] {
+            assert!(stored(&[h], 200, false), "{h:?}");
+        }
     }
 
     #[test]

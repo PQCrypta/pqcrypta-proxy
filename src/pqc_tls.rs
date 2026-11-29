@@ -793,7 +793,7 @@ pub mod openssl_pqc {
         pqc_provider: &PqcTlsProvider,
         http11_only_hosts: &[String],
     ) -> PqcSniMap {
-        let map = build_sni_hashmap(certs_dir, pqc_provider, http11_only_hosts);
+        let map = build_sni_hashmap(certs_dir, pqc_provider, http11_only_hosts, None);
         info!("OpenSSL SNI map built: {} domain context(s)", map.len());
         Arc::new(RwLock::new(map))
     }
@@ -810,7 +810,12 @@ pub mod openssl_pqc {
         pqc_provider: &PqcTlsProvider,
         http11_only_hosts: &[String],
     ) {
-        let new_map = build_sni_hashmap(certs_dir, pqc_provider, http11_only_hosts);
+        // Built beside the map in service, which it keeps a domain from when
+        // that domain's files do not load (a renewal caught half written)
+        let new_map = {
+            let serving = sni_map.read();
+            build_sni_hashmap(certs_dir, pqc_provider, http11_only_hosts, Some(&serving))
+        };
         let n = new_map.len();
         *sni_map.write() = new_map;
         info!("OpenSSL SNI map reloaded: {} domain context(s)", n);
@@ -818,10 +823,18 @@ pub mod openssl_pqc {
 
     /// Scan `certs_dir` and return each domain's `SslContext`, and which
     /// answers a client connecting by address.
+    ///
+    /// A domain is its file's stem lowercased, as the lookup lowercases the
+    /// name a client asks for (`tls::covering_name`) and the rustls resolver
+    /// keys its own: `Example.org.crt` was never found. A domain whose files
+    /// do not load keeps the context `serving` has for it, as the rustls
+    /// resolver keeps its certificate in service, where it was dropped and its
+    /// clients given the default certificate until the next reload.
     fn build_sni_hashmap(
         certs_dir: &Path,
         pqc_provider: &PqcTlsProvider,
         http11_only_hosts: &[String],
+        serving: Option<&SniContexts>,
     ) -> SniContexts {
         let mut map = HashMap::new();
         let mut naming_addresses = Vec::new();
@@ -832,7 +845,7 @@ pub mod openssl_pqc {
                     continue;
                 }
                 let domain = match path.file_stem().and_then(|s| s.to_str()) {
-                    Some(d) => d.to_string(),
+                    Some(d) => d.to_ascii_lowercase(),
                     None => continue,
                 };
                 // A post-quantum companion is loaded into its domain's context
@@ -859,9 +872,22 @@ pub mod openssl_pqc {
                         }
                         map.insert(domain.clone(), Arc::new(ctx));
                     }
-                    Err(e) => {
-                        warn!("SNI: skipping '{}' — {}", domain, e);
-                    }
+                    Err(e) => match serving.and_then(|s| s.by_name.get(&domain)) {
+                        Some(kept) => {
+                            warn!(
+                                "SNI: '{}' not loaded, the context in service stays — {}",
+                                domain, e
+                            );
+                            let names_addresses = serving
+                                .and_then(|s| s.by_address.as_ref())
+                                .is_some_and(|by_address| Arc::ptr_eq(by_address, kept));
+                            if names_addresses {
+                                naming_addresses.push(domain.clone());
+                            }
+                            map.insert(domain.clone(), Arc::clone(kept));
+                        }
+                        None => warn!("SNI: skipping '{}' — {}", domain, e),
+                    },
                 }
             }
         }
@@ -1199,11 +1225,23 @@ pub mod openssl_pqc {
         if !pq_cert.exists() || !pq_key.exists() {
             return;
         }
-        let loaded = builder
-            .set_certificate_chain_file(&pq_cert)
-            .and_then(|()| builder.set_private_key_file(&pq_key, SslFiletype::PEM))
-            .and_then(|()| builder.check_private_key());
-        match loaded {
+        // pqc.enable_signatures = false: no ML-DSA certificate is served, on
+        // this listener as on the rustls ones (`tls::ml_dsa_signing_enabled`)
+        if !crate::tls::ml_dsa_signing_enabled() {
+            return;
+        }
+        // The pair is tried in a context of its own first, and only a pair
+        // that loads whole and matches goes into the domain's: loaded in
+        // place, a certificate whose key then failed stayed installed,
+        // without its key, in the context the domain is served from
+        let load = |into: &mut openssl::ssl::SslContextBuilder| {
+            into.set_certificate_chain_file(&pq_cert)
+                .and_then(|()| into.set_private_key_file(&pq_key, SslFiletype::PEM))
+                .and_then(|()| into.check_private_key())
+        };
+        let tried = openssl::ssl::SslContext::builder(openssl::ssl::SslMethod::tls_server())
+            .and_then(|mut scratch| load(&mut scratch));
+        match tried.and_then(|()| load(builder)) {
             Ok(()) => info!("SNI: '{}' has an ML-DSA companion certificate", stem),
             Err(e) => warn!("SNI: '{}' companion {:?} not loaded — {}", stem, pq_cert, e),
         }

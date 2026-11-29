@@ -98,6 +98,29 @@ pub struct BackendPool {
     health: Arc<HealthMonitor>,
 }
 
+/// The largest backend response body held whole for a caller.
+///
+/// [`BackendPool::proxy_http`] and [`BackendPool::proxy_http_full`] hold it
+/// for a WebTransport request's answer (the API's largest, a Classic McEliece key
+/// pair, is a few MiB) or a mirror's.
+pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// A backend's response body, read whole by `deadline` and within
+/// [`MAX_RESPONSE_BYTES`].
+async fn read_response(
+    body: crate::backend_client::BackendBody,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<Bytes> {
+    let limited = http_body_util::Limited::new(body, MAX_RESPONSE_BYTES);
+    match tokio::time::timeout_at(deadline, limited.collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(e)) => Err(anyhow::anyhow!("Failed to read response body: {}", e)),
+        Err(_) => Err(anyhow::anyhow!(
+            "The backend's response body did not arrive within its timeout"
+        )),
+    }
+}
+
 impl BackendPool {
     /// Create a new backend pool
     pub fn new(config: &ProxyConfig) -> Self {
@@ -150,8 +173,10 @@ impl BackendPool {
             .body(Full::new(Bytes::copy_from_slice(body)))
             .map_err(|e| anyhow::anyhow!("Failed to build request: {}", e))?;
 
-        // Send request with timeout
+        // Send request with timeout: the backend's timeout is each
+        // attempt's, and the whole exchange's, the body read included
         let timeout = Duration::from_millis(backend.timeout_ms);
+        let deadline = tokio::time::Instant::now() + timeout;
         let (response, lease) = self
             .client
             .send_with_retry(backend, request, timeout)
@@ -165,12 +190,7 @@ impl BackendPool {
         }
 
         // Read response body
-        let body_bytes = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to read response body: {}", e))?
-            .to_bytes();
+        let body_bytes = read_response(response.into_body(), deadline).await?;
         lease.release();
 
         debug!("Received {} bytes from HTTP backend", body_bytes.len());
@@ -210,8 +230,10 @@ impl BackendPool {
             .body(Full::new(Bytes::copy_from_slice(body)))
             .map_err(|e| anyhow::anyhow!("Failed to build request: {}", e))?;
 
-        // Send request with timeout
+        // Send request with timeout: the backend's timeout is each
+        // attempt's, and the whole exchange's, the body read included
         let timeout = Duration::from_millis(backend.timeout_ms);
+        let deadline = tokio::time::Instant::now() + timeout;
         let (response, lease) = self
             .client
             .send_with_retry(backend, request, timeout)
@@ -230,11 +252,7 @@ impl BackendPool {
         }
 
         // Read response body
-        let body_bytes = body_part
-            .collect()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to read response body: {}", e))?
-            .to_bytes();
+        let body_bytes = read_response(body_part, deadline).await?;
         lease.release();
 
         debug!(

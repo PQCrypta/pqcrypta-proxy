@@ -416,6 +416,14 @@ impl Future for PendingRead {
 type ReadChunkFuture =
     ReusableBoxFuture<'static, (noq::RecvStream, Result<Option<Bytes>, noq::ReadError>)>;
 
+/// A noq stream read as h3 reads one (`poll_data`), for a caller that holds
+/// the stream itself.
+impl From<noq::RecvStream> for RecvStream {
+    fn from(stream: noq::RecvStream) -> Self {
+        Self::new(stream)
+    }
+}
+
 impl RecvStream {
     fn new(stream: noq::RecvStream) -> Self {
         Self {

@@ -264,20 +264,45 @@ pub struct Counters {
     /// reject cell read one datagram in one run and none in the next, and was
     /// scored "resumes but sends no early data" while the wire carried five.
     zero_rtt_by_cid: Arc<DashMap<(SocketAddr, Vec<u8>), (u64, Instant)>>,
+    /// `zero_rtt_by_cid`'s bound ([`PeerRoom`])
+    zero_rtt_room: Arc<PeerRoom>,
 }
+
+/// The bound of a per-peer table: [`MAX_TRACKED_PEERS`] entries, swept of
+/// those untouched for [`PEER_MEMORY`] at most once a [`PEER_SWEEP_GAP`], and
+/// past that no new entry, so a datagram's cost does not depend on the
+/// table's size. Past the bound a new peer goes uncounted, and a verdict that
+/// needed its counts is short of them.
+#[derive(Debug)]
+struct PeerRoom(crate::bounded::Ceiling);
+
+impl Default for PeerRoom {
+    fn default() -> Self {
+        Self(crate::bounded::Ceiling::new(
+            MAX_TRACKED_PEERS,
+            PEER_SWEEP_GAP,
+        ))
+    }
+}
+
+/// The least time between two sweeps of a full per-peer table.
+const PEER_SWEEP_GAP: Duration = Duration::from_secs(1);
 
 impl Counters {
     /// Count one 0-RTT datagram against the connection its packets name.
     fn note_zero_rtt(&self, from: SocketAddr, scid: &[u8]) {
         let now = Instant::now();
-        if self.zero_rtt_by_cid.len() >= MAX_TRACKED_PEERS {
-            self.zero_rtt_by_cid
-                .retain(|_, (_, seen)| now.duration_since(*seen) < PEER_MEMORY);
+        let key = (from, scid.to_vec());
+        if !self.zero_rtt_by_cid.contains_key(&key)
+            && !self.zero_rtt_room.0.admits(self.zero_rtt_by_cid.len(), || {
+                self.zero_rtt_by_cid
+                    .retain(|_, (_, seen)| now.duration_since(*seen) < PEER_MEMORY);
+                self.zero_rtt_by_cid.len()
+            })
+        {
+            return;
         }
-        let mut entry = self
-            .zero_rtt_by_cid
-            .entry((from, scid.to_vec()))
-            .or_insert((0, now));
+        let mut entry = self.zero_rtt_by_cid.entry(key).or_insert((0, now));
         entry.0 += 1;
         entry.1 = now;
     }
@@ -334,6 +359,14 @@ impl Counters {
 
     pub fn last_peer(&self) -> Option<SocketAddr> {
         *self.last_peer.lock()
+    }
+
+    /// Every peer this port is counting now, and its counters.
+    pub fn peer_snapshot(&self) -> Vec<(SocketAddr, Arc<PeerCounters>)> {
+        self.peers
+            .iter()
+            .map(|e| (*e.key(), Arc::clone(&e.value().0)))
+            .collect()
     }
 
     /// This peer's counters, creating the entry if it is new.
@@ -570,6 +603,8 @@ peer_delta!(
 /// perfectly on a smaller MTU with nothing lost and nothing to detect.
 struct PeerClock {
     first_seen: DashMap<SocketAddr, Instant>,
+    /// `first_seen`'s bound ([`PeerRoom`])
+    room: PeerRoom,
     delay: Duration,
 }
 
@@ -578,7 +613,7 @@ impl std::fmt::Debug for PeerClock {
         f.debug_struct("PeerClock")
             .field("peers", &self.first_seen.len())
             .field("delay", &self.delay)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -616,6 +651,7 @@ impl PeerClock {
     fn new(delay: Duration) -> Self {
         Self {
             first_seen: DashMap::new(),
+            room: PeerRoom::default(),
             delay,
         }
     }
@@ -625,9 +661,12 @@ impl PeerClock {
         if self.first_seen.contains_key(&peer) {
             return;
         }
-        if self.first_seen.len() >= MAX_TRACKED_PEERS {
+        if !self.room.0.admits(self.first_seen.len(), || {
             self.first_seen
                 .retain(|_, seen| now.duration_since(*seen) < PEER_MEMORY);
+            self.first_seen.len()
+        }) {
+            return;
         }
         self.first_seen.insert(peer, now);
     }
@@ -892,24 +931,26 @@ impl AsyncUdpSocket for ImpairedSocket {
             // stack's path discovery, not the client's — the client would never
             // meet the limit at all. Dropping inbound is what puts the client
             // on an impaired path, which is what the test is about.
+            // Each one dropped is counted against the peer it came from, as
+            // it is dropped: after the compaction the entries have moved, and
+            // a batch's drops were all credited to whichever was first then
             let kept = compact_oversize(bufs, meta, n, |m| {
-                self.limit_for(m.addr, now)
-                    .is_none_or(|limit| m.len <= limit)
+                let keep = self
+                    .limit_for(m.addr, now)
+                    .is_none_or(|limit| m.len <= limit);
+                if !keep {
+                    self.counters
+                        .peer(m.addr)
+                        .dropped_oversize
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                keep
             });
             let dropped = n - kept;
             if dropped > 0 {
                 self.counters
                     .dropped_oversize
                     .fetch_add(dropped as u64, Ordering::Relaxed);
-                // `compact_oversize` has already removed the dropped entries,
-                // so the addresses are gone by here; the peer is the one this
-                // socket is talking to.
-                if let Some(m) = meta.first() {
-                    self.counters
-                        .peer(m.addr)
-                        .dropped_oversize
-                        .fetch_add(dropped as u64, Ordering::Relaxed);
-                }
                 debug!("conformance: black hole swallowed {dropped} inbound datagram(s)");
             }
             if kept == 0 && n > 0 {
@@ -1410,6 +1451,13 @@ impl UdpSender for ImpairedSender {
                 self.counters
                     .dropped_oversize
                     .fetch_add(1, Ordering::Relaxed);
+                // And against the peer it was for: the verdict reads the
+                // connection's own count, which this left at 0 for every
+                // datagram the server's side lost
+                self.counters
+                    .peer(transmit.destination)
+                    .dropped_oversize
+                    .fetch_add(1, Ordering::Relaxed);
                 debug!(
                     "conformance: black hole swallowed a {}-byte datagram (limit {})",
                     transmit.contents.len(),
@@ -1429,7 +1477,14 @@ impl UdpSender for ImpairedSender {
         // datagrams inside it, so a size threshold could not be applied
         // honestly — and a batch dropped for loss would take every datagram in
         // it, turning one loss in twelve into a burst of several.
-        if self.blackhole_above.is_some() || self.loss_one_in.is_some() || self.shadow.is_some() {
+        // Reordering too: a held batch goes out later as one datagram (it is
+        // sent without its segment size), several QUIC packets in one, which
+        // the client cannot read
+        if self.blackhole_above.is_some()
+            || self.loss_one_in.is_some()
+            || self.reorder_one_in.is_some()
+            || self.shadow.is_some()
+        {
             NonZeroUsize::MIN
         } else {
             self.inner.max_transmit_segments()

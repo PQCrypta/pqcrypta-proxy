@@ -76,6 +76,37 @@ const REJECTED_TTL: Duration = Duration::from_mins(15);
 /// addresses would grow the map without limit.
 const MAX_ENTRIES: usize = 20_000;
 
+/// Reverse-DNS lookups that may run at once. Each holds a blocking thread; a
+/// claim that arrives with none free is not verified now (it is taken as an
+/// ordinary client, neither exempted nor penalised) and is asked again on a
+/// later request.
+const MAX_LOOKUPS: usize = 64;
+
+/// The least time between two sweeps of a full table.
+const SWEEP_GAP: Duration = Duration::from_secs(1);
+
+/// One of the MAX_LOOKUPS lookups that may run at once, given back when the
+/// lookup is done (dropped).
+struct LookupSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl LookupSlot {
+    fn take(running: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        running
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_LOOKUPS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(running)))
+    }
+}
+
+impl Drop for LookupSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// What is known about a client that claims to be a crawler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrawlerVerdict {
@@ -264,6 +295,10 @@ pub struct CrawlerVerifier {
     /// Set when no async runtime is available (unit tests, startup probes), in
     /// which case verification runs inline instead of being spawned.
     inline: bool,
+    /// Lookups running now (MAX_LOOKUPS)
+    lookups: Arc<std::sync::atomic::AtomicUsize>,
+    /// When the table was last swept (SWEEP_GAP)
+    swept: Arc<parking_lot::Mutex<Option<Instant>>>,
 }
 
 impl Default for CrawlerVerifier {
@@ -278,6 +313,8 @@ impl CrawlerVerifier {
             cache: Arc::new(DashMap::new()),
             ranges: Arc::new(ArcSwap::from_pointee(PublishedRanges::new())),
             inline: false,
+            lookups: Arc::default(),
+            swept: Arc::default(),
         }
     }
 
@@ -306,6 +343,8 @@ impl CrawlerVerifier {
             cache: Arc::new(DashMap::new()),
             ranges: Arc::new(ArcSwap::from_pointee(PublishedRanges::new())),
             inline: true,
+            lookups: Arc::default(),
+            swept: Arc::default(),
         }
     }
 
@@ -343,6 +382,16 @@ impl CrawlerVerifier {
             }
         }
 
+        // Room for one more address, and a lookup free to verify it: without
+        // both the claim is not verified now, and the request is an ordinary
+        // client's (MAX_ENTRIES, MAX_LOOKUPS)
+        if !self.room_for_another() {
+            return CrawlerVerdict::NotClaimed;
+        }
+        let Some(lookup) = LookupSlot::take(&self.lookups) else {
+            return CrawlerVerdict::NotClaimed;
+        };
+
         // Claim the slot before spawning so a burst from one address schedules
         // exactly one lookup rather than one per request.
         use dashmap::mapref::entry::Entry;
@@ -366,8 +415,6 @@ impl CrawlerVerifier {
             }
         }
 
-        self.prune_if_needed();
-
         let cache = Arc::clone(&self.cache);
         let suffixes = spec.dns_suffixes;
 
@@ -381,6 +428,8 @@ impl CrawlerVerifier {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
+                    // Held until the verdict is in: a lookup counts while it runs
+                    let _lookup = lookup;
                     let verdict =
                         match tokio::task::spawn_blocking(move || verify_reverse_dns(ip, suffixes))
                             .await
@@ -413,8 +462,7 @@ impl CrawlerVerifier {
         let current = self.cache.get(&ip).map(|e| *e);
         let fresh = current
             .is_some_and(|e| e.verdict == verdict && e.expires.is_some_and(|d| d > Instant::now()));
-        if !fresh {
-            self.prune_if_needed();
+        if !fresh && (current.is_some() || self.room_for_another()) {
             self.cache.insert(ip, finished_entry(verdict));
         }
     }
@@ -456,6 +504,24 @@ impl CrawlerVerifier {
             Some(deadline) if deadline > Instant::now() => Some(entry.verdict),
             Some(_) => None,
         }
+    }
+
+    /// Whether the table can take another address: under its cap, or under
+    /// it again once swept, at most once a SWEEP_GAP. A table still full of
+    /// live entries takes no more until some expire.
+    fn room_for_another(&self) -> bool {
+        if self.cache.len() < MAX_ENTRIES {
+            return true;
+        }
+        {
+            let mut swept = self.swept.lock();
+            if swept.is_some_and(|at| at.elapsed() < SWEEP_GAP) {
+                return false;
+            }
+            *swept = Some(Instant::now());
+        }
+        self.prune_if_needed();
+        self.cache.len() < MAX_ENTRIES
     }
 
     /// Drop expired entries once the map grows past its cap.
@@ -752,6 +818,34 @@ fn verify_reverse_dns(ip: IpAddr, allowed_suffixes: &[&str]) -> CrawlerVerdict {
 
 #[cfg(test)]
 mod tests {
+    /// With every lookup busy, or the table full of live verdicts, a new
+    /// address that claims a crawler is an ordinary client: no lookup is
+    /// scheduled and nothing is added
+    #[test]
+    fn a_claim_with_no_room_to_verify_it_is_an_ordinary_client() {
+        let ua = Some("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)");
+        let busy = CrawlerVerifier::new();
+        busy.lookups
+            .store(MAX_LOOKUPS, std::sync::atomic::Ordering::SeqCst);
+        let ip: IpAddr = "2001:db8::77".parse().unwrap();
+        assert_eq!(busy.classify(ip, ua), CrawlerVerdict::NotClaimed);
+        assert!(busy.cache.is_empty(), "nothing pending without a lookup");
+
+        let full = CrawlerVerifier::new();
+        for n in 0..MAX_ENTRIES {
+            let addr = IpAddr::V6(std::net::Ipv6Addr::from(
+                0x2001_0db8_0001_u128 << 80 | n as u128,
+            ));
+            full.cache
+                .insert(addr, finished_entry(CrawlerVerdict::Rejected));
+        }
+        assert_eq!(full.classify(ip, ua), CrawlerVerdict::NotClaimed);
+        assert_eq!(full.cache.len(), MAX_ENTRIES, "no more than the cap");
+        // A known address is still answered from the table
+        let known = IpAddr::V6(std::net::Ipv6Addr::from(0x2001_0db8_0001_u128 << 80));
+        assert_eq!(full.classify(known, ua), CrawlerVerdict::Rejected);
+    }
+
     #[test]
     fn user_agent_matching_is_case_insensitive_without_allocating() {
         // The lowercase path this replaced used `to_ascii_lowercase()` on every
