@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.26.2](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.26.1...v0.26.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **routing:** the path routed, limited and judged is the name the origin serves; forwarding fields a client claims stay with the client ([48be282](https://github.com/PQCrypta/pqcrypta-proxy/commit/48be282b5281dd27605f006e99e14f710f374ba7))
+
 ## [0.26.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.26.0...v0.26.1) (2026-11-29)
 
 
