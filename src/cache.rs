@@ -690,6 +690,20 @@ impl ResponseCache {
             return;
         }
 
+        // A 304 answers one client's validator; it is not a representation
+        // (RFC 9111 section 4.3.4: it updates a stored response, it is never
+        // stored as one). The key carries no request validators, so a 304
+        // kept under it is served to a request that holds nothing to reuse.
+        // Nor are informational answers ever final responses to store.
+        if status == 304 || status < 200 {
+            trace!(
+                "Not caching {}: status {} is no representation",
+                key,
+                status
+            );
+            return;
+        }
+
         if body.len() > self.config.max_body_size_bytes {
             trace!("Not caching {}: body {} > limit", key, body.len());
             return;
@@ -1684,6 +1698,22 @@ mod freshness_tests {
             Bytes::from_static(b"body"),
         );
         c.stats().0 > 0
+    }
+
+    /// A 304, however long the origin says to keep it, is not stored: the
+    /// key holds no request validators, and a request without one would be
+    /// answered with no body
+    #[test]
+    fn a_304_is_never_stored() {
+        for headers in [
+            &[("cache-control", "public, max-age=31536000, immutable")][..],
+            &[("cache-control", "s-maxage=300")][..],
+            &[][..],
+        ] {
+            assert!(!stored(headers, 304, false), "{headers:?}");
+        }
+        assert!(!stored(&[("cache-control", "max-age=60")], 103, false));
+        assert!(stored(&[("cache-control", "max-age=60")], 200, false));
     }
 
     #[test]
