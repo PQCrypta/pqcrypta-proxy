@@ -4538,6 +4538,22 @@ fn is_finished_write(kind: &notify::EventKind) -> bool {
     )
 }
 
+/// Whether a watched file's event changed who may read it: its owner or its
+/// mode. A reload that could not read the config file is tried again on one.
+/// install(1) closes the file it writes before it sets the file's owner and
+/// mode, so the reload that close sets off finds a file only root may open;
+/// the owner and mode that follow are the file becoming readable, and nothing
+/// else would read it again until the next write.
+fn is_access_change(kind: &notify::EventKind) -> bool {
+    use notify::event::{MetadataKind, ModifyKind};
+    matches!(
+        kind,
+        notify::EventKind::Modify(ModifyKind::Metadata(
+            MetadataKind::Ownership | MetadataKind::Permissions | MetadataKind::Any
+        ))
+    )
+}
+
 /// The directory of the CRS entry `config` runs, canonical, when the WAF and
 /// its CRS layer are on and it exists.
 fn crs_watch_dir(config: &ProxyConfig) -> Option<PathBuf> {
@@ -4662,10 +4678,15 @@ impl ConfigManager {
         let ev_cert = cert_file.clone();
         let ev_key = key_file.clone();
 
+        // Whether the last reload this watcher tried failed: an owner or mode
+        // change on the file then tries it again (is_access_change)
+        let mut reload_failed = false;
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             match res {
                 Ok(event) => {
-                    if !is_finished_write(&event.kind) {
+                    let finished = is_finished_write(&event.kind);
+                    let retry = reload_failed && is_access_change(&event.kind);
+                    if !finished && !retry {
                         return;
                     }
                     // A directory watch also reports siblings — editor swap files,
@@ -4675,13 +4696,18 @@ impl ConfigManager {
                     let hit_config = event.paths.iter().any(|p| {
                         p == &ev_config || crs_dir.as_deref().is_some_and(|d| is_crs_file(d, p))
                     });
-                    let hit_tls = event.paths.iter().any(|p| p == &ev_cert || p == &ev_key);
+                    let hit_tls =
+                        finished && event.paths.iter().any(|p| p == &ev_cert || p == &ev_key);
 
                     if hit_config {
+                        if retry {
+                            info!("Config file's owner or mode changed after a failed reload: reloading");
+                        }
                         debug!("Config file change detected: {:?}", event);
                         let current_overrides = overrides.read().clone();
                         match Self::load_effective(&config_path, &current_overrides) {
                             Ok(new_config) => {
+                                reload_failed = false;
                                 let new_config = Arc::new(new_config);
                                 info!("Configuration hot-reloaded");
                                 // Unbounded: this thread never waits on a reload
@@ -4689,6 +4715,7 @@ impl ConfigManager {
                                     reload_tx.send(ConfigReloadEvent::ConfigReloaded(new_config));
                             }
                             Err(e) => {
+                                reload_failed = true;
                                 error!("Failed to hot-reload configuration: {}", e);
                                 let _ =
                                     reload_tx.send(ConfigReloadEvent::ReloadFailed(e.to_string()));
@@ -6262,6 +6289,99 @@ mod tests {
         assert!(!super::is_finished_write(&EventKind::Modify(
             ModifyKind::Name(RenameMode::From)
         )));
+    }
+
+    #[test]
+    fn only_an_owner_or_mode_change_is_an_access_change() {
+        use notify::event::{AccessKind, AccessMode, DataChange, MetadataKind, ModifyKind};
+        use notify::EventKind;
+        for kind in [
+            MetadataKind::Ownership,
+            MetadataKind::Permissions,
+            MetadataKind::Any,
+        ] {
+            assert!(super::is_access_change(&EventKind::Modify(
+                ModifyKind::Metadata(kind)
+            )));
+        }
+        // Times and the file's contents say nothing about who may read it
+        assert!(!super::is_access_change(&EventKind::Modify(
+            ModifyKind::Metadata(MetadataKind::WriteTime)
+        )));
+        assert!(!super::is_access_change(&EventKind::Modify(
+            ModifyKind::Data(DataChange::Any)
+        )));
+        assert!(!super::is_access_change(&EventKind::Access(
+            AccessKind::Close(AccessMode::Write)
+        )));
+    }
+
+    /// install(1)'s order: the file put in place while nobody may read it,
+    /// then given its mode. The reload its arrival sets off fails; the mode
+    /// change reloads it. Put in place by a rename, the event every platform
+    /// reports (macOS reports no close after write; on Linux install(1)'s own
+    /// close is reported the same way). Root reads any file, so as root the
+    /// first reload succeeds and there is nothing to retry: the case is only
+    /// reachable unprivileged, as CI runs.
+    #[tokio::test]
+    async fn a_reload_that_could_not_read_the_file_is_retried_when_it_becomes_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pqcrypta-reread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("proxy.toml");
+        std::fs::write(&file, "[waf]\nenabled = false\n").unwrap();
+        let (manager, mut events) = ConfigManager::new(&file).await.expect("config loads");
+        manager.start_watching().expect("watching");
+
+        let staged = dir.join(".proxy.toml.new");
+        std::fs::write(&staged, "[waf]\nenabled = true\n").unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o200)).unwrap();
+        std::fs::rename(&staged, &file).unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .expect("the file renamed into place reloads");
+        assert!(
+            matches!(first, Some(ConfigReloadEvent::ReloadFailed(_))),
+            "a file nobody may read does not load"
+        );
+        // A rename is reported more than once (inotify: the target moved to,
+        // then the pair of paths): each fails the same way. Let them all land
+        // before the mode changes, so the reload that follows is the retry's.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                matches!(event, ConfigReloadEvent::ReloadFailed(_)),
+                "every reload of the unreadable file fails"
+            );
+        }
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .expect("the mode change after a failed reload reloads");
+        match second {
+            Some(ConfigReloadEvent::ConfigReloaded(config)) => assert!(config.waf.enabled),
+            other => panic!("expected the file to load once readable, got {other:?}"),
+        }
+
+        // With nothing failed, a mode change is not a reload. Asserted where
+        // inotify reports it alone: FSEvents may carry an item's earlier flags
+        // (renamed) with a later change, which reads as a finished write
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let quiet =
+                tokio::time::timeout(std::time::Duration::from_secs(2), events.recv()).await;
+            assert!(
+                quiet.is_err(),
+                "a mode change with no failed reload reloads nothing"
+            );
+        }
+        manager.stop_watching();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
