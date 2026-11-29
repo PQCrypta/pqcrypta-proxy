@@ -2,6 +2,7 @@
 //! trace-context extraction, Alt-Svc advertisement, security headers, and
 //! advanced multi-dimensional rate limiting.
 
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -228,12 +229,18 @@ pub(crate) struct ResponseHeaderSet {
     addin_csp: Option<HeaderValue>,
     addin_hosts: Vec<String>,
     addin_path_prefix: String,
+    /// The listener's path rules: the add-in surface is judged on the name
+    /// the origin serves, as routing is
+    canon: crate::path_canon::PathCanon,
     /// Server-Timing `desc`, or `None` when Server-Timing is off.
     server_timing: Option<String>,
 }
 
 impl ResponseHeaderSet {
-    pub(crate) fn from_config(config: &crate::config::HeadersConfig) -> Self {
+    pub(crate) fn from_config(
+        config: &crate::config::HeadersConfig,
+        canon: crate::path_canon::PathCanon,
+    ) -> Self {
         fn value(name: &str, raw: &str) -> Option<HeaderValue> {
             if raw.is_empty() {
                 return None;
@@ -353,6 +360,7 @@ impl ResponseHeaderSet {
             addin_csp,
             addin_hosts: config.addin_hosts.clone(),
             addin_path_prefix: config.addin_path_prefix.clone(),
+            canon,
             server_timing: config
                 .server_timing_enabled
                 .then(|| config.server_timing_desc.replace('"', "'")),
@@ -376,9 +384,24 @@ impl ResponseHeaderSet {
     }
 
     /// Whether a request for `host` and `path` is on the Outlook add-in
-    /// surface (see `apply`).
+    /// surface (see `apply`): the path in its canonical form, as the route
+    /// and the origin see it, at or under the prefix, a whole segment (a
+    /// prefix `/addin` covers `/addin` and `/addin/x`, not `/addin-other`).
     pub(crate) fn is_addin(&self, host: Option<&str>, path: &str) -> bool {
-        if self.addin_csp.is_none() || !path.starts_with(&self.addin_path_prefix) {
+        if self.addin_csp.is_none() {
+            return false;
+        }
+        let path = crate::path_canon::canonical_path(path, self.canon);
+        let prefix = if self.canon.lowercase {
+            Cow::Owned(self.addin_path_prefix.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(self.addin_path_prefix.as_str())
+        };
+        let prefix = prefix.trim_end_matches('/');
+        let within = path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        if !within {
             return false;
         }
         let host = crate::config::host_without_port(host.unwrap_or(""));
@@ -606,6 +629,9 @@ pub(super) struct RateLimitLayer {
     pub(super) alt_svc: Option<HeaderValue>,
     /// `security.refusal_cors_origins`.
     pub(super) refusal_cors_origins: Arc<[String]>,
+    /// The listener's path rules: a path-keyed limit counts the name the
+    /// origin serves, so `//api/login` and `/./api/login` are `/api/login`
+    pub(super) canon: crate::path_canon::PathCanon,
 }
 
 pub(super) async fn advanced_rate_limit_middleware(
@@ -625,7 +651,8 @@ pub(super) async fn advanced_rate_limit_middleware(
     }
     let method = request.method().as_str().to_string();
     let protocol_str = crate::access_logger::protocol_name(request.version());
-    let path = request.uri().path().to_ascii_lowercase();
+    let path =
+        crate::path_canon::canonical_path(request.uri().path(), layer.canon).to_ascii_lowercase();
 
     // Error responses carry this listener's own Alt-Svc. This was a literal
     // naming ports 443, 4433 and 4434, whatever the node actually serves.
@@ -919,9 +946,46 @@ mod alt_svc_tcp_tests {
     }
 
     #[test]
+    fn the_addin_surface_is_the_canonical_path_a_whole_segment_under_the_prefix() {
+        let h = crate::config::HeadersConfig {
+            addin_hosts: vec!["outlook.example".into()],
+            addin_path_prefix: "/addin".into(),
+            addin_csp: "frame-ancestors https://outlook.office.com".into(),
+            ..Default::default()
+        };
+        let set = super::ResponseHeaderSet::from_config(
+            &h,
+            crate::path_canon::PathCanon::from(&crate::config::ServerConfig::default()),
+        );
+        let host = Some("outlook.example");
+        for on in [
+            "/addin",
+            "/addin/",
+            "/addin/taskpane.html",
+            "//addin/x",
+            "/%61ddin/x",
+        ] {
+            assert!(set.is_addin(host, on), "{on} is on the add-in surface");
+        }
+        for off in [
+            "/addin-other",
+            "/addinx/",
+            "/addin/../account",
+            "/x/addin/",
+            "/",
+        ] {
+            assert!(!set.is_addin(host, off), "{off} is not");
+        }
+        assert!(!set.is_addin(Some("other.example"), "/addin/"));
+    }
+
+    #[test]
     fn empty_header_values_are_omitted_not_sent_empty() {
         let mut h = crate::config::HeadersConfig::default();
-        let full = super::ResponseHeaderSet::from_config(&h);
+        let full = super::ResponseHeaderSet::from_config(
+            &h,
+            crate::path_canon::PathCanon::from(&crate::config::ServerConfig::default()),
+        );
         assert!(!full.is_empty());
         h.hsts.clear();
         h.x_frame_options.clear();
@@ -939,6 +1003,10 @@ mod alt_svc_tcp_tests {
         h.content_security_policy.clear();
         h.addin_csp.clear();
         h.server_timing_enabled = false;
-        assert!(super::ResponseHeaderSet::from_config(&h).is_empty());
+        assert!(super::ResponseHeaderSet::from_config(
+            &h,
+            crate::path_canon::PathCanon::from(&crate::config::ServerConfig::default())
+        )
+        .is_empty());
     }
 }

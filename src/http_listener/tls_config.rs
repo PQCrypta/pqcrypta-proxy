@@ -122,9 +122,15 @@ fn handshake_timed_out() -> std::io::Error {
 async fn early_data_accepted(
     stream: &tokio::net::TcpStream,
     replay: &crate::tls_acceptor::ZeroRttReplayGuard,
+    deadline: tokio::time::Instant,
 ) -> std::io::Result<bool> {
-    let mut hello = vec![0u8; 4096];
-    let n = stream.peek(&mut hello).await?;
+    // The whole record (a TLS record is at most 16 KiB): one peek returns
+    // what has arrived, and the guard declines a hello it cannot see whole
+    let mut hello = vec![0u8; 5 + 16_384];
+    let n = match super::peek_client_hello(stream, &mut hello, deadline).await {
+        Some(read) => read?,
+        None => 0,
+    };
     Ok(replay.accepts_early_data(&hello[..n]))
 }
 
@@ -150,11 +156,14 @@ where
         Box::pin(async move {
             let (stream, service) = inner.await?;
             let tls = tokio::time::timeout(timeout, async {
-                let config = if early_data_accepted(&stream, &replay).await? {
-                    config
-                } else {
-                    crate::tls_acceptor::without_early_data(&config)
-                };
+                let config =
+                    if early_data_accepted(&stream, &replay, tokio::time::Instant::now() + timeout)
+                        .await?
+                    {
+                        config
+                    } else {
+                        crate::tls_acceptor::without_early_data(&config)
+                    };
                 crate::early_data::EarlyRustls::accept(config, stream, timeout).await
             })
             .await
@@ -221,7 +230,9 @@ where
             let mut ssl =
                 openssl::ssl::Ssl::new(acceptor.context()).map_err(std::io::Error::other)?;
             let tls = tokio::time::timeout(timeout, async {
-                if !early_data_accepted(&stream, &replay).await? {
+                if !early_data_accepted(&stream, &replay, tokio::time::Instant::now() + timeout)
+                    .await?
+                {
                     // This connection's early data is declined: OpenSSL
                     // skips it and completes the handshake
                     ssl.set_max_early_data(0).map_err(std::io::Error::other)?;

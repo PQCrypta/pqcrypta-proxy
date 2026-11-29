@@ -1077,6 +1077,7 @@ fn build_listener_app(
         metrics,
         alt_svc: alt_svc_value.clone(),
         refusal_cors_origins: config.security.refusal_cors_origins.clone().into(),
+        canon: crate::path_canon::PathCanon::from(&config.server),
     };
     if config.advanced_rate_limiting.enabled {
         info!(
@@ -1090,7 +1091,10 @@ fn build_listener_app(
         config: config.clone(),
         port,
         alt_svc_value,
-        response_headers: Arc::new(layers::ResponseHeaderSet::from_config(&config.headers)),
+        response_headers: Arc::new(layers::ResponseHeaderSet::from_config(
+            &config.headers,
+            crate::path_canon::PathCanon::from(&config.server),
+        )),
         server_header_value: server_header_value(&config),
         webtransport_port_value: HeaderValue::from_str(&port.to_string())
             .unwrap_or_else(|_| HeaderValue::from_static("443")),
@@ -2566,7 +2570,7 @@ pub(crate) fn client_hello_needs(buf: &[u8], n: usize) -> usize {
 /// it says readable, where this used to peek again every 2 ms (500 wake-ups a
 /// second for each connection whose ClientHello trickled in). The mark is put
 /// back to 1 before the TLS stack reads.
-async fn peek_client_hello(
+pub(crate) async fn peek_client_hello(
     stream: &TcpStream,
     buf: &mut [u8],
     deadline: tokio::time::Instant,
@@ -2614,12 +2618,16 @@ async fn wait_for_record(
     need: usize,
     deadline: tokio::time::Instant,
 ) -> Option<std::io::Result<()>> {
-    crate::recv_low_water::set(stream, need).ok()?;
     // Forget the readiness the queued bytes gave, so the wait below is for the
-    // kernel's next report: the record whole, or the peer gone
+    // kernel's next report: the record whole, or the peer gone. Before the
+    // mark is set, not after: Linux reports readable when the mark is set on
+    // a socket that already holds it (tcp_set_rcvlowat), and a report the
+    // reactor took between the two was cleared here, leaving the wait for
+    // one that never came while the rest of the record sat queued
     let _ = stream.try_io(tokio::io::Interest::READABLE, || {
         Err::<(), _>(std::io::ErrorKind::WouldBlock.into())
     });
+    crate::recv_low_water::set(stream, need).ok()?;
     tokio::time::timeout_at(deadline, stream.readable())
         .await
         .ok()
@@ -3201,9 +3209,15 @@ pub(crate) fn backend_request_headers(
 /// Copy a client request's headers onto a backend request.
 ///
 /// Every field but the hop-by-hop ones (RFC 9110 §7.6.1), pseudo-headers, the
-/// proxy's internal early-data tag and the forwarding headers the proxy sets
+/// proxy's internal early-data tag, the forwarding headers the proxy sets
 /// from the connection itself -- which callers set after this, from what the
-/// connection established.
+/// connection established -- and every other field a proxy or CDN uses to
+/// tell an origin who the client is or what it asked for
+/// ([`CLIENT_CLAIMED_FORWARDING`]). This proxy is the first hop: a client's
+/// own `Forwarded: for=...;host=...`, `X-Forwarded-Host` or `True-Client-IP`
+/// is the client's say-so, and an origin that trusts the hop in front of it
+/// (Werkzeug's ProxyFix, Django's USE_X_FORWARDED_HOST, Rails, Spring) would
+/// take it as ours. A route that wants one sent sets it with `add_headers`.
 ///
 /// A repeated field is kept whole. There were three copies of this loop, for
 /// TCP, TCP shadowing and HTTP/3, and all three used `insert`, which keeps only
@@ -3213,6 +3227,22 @@ pub(crate) fn backend_request_headers(
 /// since the next hop may be HTTP/1.1 and a server that merges repeated
 /// fields with `", "` would misparse them. A request dispatched as early data
 /// carries `Early-Data: 1` (RFC 8470 §5.1), decided from the internal tag.
+pub(crate) const CLIENT_CLAIMED_FORWARDING: [&str; 13] = [
+    "forwarded",
+    "x-forwarded-host",
+    "x-forwarded-server",
+    "x-forwarded-prefix",
+    "x-forwarded-path",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-original-host",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "fastly-client-ip",
+];
+
 pub(crate) fn copy_forwardable_headers(src: &http::HeaderMap, dst: &mut http::HeaderMap) {
     let mut cookie: Option<Vec<u8>> = None;
     for (name, value) in src {
@@ -3235,6 +3265,7 @@ pub(crate) fn copy_forwardable_headers(src: &http::HeaderMap, dst: &mut http::He
                     | "x-forwarded-port"
                     | "x-real-ip"
             )
+            || CLIENT_CLAIMED_FORWARDING.contains(&n)
         {
             continue;
         }
@@ -3546,20 +3577,39 @@ async fn proxy_handler(
                 .route_limits
                 .contains_key(route_name.as_str())
             {
+                // The connection's fingerprints, as the outer limiter has them:
+                // a route keyed on ja3 or ja4 (`key_override`) counted by IP
+                // without them
+                let fingerprint = |name: &str| {
+                    headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from)
+                };
                 let route_ctx = build_context_from_request(
                     client_addr.ip(),
                     &headers,
                     &path,
                     method.as_str(),
-                    None,
-                    None,
+                    fingerprint("x-ja3-hash"),
+                    fingerprint("x-ja4-hash"),
                     Some(route_name.clone()),
                 );
+                let verdict = state.rate_limiter.check(&route_ctx).await;
+                if let RateLimitResult::Blocked { reason } = &verdict {
+                    warn!(
+                        "route {:?} refused {}: {}",
+                        route_name,
+                        client_addr.ip(),
+                        reason
+                    );
+                    return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+                }
                 if let RateLimitResult::Limited {
                     retry_after_ms,
                     limit,
                     ..
-                } = state.rate_limiter.check(&route_ctx).await
+                } = verdict
                 {
                     let mut resp = (
                         StatusCode::TOO_MANY_REQUESTS,
@@ -5034,6 +5084,18 @@ mod forwarding_tests {
     }
 
     #[test]
+    fn what_a_client_claims_about_the_forwarding_is_not_forwarded() {
+        let mut pairs: Vec<(&'static str, &'static str)> = super::CLIENT_CLAIMED_FORWARDING
+            .iter()
+            .map(|n| (*n, "6.6.6.6"))
+            .collect();
+        pairs.push(("forwarded", "for=127.0.0.1;host=evil.example;proto=https"));
+        pairs.push(("user-agent", "t"));
+        let h = copied(&pairs);
+        assert_eq!(h.len(), 1, "only user-agent survives: {h:?}");
+    }
+
+    #[test]
     fn a_request_dispatched_as_early_data_carries_early_data_1() {
         let h = copied(&[("x-tls-early-data", "1"), ("accept", "*/*")]);
         assert_eq!(h.get("early-data").unwrap(), "1");
@@ -5637,11 +5699,11 @@ mod signed_body_tests {
 
     /// What the recording backend saw: one entry per connection, the bytes it
     /// sent (head and body)
-    type Seen = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+    pub(super) type Seen = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
 
     /// An HTTP/1.1 backend that counts the connections it accepts and keeps
     /// each request's bytes, then answers 200
-    async fn recording_backend() -> (SocketAddr, Arc<AtomicUsize>, Seen) {
+    pub(super) async fn recording_backend() -> (SocketAddr, Arc<AtomicUsize>, Seen) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -5816,6 +5878,108 @@ mod signed_body_tests {
         assert!(
             seen.iter().all(|request| request.ends_with(sent)),
             "the body whole"
+        );
+    }
+}
+
+#[cfg(test)]
+mod canonical_route_tests {
+    use super::signed_body_tests::recording_backend;
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// An mTLS route at /admin and a site at /, both to `backend`, listed as
+    /// a configuration lists them (the first of equal priority wins)
+    fn app(
+        backend: SocketAddr,
+    ) -> impl tower::Service<
+        Request<Body>,
+        Response = Response,
+        Error = Infallible,
+        Future = impl Future<Output = Result<Response, Infallible>> + Send + 'static,
+    > + Clone {
+        let mut config = ProxyConfig::default();
+        config.security.geoip_db_path = None;
+        config.security.geoip_asn_db_path = None;
+        config.fingerprint.fingerprint_db_path = None;
+        config.backends.insert(
+            "recorder".into(),
+            toml::from_str(&format!(
+                "name = \"recorder\"\ntype = \"http1\"\naddress = \"{backend}\""
+            ))
+            .unwrap(),
+        );
+        config.routes = vec![
+            toml::from_str(
+                "name = \"admin\"\npath_prefix = \"/admin\"\nbackend = \"recorder\"\n\
+                 [security]\nmtls_required = true",
+            )
+            .unwrap(),
+            toml::from_str("name = \"site\"\npath_prefix = \"/\"\nbackend = \"recorder\"").unwrap(),
+        ];
+        let config = Arc::new(config);
+        let parts = AppParts {
+            port: 443,
+            metrics: Arc::new(MetricsRegistry::new()),
+            load_balancer: Arc::new(LoadBalancer::new(Arc::new(config.load_balancer.clone()))),
+            security_state: SecurityState::new(&config),
+            rate_limiter: Arc::new(AdvancedRateLimiter::new(
+                config.advanced_rate_limiting.clone(),
+            )),
+            fingerprint_extractor: Arc::new(FingerprintExtractor::new()),
+        };
+        build_listener_app(&config, &parts)
+    }
+
+    fn get(path: &str, client_cert: bool) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .version(http::Version::HTTP_2)
+            .header(header::HOST, "localhost");
+        if client_cert {
+            // What the accept loop sets for a handshake that presented one
+            request = request.header("x-client-cert", "1");
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40_000))));
+        request
+    }
+
+    /// Every spelling of a guarded path is the guarded path: percent-encoded
+    /// unreserved characters (RFC 3986 section 6.2.2.2) choose the route the
+    /// origin serves, and the origin is sent that name
+    #[tokio::test]
+    async fn an_encoded_spelling_of_a_guarded_path_meets_its_guard() {
+        use tower::ServiceExt;
+        let (backend, connections, seen) = recording_backend().await;
+        for spelling in [
+            "/admin/",
+            "/%61dmin/",
+            "/%61%64%6D%69%6E/x",
+            "//%61dmin/./x",
+        ] {
+            let answer = app(backend).oneshot(get(spelling, false)).await.unwrap();
+            assert_eq!(
+                answer.status(),
+                StatusCode::UNAUTHORIZED,
+                "{spelling} without a client certificate"
+            );
+        }
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            0,
+            "nothing reached the origin"
+        );
+
+        let answer = app(backend).oneshot(get("/%61dmin/x", true)).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        let sent = seen.lock().unwrap().concat();
+        assert!(
+            String::from_utf8_lossy(&sent).starts_with("GET /admin/x "),
+            "the origin is sent the canonical name"
         );
     }
 }
