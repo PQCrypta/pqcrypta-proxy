@@ -433,6 +433,7 @@ All responses automatically include these security headers. The `Server` header 
 | `min_security_level` | u8 | `3` | Minimum NIST security level (1-5) |
 | `additional_kems` | array[string] | `["SecP256r1MLKEM768", "SecP384r1MLKEM1024"]` | Additional KEMs to enable |
 | `experimental_groups` | array[string] | `[]` | Provider groups with no IANA codepoint (OQS: `frodo976shake`, `p384_frodo976shake`, ...), offered over TCP and QUIC after standard ML-KEM and before the classical fallback; hybrids only under `require_hybrid`, on both |
+| `offer_every_group` | bool | `false` | Offer every TLS 1.3 group the loaded OpenSSL providers state in their `TLS-GROUP` capability, on TCP and QUIC: each IANA ML-KEM group of every level from `min_security_level`, every other provider KEM and its hybrids (`experimental_groups` lead that tuple), and every classical group (X448, P-521, brainpool TLS 1.3, RFC 7919 FFDHE, curveSM2 after P-384, P-256, X25519), in the same tuples of comparable strength; `require_hybrid` and `fallback_to_classical` apply as to the configured offer. Requires the `pqc` feature |
 | `enable_signatures` | bool | `true` | Serve ML-DSA-87 (FIPS 204) certificate keys with the PQDSA signer (scheme 0x0906); false refuses such keys, so a host configured with one stops serving rather than falling back. Needs the `pqc-signatures` build feature |
 | `downgrade_action` | string | `"log"` | What a connection whose key exchange is classical gets while `enabled` is true: `"allow"` (served), `"log"` (served, recorded in the audit log), `"block"` (refused in its own protocol's terms: every HTTP request on it answered 421, a WebTransport over QUIC session closed with code 421, every DNS over QUIC query answered REFUSED with Extended DNS Error 18, Prohibited, a MOQT session closed UNAUTHORIZED). Any other value is refused at load |
 | `log_downgrades` | bool | `true` | Record classical handshakes in the audit log under `"log"` and `"block"`, once per address in 10 minutes |
@@ -457,7 +458,11 @@ All responses automatically include these security headers. The `Server` header 
 
 QUIC is served by rustls under every value: it is the proxy's only QUIC TLS stack.
 Both libraries offer every ML-KEM group above and `experimental_groups` (rustls
-runs a loaded OpenSSL provider's KEM through `provider_kx`).
+runs a loaded OpenSSL provider's KEM through `provider_kx`), and under
+`offer_every_group` every group the providers carry: rustls runs the
+key-agreement groups it does not implement (X448, P-521, brainpool TLS 1.3,
+FFDHE, curveSM2) through the same providers' `EVP_PKEY` derivation, with
+OpenSSL's encodings.
 
 | Provider | TCP served by | ECH over TCP | When to choose it |
 |----------|---------------|--------------|-------------------|

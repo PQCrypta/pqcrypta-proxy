@@ -2009,6 +2009,103 @@ mod server_policy_tests {
         }
     }
 
+    /// Under `offer_every_group` the rustls listeners offer every TLS 1.3
+    /// group the providers state, each once, in exactly the tuples of the
+    /// plan the OpenSSL listener's groups string is written from.
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn every_group_is_offered_in_the_plans_tuples() {
+        let pqc = PqcConfig {
+            offer_every_group: true,
+            min_security_level: 1,
+            ..PqcConfig::default()
+        };
+        let planned: Vec<Vec<u16>> = crate::pqc_tls::every_group_tuples(&pqc)
+            .iter()
+            .map(|tuple| tuple.iter().map(|g| g.id).collect())
+            .collect();
+        let provider = server_provider(true, &pqc);
+        let tuples: Vec<Vec<u16>> = group_tuples(&provider)
+            .iter()
+            .map(|tuple| tuple.iter().map(|g| u16::from(*g)).collect())
+            .collect();
+        assert_eq!(tuples, planned, "QUIC's tuples are the plan's");
+        let mut stated: Vec<u16> = crate::provider_kx::provider_groups()
+            .iter()
+            .filter(|g| g.tls13)
+            .map(|g| g.id)
+            .collect();
+        stated.sort_unstable();
+        stated.dedup();
+        let mut offered = planned.concat();
+        offered.sort_unstable();
+        assert_eq!(offered, stated, "every group the providers state, once");
+    }
+
+    /// An OpenSSL client offering one group, its key share in it, completes a
+    /// handshake with a rustls listener in every group of the plan: the
+    /// groups rustls does not implement run through the providers with
+    /// OpenSSL's own encodings (a finite-field share padded to the prime,
+    /// curveSM2's point), so a client meets the same groups over QUIC as
+    /// over the OpenSSL listener.
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn an_openssl_client_completes_a_handshake_in_every_offered_group() {
+        use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+        use std::time::Duration;
+        let pqc = PqcConfig {
+            offer_every_group: true,
+            min_security_level: 1,
+            ..PqcConfig::default()
+        };
+        let policy = ServerTlsPolicy::from_config(&tls("1.3"), &pqc, true, ClientAuth::None)
+            .expect("a policy");
+        let (cert, key) = self_signed_pair().expect("a certificate");
+        let mut server = policy
+            .builder()
+            .expect("a builder")
+            .with_single_cert(vec![cert], key)
+            .expect("a configuration");
+        policy.apply_group_tuples(&mut server);
+        let server = Arc::new(server);
+        let mut failed = Vec::new();
+        for group in crate::pqc_tls::every_group_tuples(&pqc).concat() {
+            let (client_end, mut server_end) =
+                std::os::unix::net::UnixStream::pair().expect("a socket pair");
+            for end in [&client_end, &server_end] {
+                end.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            }
+            let config = server.clone();
+            let accepted = std::thread::spawn(move || -> Option<u16> {
+                let mut conn = rustls::ServerConnection::new(config).ok()?;
+                while conn.is_handshaking() {
+                    conn.complete_io(&mut server_end).ok()?;
+                }
+                conn.negotiated_key_exchange_group()
+                    .map(|g| u16::from(g.name()))
+            });
+            let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+            connector.set_verify(SslVerifyMode::NONE);
+            connector
+                .set_groups_list(&group.name)
+                .unwrap_or_else(|e| panic!("OpenSSL takes {}: {e}", group.name));
+            let connected = connector
+                .build()
+                .configure()
+                .unwrap()
+                .verify_hostname(false)
+                .connect(VERIFY_SNI, client_end);
+            let negotiated = accepted.join().expect("the server thread");
+            if connected.is_err() || negotiated != Some(group.id) {
+                failed.push(format!(
+                    "{} (0x{:04x}): {negotiated:?}",
+                    group.name, group.id
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "no handshake in {failed:?}");
+    }
+
     fn groups(pqc: &PqcConfig) -> Vec<NamedGroup> {
         server_provider(true, pqc)
             .kx_groups
@@ -2807,6 +2904,26 @@ pub fn server_provider(post_quantum: bool, pqc: &PqcConfig) -> CryptoProvider {
     };
     let keep_classical = !post_quantum || (pqc.fallback_to_classical && !pqc.require_hybrid);
 
+    // Every group the providers carry, in the order the OpenSSL listener
+    // offers them (one plan, `crate::pqc_tls::every_group_tuples`): rustls's
+    // own implementation where it has one, the provider's through
+    // `provider_kx` where it does not
+    #[cfg(feature = "pqc")]
+    if post_quantum && pqc.offer_every_group {
+        provider.kx_groups = crate::pqc_tls::every_group_tuples(pqc)
+            .into_iter()
+            .flatten()
+            .filter_map(|g| {
+                rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
+                    .iter()
+                    .copied()
+                    .find(|native| u16::from(native.name()) == g.id)
+                    .or_else(|| crate::provider_kx::group(&g.name))
+            })
+            .collect();
+        return provider;
+    }
+
     let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> =
         rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
             .iter()
@@ -2850,9 +2967,9 @@ pub fn server_provider(post_quantum: bool, pqc: &PqcConfig) -> CryptoProvider {
 
 /// A negotiated group as a handshake's facts name it.
 ///
-/// A provider's key-encapsulation group by the provider's name
-/// (`frodo1344shake`, as the OpenSSL listener names it), where rustls has
-/// only `Unknown(id)`; any other by its rustls name.
+/// A provider's group by the provider's name (`frodo1344shake`,
+/// `brainpoolP256r1tls13`, as the OpenSSL listener names it), where rustls
+/// has only `Unknown(id)`; any other by its rustls name.
 pub fn group_name(group: rustls::NamedGroup) -> String {
     #[cfg(feature = "pqc")]
     if let Some(name) = crate::provider_kx::kem_name(group) {
@@ -2889,23 +3006,23 @@ fn is_experimental_group(group: rustls::NamedGroup) -> bool {
 /// wins, so browsers (an X25519MLKEM768 share, no ML-KEM-1024 listed) need no
 /// retry.
 pub fn group_tuples(provider: &CryptoProvider) -> Vec<Vec<rustls::NamedGroup>> {
-    let level = |g: rustls::NamedGroup| {
-        crate::pqc_tls::PqcKemAlgorithm::from_str(&format!("{g:?}"))
-            .map_or(0, |k| k.security_level())
-    };
+    // The IANA ML-KEM groups by code point, so a provider's (X25519MLKEM512,
+    // which rustls knows only as Unknown) sits in its tier as the OpenSSL
+    // listener's plan puts it
+    let standard = |g: rustls::NamedGroup| crate::pqc_tls::standard_pq_group(u16::from(g));
     let names: Vec<rustls::NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
     let mut tuples = Vec::new();
     for tier in [5u8, 3, 1] {
         let mut groups: Vec<rustls::NamedGroup> = names
             .iter()
             .copied()
-            .filter(|g| is_post_quantum_group(*g) && level(*g) == tier)
+            .filter(|g| standard(*g).is_some_and(|(level, _)| level == tier))
             .collect();
         // Hybrids first, except pure ML-KEM-1024, which leads (see
         // `PqcTlsProvider::build_groups_string`: the CNSA 2.0 TLS profile)
-        groups.sort_by_key(|g| match *g {
-            rustls::NamedGroup::MLKEM1024 => 0,
-            g if is_hybrid_group(g) => 1,
+        groups.sort_by_key(|g| match (*g, standard(*g)) {
+            (rustls::NamedGroup::MLKEM1024, _) => 0,
+            (_, Some((_, true))) => 1,
             _ => 2,
         });
         if !groups.is_empty() {
@@ -2917,7 +3034,7 @@ pub fn group_tuples(provider: &CryptoProvider) -> Vec<Vec<rustls::NamedGroup>> {
     let experimental: Vec<rustls::NamedGroup> = names
         .iter()
         .copied()
-        .filter(|g| is_experimental_group(*g))
+        .filter(|g| standard(*g).is_none() && is_experimental_group(*g))
         .collect();
     if !experimental.is_empty() {
         tuples.push(experimental);
@@ -2925,7 +3042,7 @@ pub fn group_tuples(provider: &CryptoProvider) -> Vec<Vec<rustls::NamedGroup>> {
     let classical: Vec<rustls::NamedGroup> = names
         .iter()
         .copied()
-        .filter(|g| !is_post_quantum_group(*g) && !is_experimental_group(*g))
+        .filter(|g| standard(*g).is_none() && !is_experimental_group(*g))
         .collect();
     if !classical.is_empty() {
         tuples.push(classical);

@@ -15,12 +15,18 @@
 #
 # Environment: PQCRYPTA_CONFIG (default /etc/pqcrypta/proxy-config.toml) and
 # PQCRYPTA_USER (default pqcrypta), the service's configuration and account on
-# every node.
+# every node; OPENSSL_CHANGE, the path of the libssl a binary that moves to
+# another OpenSSL loads (see below).
 #
-# On each node, in turn: the binary is copied beside the live one and run with
-# `--validate` as the service account against that node's configuration, which
-# loads it and runs the startup security checks as a real start would, so a
-# binary that would not start never replaces one that does; the live binary is
+# On each node, in turn: the binary is copied beside the live one; it must
+# load the libssl the live binary loads (as the node's loader resolves it),
+# or the one OPENSSL_CHANGE names, so a build linked against another OpenSSL
+# than the fleet runs is never installed by accident; it is run with
+# `--validate` as the service account, in the service's own environment (the
+# unit's Environment=, nothing of the deploying shell's), against that node's
+# configuration, which loads it and runs the startup security checks as a
+# real start would, so a binary that would not start never replaces one that
+# does; the live binary is
 # kept as `.prev-<UTC time>`; the new one is installed and the service
 # restarted; and the node must be active and running this binary's version
 # within 90 s, or the previous binary is put back. The first node that fails
@@ -50,12 +56,23 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 echo "Installing $VERSION from $BIN"
 
 # What runs on each node: $1 the staged binary, $2 the configuration, $3 the
-# service account, $4 the version expected, $5 the backup suffix
+# service account, $4 the version expected, $5 the backup suffix, $6 the
+# libssl a change of OpenSSL is to load (empty: none)
 read -r -d '' STEP <<'EOF' || true
 set -eu
-new=$1 config=$2 run_as=$3 want=$4 stamp=$5
+new=$1 config=$2 run_as=$3 want=$4 stamp=$5 openssl_change=$6
 live=/usr/local/bin/pqcrypta-proxy
-if ! runuser -u "$run_as" -- "$new" --config "$config" --validate >/tmp/pqcrypta-proxy-validate.log 2>&1; then
+libssl() { ldd "$1" 2>/dev/null | awk '$1 ~ /^libssl\.so/ { print $3; exit }'; }
+have=$(libssl "$live") got=$(libssl "$new")
+if [ "$got" != "$have" ] && [ "$got" != "$openssl_change" ]; then
+    echo "  $new loads ${got:-no libssl}, the live binary ${have:-no libssl}: not installed"
+    echo "  (a change of OpenSSL is deployed with OPENSSL_CHANGE=${got:-?})"
+    rm -f "$new"; exit 5
+fi
+# The unit's environment as systemd states it, in the syntax Environment= takes
+env=$(systemctl show pqcrypta-proxy -p Environment --value)
+if ! systemd-run --quiet --wait --pipe --collect -p User="$run_as" -p "Environment=$env" \
+    "$new" --config "$config" --validate >/tmp/pqcrypta-proxy-validate.log 2>&1; then
     echo "  validation failed:"; tail -5 /tmp/pqcrypta-proxy-validate.log; rm -f "$new"; exit 3
 fi
 cp -p "$live" "$live.prev-$stamp"
@@ -81,12 +98,12 @@ for node in "$@"; do
     staged=/usr/local/bin/pqcrypta-proxy.new
     if [ "$node" = local ]; then
         install -m 0755 "$BIN" "$staged"
-        bash -c "$STEP" step "$staged" "$CONFIG" "$RUN_AS" "$VERSION" "$STAMP"
+        bash -c "$STEP" step "$staged" "$CONFIG" "$RUN_AS" "$VERSION" "$STAMP" "${OPENSSL_CHANGE:-}"
     else
         scp -q "$BIN" "$node:$staged"
         # The step on the node's shell's standard input, its arguments quoted
         # for that shell
-        args=$(printf '%q ' "$staged" "$CONFIG" "$RUN_AS" "$VERSION" "$STAMP")
+        args=$(printf '%q ' "$staged" "$CONFIG" "$RUN_AS" "$VERSION" "$STAMP" "${OPENSSL_CHANGE:-}")
         remote="bash -s -- $args"
         ssh "$node" "$remote" <<<"$STEP"
     fi

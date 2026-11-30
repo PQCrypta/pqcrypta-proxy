@@ -97,7 +97,7 @@ pub fn verify_runtime(provider: Arc<CryptoProvider>, tls13_only: bool) -> Verifi
     let offered_groups = provider
         .kx_groups
         .iter()
-        .map(|g| format!("{:?}", g.name()))
+        .map(|g| crate::tls::group_name(g.name()))
         .collect::<Vec<_>>();
 
     match run_handshake(provider, tls13_only) {

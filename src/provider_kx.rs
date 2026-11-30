@@ -4,13 +4,16 @@
 //! listener offers over TCP, are offered over QUIC (and every rustls listener)
 //! as well, so a client meets the same groups on both transports. They were
 //! TCP's alone: a scan read four groups accepted over TCP and refused over
-//! QUIC v1 and v2.
+//! QUIC v1 and v2. Under `pqc.offer_every_group` every group the providers
+//! carry is offered on both, the key-agreement ones rustls does not implement
+//! (X448, P-521, the brainpool TLS 1.3 curves, the RFC 7919 finite-field
+//! groups, curveSM2) included.
 //!
-//! A group's TLS code point and KEM are read from the provider that implements
-//! it (its TLS-GROUP capability), so they are the ones the OpenSSL listener
-//! negotiates under the same name, and key generation, encapsulation and
-//! decapsulation are the provider's, through EVP_PKEY: one implementation on
-//! both transports.
+//! A group's TLS code point, algorithm and kind are read from the provider
+//! that implements it (its TLS-GROUP capability), so they are the ones the
+//! OpenSSL listener negotiates under the same name, and key generation,
+//! encapsulation, decapsulation and derivation are the provider's, through
+//! EVP_PKEY: one implementation on both transports.
 #![allow(unsafe_code)] // OpenSSL's provider and EVP_PKEY entry points
 
 use std::collections::HashMap;
@@ -36,6 +39,11 @@ unsafe extern "C" {
         arg: *mut c_void,
     ) -> c_int;
     fn OSSL_PARAM_get_uint(p: *const OSSL_PARAM, val: *mut c_uint) -> c_int;
+    fn OSSL_PARAM_get_int(p: *const OSSL_PARAM, val: *mut c_int) -> c_int;
+    fn OSSL_PROVIDER_get0_name(prov: *const OSSL_PROVIDER) -> *const c_char;
+    fn EVP_PKEY_CTX_set_group_name(ctx: *mut EVP_PKEY_CTX, name: *const c_char) -> c_int;
+    fn EVP_PKEY_set1_encoded_public_key(pkey: *mut EVP_PKEY, publ: *const u8, len: usize) -> c_int;
+    fn EVP_PKEY_CTX_set_dh_pad(ctx: *mut EVP_PKEY_CTX, pad: c_int) -> c_int;
     fn EVP_PKEY_CTX_new_from_pkey(
         libctx: *mut OSSL_LIB_CTX,
         pkey: *mut EVP_PKEY,
@@ -50,11 +58,27 @@ pub struct ProviderGroup {
     pub name: String,
     /// The IANA code point
     pub id: u16,
-    /// The algorithm behind it, by its OpenSSL name
+    /// The algorithm behind it, by its OpenSSL name ("EC", "X448", "DH",
+    /// "ML-KEM-768", "frodo1344shake")
     pub algorithm: String,
+    /// The group within the algorithm, by the name key generation takes
+    /// ("brainpoolP256r1", "ffdhe2048"); the group's own name where the
+    /// provider gives none
+    pub internal: String,
     /// A key-encapsulation group (a ciphertext answers the key share)
     pub kem: bool,
+    /// The security the provider states for it, in bits
+    pub security_bits: u32,
+    /// Usable in TLS 1.3: the provider's TLS version range includes it (a
+    /// group the provider disables for TLS states -1, as oqs-provider 0.12
+    /// does for BIKE-L1)
+    pub tls13: bool,
+    /// The provider's name ("default", "oqsprovider")
+    pub provider: String,
 }
+
+/// TLS 1.3's version number, as the TLS-GROUP capability states versions
+const TLS1_3_VERSION: c_int = 0x0304;
 
 /// Every TLS group the providers this process has loaded carry: the
 /// providers' own statement, read once (each provider is loaded from the
@@ -62,32 +86,50 @@ pub struct ProviderGroup {
 pub fn provider_groups() -> &'static [ProviderGroup] {
     static GROUPS: LazyLock<Vec<ProviderGroup>> = LazyLock::new(|| {
         openssl::init();
-        let mut groups: Vec<ProviderGroup> = Vec::new();
-        // SAFETY: the callback receives `groups` back as its argument and
+        let mut walk = Walk::default();
+        // SAFETY: the callbacks receive `walk` back as their argument and
         // nothing else holds it during the call.
         unsafe {
             OSSL_PROVIDER_do_all(
                 ptr::null_mut(),
                 each_provider,
-                (&raw mut groups).cast::<c_void>(),
+                (&raw mut walk).cast::<c_void>(),
             );
         }
         drop(openssl::error::ErrorStack::get());
-        groups
+        walk.groups
     });
     &GROUPS
 }
 
+/// What the provider walk collects, and whose groups it is reading
+#[derive(Default)]
+struct Walk {
+    groups: Vec<ProviderGroup>,
+    provider: String,
+}
+
 unsafe extern "C" fn each_provider(provider: *mut OSSL_PROVIDER, data: *mut c_void) -> c_int {
-    // SAFETY: `provider` is live for the call; `data` is passed on unchanged.
-    unsafe { OSSL_PROVIDER_get_capabilities(provider, c"TLS-GROUP".as_ptr(), each_group, data) };
+    // SAFETY: `data` is the `Walk` `provider_groups` passed, borrowed by no
+    // one else for the duration of the walk; `provider` is live for the
+    // call, and its name for as long as the provider is loaded.
+    unsafe {
+        let walk = &mut *data.cast::<Walk>();
+        let name = OSSL_PROVIDER_get0_name(provider);
+        walk.provider = if name.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(name).to_string_lossy().into_owned()
+        };
+        OSSL_PROVIDER_get_capabilities(provider, c"TLS-GROUP".as_ptr(), each_group, data);
+    }
     1
 }
 
 unsafe extern "C" fn each_group(params: *const OSSL_PARAM, data: *mut c_void) -> c_int {
-    // SAFETY: `data` is the `Vec` `provider_groups` passed, borrowed by no one
-    // else for the duration of the walk.
-    let groups = unsafe { &mut *data.cast::<Vec<ProviderGroup>>() };
+    // SAFETY: `data` is the `Walk` `provider_groups` passed, borrowed by no
+    // one else for the duration of the walk.
+    let walk = unsafe { &mut *data.cast::<Walk>() };
     let text = |key: &CStr| -> Option<String> {
         // SAFETY: `params` is the provider's array, live for the callback.
         unsafe {
@@ -107,68 +149,108 @@ unsafe extern "C" fn each_group(params: *const OSSL_PARAM, data: *mut c_void) ->
             (!p.is_null() && OSSL_PARAM_get_uint(p, &raw mut value) == 1).then_some(value)
         }
     };
+    let signed = |key: &CStr| -> Option<c_int> {
+        // SAFETY: as for `text`.
+        unsafe {
+            let p = openssl_sys::OSSL_PARAM_locate_const(params, key.as_ptr());
+            let mut value: c_int = 0;
+            (!p.is_null() && OSSL_PARAM_get_int(p, &raw mut value) == 1).then_some(value)
+        }
+    };
     if let (Some(name), Some(id), Some(algorithm)) = (
         text(c"tls-group-name"),
         number(c"tls-group-id").and_then(|id| u16::try_from(id).ok()),
         text(c"tls-group-alg"),
     ) {
         let kem = number(c"tls-group-is-kem") == Some(1);
-        if !groups.iter().any(|g| g.name == name) {
-            groups.push(ProviderGroup {
+        // A missing bound is no bound; a negative one disables the group for TLS
+        let (min, max) = (
+            signed(c"tls-min-tls").unwrap_or(0),
+            signed(c"tls-max-tls").unwrap_or(0),
+        );
+        let tls13 = min >= 0 && min <= TLS1_3_VERSION && (max == 0 || max >= TLS1_3_VERSION);
+        if !walk.groups.iter().any(|g| g.name == name) {
+            walk.groups.push(ProviderGroup {
+                internal: text(c"tls-group-name-internal").unwrap_or_else(|| name.clone()),
                 name,
                 id,
                 algorithm,
                 kem,
+                security_bits: number(c"tls-group-sec-bits").unwrap_or(0),
+                tls13,
+                provider: walk.provider.clone(),
             });
         }
     }
     1
 }
 
-/// The groups for `names` (`crate::pqc_tls::offered_experimental_groups`), in
-/// the order given.
+/// The groups for `names` (`crate::pqc_tls::offered_experimental_groups`,
+/// or every group `crate::pqc_tls::every_group_tuples` plans), in the order
+/// given.
 ///
-/// Each is a key-encapsulation group a loaded provider carries and rustls
-/// does not. A name no provider carries is left out, as the OpenSSL listener
-/// leaves it out of its offer.
+/// Each is a group a loaded provider carries and rustls does not implement:
+/// a key-encapsulation group, or a key-agreement one. A name no provider
+/// carries is left out, as the OpenSSL listener leaves it out of its offer.
 pub fn groups<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'static dyn SupportedKxGroup> {
     names.into_iter().filter_map(group).collect()
 }
 
+/// Whether rustls's own provider implements the group with this code point
+/// (aws-lc-rs: X25519, P-256, P-384 and the ML-KEM groups), so that it is
+/// offered as rustls's and never from here
+pub fn rustls_implements(id: u16) -> bool {
+    rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
+        .iter()
+        .any(|g| u16::from(g.name()) == id)
+}
+
 /// The group named `name`, made once per process: rustls holds groups for
 /// good, and a reload asks again.
-fn group(name: &str) -> Option<&'static dyn SupportedKxGroup> {
-    static MADE: LazyLock<Mutex<HashMap<String, &'static ProviderKem>>> =
+pub fn group(name: &str) -> Option<&'static dyn SupportedKxGroup> {
+    static MADE: LazyLock<Mutex<HashMap<String, &'static dyn SupportedKxGroup>>> =
         LazyLock::new(Mutex::default);
     let mut made = MADE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(kem) = made.get(name) {
-        return Some(*kem);
+    if let Some(group) = made.get(name) {
+        return Some(*group);
     }
     let found = provider_groups()
         .iter()
-        .find(|g| g.kem && g.name.eq_ignore_ascii_case(name))?;
-    let group = NamedGroup::from(found.id);
+        .find(|g| g.tls13 && g.name.eq_ignore_ascii_case(name))?;
     // A group rustls implements itself is its own
-    if !matches!(group, NamedGroup::Unknown(_)) {
+    if rustls_implements(found.id) {
         return None;
     }
-    let kem: &'static ProviderKem = Box::leak(Box::new(ProviderKem {
-        group,
-        algorithm: CString::new(found.algorithm.as_str()).ok()?,
-    }));
-    made.insert(name.to_string(), kem);
-    Some(kem)
+    let named = NamedGroup::from(found.id);
+    let algorithm = CString::new(found.algorithm.as_str()).ok()?;
+    let group: &'static dyn SupportedKxGroup = if found.kem {
+        Box::leak(Box::new(ProviderKem {
+            group: named,
+            algorithm,
+        }))
+    } else {
+        Box::leak(Box::new(ProviderKa {
+            group: named,
+            algorithm,
+            internal: CString::new(found.internal.as_str()).ok()?,
+            finite_field: found.algorithm == "DH",
+        }))
+    };
+    made.insert(name.to_string(), group);
+    Some(group)
 }
 
-/// The provider's name for `group`, where it is one of its
-/// key-encapsulation groups (rustls knows it only as `Unknown(id)`).
+/// The provider's name for `group`, where rustls knows it only as
+/// `Unknown(id)`: one of the providers' key-encapsulation groups, or a
+/// key-agreement one rustls has no name for (brainpoolP256r1tls13).
 pub fn kem_name(group: NamedGroup) -> Option<&'static str> {
     match group {
         NamedGroup::Unknown(id) => provider_groups()
             .iter()
-            .find(|g| g.kem && g.id == id)
+            .filter(|g| g.tls13)
+            .find(|g| g.id == id)
             .map(|g| g.name.as_str()),
         _ => None,
     }
@@ -227,6 +309,82 @@ impl SupportedKxGroup for ProviderKem {
 
     fn usable_for_version(&self, version: ProtocolVersion) -> bool {
         version == ProtocolVersion::TLSv1_3
+    }
+}
+
+/// A provider's key-agreement group: elliptic-curve or finite-field
+/// Diffie-Hellman, each side a key pair in the group and the secret derived
+/// from the other's public key, as OpenSSL's own TLS 1.3 does it
+/// (`ssl_generate_pkey_group`, `ssl_derive`).
+#[derive(Debug)]
+struct ProviderKa {
+    group: NamedGroup,
+    /// The key type ("EC", "X448", "DH", "curveSM2")
+    algorithm: CString,
+    /// The group key generation is asked for ("brainpoolP256r1", "ffdhe2048")
+    internal: CString,
+    /// RFC 7919 finite-field: the secret is left-padded to the prime's length
+    /// (RFC 8446 section 7.4.1)
+    finite_field: bool,
+}
+
+impl SupportedKxGroup for ProviderKa {
+    /// Either side: a key pair in the group, its encoded public key the key
+    /// share (an uncompressed point; the public value padded to the prime).
+    /// rustls's server side completes it with the client's share.
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+        let key = Pkey::generate_in(&self.algorithm, &self.internal)?;
+        let public = key.encoded_public()?;
+        Ok(Box::new(ActiveProviderKa {
+            key,
+            public,
+            group: self.group,
+            finite_field: self.finite_field,
+        }))
+    }
+
+    fn name(&self) -> NamedGroup {
+        self.group
+    }
+
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        version == ProtocolVersion::TLSv1_3
+    }
+}
+
+/// One side's key pair, waiting for the other's share.
+struct ActiveProviderKa {
+    key: Pkey,
+    public: Vec<u8>,
+    group: NamedGroup,
+    finite_field: bool,
+}
+
+impl ActiveKeyExchange for ActiveProviderKa {
+    fn complete(self: Box<Self>, peer_share: &[u8]) -> Result<SharedSecret, Error> {
+        // A finite-field share is the public value padded to the prime's
+        // length (RFC 8446 section 4.2.8.1), as this side's own is: a shorter
+        // one can still pass the range check, so the length is checked first
+        if self.finite_field && peer_share.len() != self.public.len() {
+            return Err(Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare));
+        }
+        let peer = self
+            .key
+            .peer(peer_share)
+            .map_err(|_| Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare))?;
+        let secret = self
+            .key
+            .derive(&peer, self.finite_field)
+            .map_err(|_| Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare))?;
+        Ok(shared_secret(secret))
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.public
+    }
+
+    fn group(&self) -> NamedGroup {
+        self.group
     }
 }
 
@@ -336,6 +494,76 @@ impl Pkey {
         Ok(Self(key))
     }
 
+    /// A key pair of `algorithm` in its group `group` (OpenSSL sets the group
+    /// on every key type; one with a single group, X448, takes its own name)
+    fn generate_in(algorithm: &CStr, group: &CStr) -> Result<Self, Error> {
+        let ctx = Ctx::by_name(algorithm)?;
+        let mut key: *mut EVP_PKEY = ptr::null_mut();
+        // SAFETY: `ctx` is live and `group` outlives the call; `key`
+        // receives a new key or stays null.
+        let ok = unsafe {
+            openssl_sys::EVP_PKEY_keygen_init(ctx.0) == 1
+                && EVP_PKEY_CTX_set_group_name(ctx.0, group.as_ptr()) == 1
+                && openssl_sys::EVP_PKEY_generate(ctx.0, &raw mut key) == 1
+        };
+        if !ok || key.is_null() {
+            return Err(failed("key generation in the group"));
+        }
+        Ok(Self(key))
+    }
+
+    /// The peer's public key `share`, in this key's group: a key holding this
+    /// one's parameters and the share as its public half.
+    fn peer(&self, share: &[u8]) -> Result<Self, Error> {
+        // SAFETY: a new, empty key, owned by the `Pkey` at once so it is
+        // freed on every path.
+        let peer = Self(unsafe { openssl_sys::EVP_PKEY_new() });
+        if peer.0.is_null() {
+            return Err(failed("a key for the peer's share"));
+        }
+        // SAFETY: both keys are live; `share` is read for the call only.
+        let ok = unsafe {
+            openssl_sys::EVP_PKEY_copy_parameters(peer.0, self.0) == 1
+                && EVP_PKEY_set1_encoded_public_key(peer.0, share.as_ptr(), share.len()) == 1
+        };
+        if !ok {
+            return Err(failed("reading the peer's share"));
+        }
+        Ok(peer)
+    }
+
+    /// The secret this private key and `peer`'s public one agree on; for a
+    /// finite-field group left-padded to the prime's length
+    fn derive(&self, peer: &Self, finite_field: bool) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let ctx = Ctx::for_key(self)?;
+        let mut len = 0usize;
+        // SAFETY: `ctx` and `peer` are live; a null buffer asks for the length.
+        let sized = unsafe {
+            openssl_sys::EVP_PKEY_derive_init(ctx.0) == 1
+                && (!finite_field || EVP_PKEY_CTX_set_dh_pad(ctx.0, 1) == 1)
+                && openssl_sys::EVP_PKEY_derive_set_peer(ctx.0, peer.0) == 1
+                && openssl_sys::EVP_PKEY_derive(ctx.0, ptr::null_mut(), &raw mut len) == 1
+        };
+        if !sized || len == 0 {
+            return Err(failed("sizing the derivation"));
+        }
+        let mut secret = Zeroizing::new(vec![0u8; len]);
+        // SAFETY: `secret` holds the length OpenSSL gave.
+        let ok =
+            unsafe { openssl_sys::EVP_PKEY_derive(ctx.0, secret.as_mut_ptr(), &raw mut len) == 1 };
+        if !ok {
+            return Err(failed("derivation"));
+        }
+        secret.truncate(len);
+        Ok(secret)
+    }
+
+    /// The public key as TLS carries it: the encoded point, or for
+    /// finite-field Diffie-Hellman the public value padded to the prime
+    fn encoded_public(&self) -> Result<Vec<u8>, Error> {
+        self.octet_param(c"encoded-pub-key")
+    }
+
     fn from_public(algorithm: &CStr, public: &[u8]) -> Result<Self, Error> {
         let ctx = Ctx::by_name(algorithm)?;
         let mut copy = public.to_vec();
@@ -367,12 +595,17 @@ impl Pkey {
 
     /// The public key's encoding: the key share.
     fn public(&self) -> Result<Vec<u8>, Error> {
+        self.octet_param(c"pub")
+    }
+
+    /// An octet-string parameter of the key, `name` ("pub", "encoded-pub-key")
+    fn octet_param(&self, name: &CStr) -> Result<Vec<u8>, Error> {
         let mut len = 0usize;
-        // SAFETY: a null buffer asks for the length.
+        // SAFETY: a null buffer asks for the length; `name` outlives the call.
         let sized = unsafe {
             openssl_sys::EVP_PKEY_get_octet_string_param(
                 self.0,
-                c"pub".as_ptr(),
+                name.as_ptr(),
                 ptr::null_mut(),
                 0,
                 &raw mut len,
@@ -386,7 +619,7 @@ impl Pkey {
         let ok = unsafe {
             openssl_sys::EVP_PKEY_get_octet_string_param(
                 self.0,
-                c"pub".as_ptr(),
+                name.as_ptr(),
                 out.as_mut_ptr(),
                 out.len(),
                 &raw mut len,
@@ -537,5 +770,67 @@ mod tests {
         assert_eq!(names.len(), groups.len());
         // rustls implements X25519MLKEM768 itself: never offered from here
         assert!(group("X25519MLKEM768").is_none());
+        assert!(group("x25519").is_none());
+    }
+
+    /// The key-agreement groups the providers carry and rustls does not:
+    /// every TLS 1.3 one but X25519, P-256 and P-384
+    fn key_agreement_groups() -> Vec<&'static ProviderGroup> {
+        let mut seen = std::collections::HashSet::new();
+        provider_groups()
+            .iter()
+            .filter(|g| g.tls13 && !g.kem && !rustls_implements(g.id) && seen.insert(g.id))
+            .collect()
+    }
+
+    /// Both sides of each provider key-agreement group derive one secret,
+    /// and a finite-field one is padded to its prime (RFC 8446 section 7.4.1)
+    #[test]
+    fn both_sides_of_every_provider_key_agreement_agree() {
+        let groups = key_agreement_groups();
+        assert!(
+            groups.iter().any(|g| g.name.eq_ignore_ascii_case("x448")),
+            "the default provider's X448 is among them: {groups:?}"
+        );
+        for g in groups {
+            let kx = group(&g.name).unwrap_or_else(|| panic!("{} is offered", g.name));
+            assert_eq!(u16::from(kx.name()), g.id);
+            let client = kx.start().unwrap_or_else(|e| panic!("{}: {e}", g.name));
+            let server = kx
+                .start_and_complete(client.pub_key())
+                .unwrap_or_else(|e| panic!("{}: {e}", g.name));
+            let client_secret = client
+                .complete(&server.pub_key)
+                .expect("the client's derivation");
+            assert_eq!(
+                client_secret.secret_bytes(),
+                server.secret.secret_bytes(),
+                "{}",
+                g.name
+            );
+            if g.algorithm == "DH" {
+                // ffdhe<bits>: shares and secret the prime's length
+                let bits: usize = g.name.trim_start_matches("ffdhe").parse().unwrap();
+                assert_eq!(server.pub_key.len(), bits / 8, "{}", g.name);
+                assert_eq!(client_secret.secret_bytes().len(), bits / 8, "{}", g.name);
+            }
+        }
+    }
+
+    /// A key share that is no point of the group is the peer's fault
+    #[test]
+    fn a_malformed_key_agreement_share_is_refused() {
+        for g in key_agreement_groups() {
+            let kx = group(&g.name).expect("offered");
+            let refused = kx.start_and_complete(&[7u8; 9]);
+            assert!(
+                matches!(
+                    refused,
+                    Err(Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare))
+                ),
+                "{}",
+                g.name
+            );
+        }
     }
 }

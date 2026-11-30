@@ -2065,7 +2065,10 @@ preferred_kem = "X25519MLKEM768"
 fallback_to_classical = true   # offer P-384, P-256, X25519 so non-ML-KEM clients can connect
 require_pqc_provider = true    # refuse to start if our own PQC provider is broken
 experimental_groups = ["frodo1344shake", "hqc5"]  # OQS provider groups, TCP and QUIC
+offer_every_group = true       # every TLS 1.3 group the providers carry, TCP and QUIC
 ```
+
+`offer_every_group` offers every TLS 1.3 key-exchange group the loaded OpenSSL providers state they carry (their `TLS-GROUP` capability, read at startup, so the offer follows the library rather than a table): every IANA ML-KEM group of every level from `min_security_level`, hybrids and pure; every other KEM a provider adds and its hybrids (FrodoKEM, HQC, BIKE; `experimental_groups` lead that tuple as listed); and every classical group, X448, P-521, the brainpool TLS 1.3 curves, the RFC 7919 finite-field groups and curveSM2 after P-384, P-256 and X25519. The tuples are the configured offer's, so the order of preference is unchanged: a client that supports a standard ML-KEM group gets one, and every client gets the strongest group it offers. What changes is that no client a library could serve is turned away for its choice of group, so what a client is measured as negotiating is its own preference. Over QUIC the groups rustls does not implement run through the same providers (`provider_kx`): KEMs through `EVP_PKEY` encapsulation, key agreement through `EVP_PKEY` derivation with OpenSSL's encodings (a finite-field share padded to the prime), and the listeners are tested against an OpenSSL client in every group. TLS 1.2 groups are never offered: they apply only where TLS 1.2 is.
 
 These two were one flag until they were split, and the split matters because they answer different questions.
 

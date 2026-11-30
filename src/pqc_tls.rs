@@ -227,11 +227,175 @@ pub mod linked {
 }
 
 /// Whether an `experimental_groups` entry is a hybrid: the OQS provider
-/// names one for its classical half (p384_frodo976shake).
+/// names one for its classical half (p384_frodo976shake, bp256_mlkem512).
 pub fn experimental_group_is_hybrid(name: &str) -> bool {
-    ["p256_", "p384_", "p521_", "x25519_", "x448_"]
+    [
+        "p256_", "p384_", "p521_", "x25519_", "x448_", "bp256_", "bp384_", "bp512_",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+/// The ML-KEM groups of the IANA TLS Supported Groups registry, by code
+/// point: their NIST level and whether they are hybrids. Every other
+/// post-quantum group a provider carries (FrodoKEM, HQC, BIKE, the OQS
+/// hybrids) is experimental, offered in a tuple of its own after these.
+pub fn standard_pq_group(id: u16) -> Option<(u8, bool)> {
+    match id {
+        0x0200 => Some((1, false)),
+        0x0201 => Some((3, false)),
+        0x0202 => Some((5, false)),
+        // SecP256r1MLKEM512, X25519MLKEM512
+        0x11E9 | 0x11EA => Some((1, true)),
+        // SecP256r1MLKEM768, X25519MLKEM768, curveSM2MLKEM768
+        0x11EB | 0x11EC | 0x11EE => Some((3, true)),
+        // SecP384r1MLKEM1024
+        0x11ED => Some((5, true)),
+        _ => None,
+    }
+}
+
+/// The order within an ML-KEM tier, strongest first: pure ML-KEM-1024 leads
+/// (the CNSA 2.0 TLS profile admits nothing else), then the hybrids, the
+/// most deployed first, then pure ML-KEM.
+const STANDARD_PQ_ORDER: [u16; 9] = [
+    0x0202, 0x11ED, 0x11EC, 0x11EB, 0x11EE, 0x0201, 0x11EA, 0x11E9, 0x0200,
+];
+
+/// The classical groups that lead their tuple: P-384, P-256 (RFC 8446
+/// section 9.1 MUST), X25519 (SHOULD), as every listener has offered them
+const CLASSICAL_ORDER: [u16; 3] = [0x0018, 0x0017, 0x001D];
+
+/// A group in an offer: the name the OpenSSL listener sets, the code point
+/// the rustls listeners match
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedGroup {
+    pub name: String,
+    pub id: u16,
+}
+
+/// Under `offer_every_group`: every TLS 1.3 group the loaded providers
+/// carry, in the tuples both transports offer (see [`plan_every_group`]).
+#[cfg(feature = "pqc")]
+pub fn every_group_tuples(config: &PqcConfig) -> Vec<Vec<PlannedGroup>> {
+    plan_every_group(crate::provider_kx::provider_groups(), config)
+}
+
+/// `groups` (the providers' TLS-GROUP statement) as an offer, shaped by
+/// `config`, in tuples of comparable strength: the IANA ML-KEM groups by
+/// NIST level (5, 3, 1), then every other key-encapsulation group a provider
+/// carries (FrodoKEM, HQC, BIKE and their hybrids: `experimental_groups`
+/// first as listed, then by level and hybrids first), then every classical
+/// group (P-384, P-256, X25519 first). Each code point once, under the first
+/// name its provider gives it; a group the provider does not allow in TLS
+/// 1.3 is left out.
+///
+/// `require_hybrid` keeps only hybrids, `min_security_level` holds the
+/// ML-KEM groups to that level, and `fallback_to_classical` off (or
+/// `require_hybrid`) leaves the classical tuple out, as in the configured
+/// offer.
+#[cfg(feature = "pqc")]
+pub fn plan_every_group(
+    groups: &[crate::provider_kx::ProviderGroup],
+    config: &PqcConfig,
+) -> Vec<Vec<PlannedGroup>> {
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<&crate::provider_kx::ProviderGroup> = groups
         .iter()
-        .any(|prefix| name.starts_with(prefix))
+        .filter(|g| g.tls13 && seen.insert(g.id))
+        .collect();
+    let planned = |g: &crate::provider_kx::ProviderGroup| PlannedGroup {
+        name: g.name.clone(),
+        id: g.id,
+    };
+    let named = |name: &str| {
+        std::iter::once(&config.preferred_kem)
+            .chain(config.additional_kems.iter())
+            .position(|k| k.eq_ignore_ascii_case(name))
+    };
+    let mut tuples = Vec::new();
+    for level in [5u8, 3, 1] {
+        let mut tier: Vec<&crate::provider_kx::ProviderGroup> = unique
+            .iter()
+            .copied()
+            .filter(|g| {
+                standard_pq_group(g.id).is_some_and(|(l, hybrid)| {
+                    l == level
+                        && l >= config.min_security_level
+                        && (hybrid || !config.require_hybrid)
+                })
+            })
+            .collect();
+        tier.sort_by_key(|g| {
+            let rank = STANDARD_PQ_ORDER.iter().position(|id| *id == g.id);
+            let hybrid = standard_pq_group(g.id).is_some_and(|(_, hybrid)| hybrid);
+            // MLKEM1024 leads its tier, then the hybrids, then pure ML-KEM
+            // (`crate::tls::group_tuples` ranks a tier so); within each, the
+            // named groups as listed, then the order above
+            (
+                g.id != 0x0202,
+                !hybrid,
+                named(&g.name).unwrap_or(usize::MAX),
+                rank.unwrap_or(usize::MAX),
+            )
+        });
+        if !tier.is_empty() {
+            tuples.push(tier.into_iter().map(planned).collect());
+        }
+    }
+
+    let level = |g: &crate::provider_kx::ProviderGroup| match g.security_bits {
+        0..=128 => 1u8,
+        129..=192 => 3,
+        _ => 5,
+    };
+    let mut experimental: Vec<&crate::provider_kx::ProviderGroup> = unique
+        .iter()
+        .copied()
+        .filter(|g| {
+            g.kem
+                && standard_pq_group(g.id).is_none()
+                && (!config.require_hybrid || experimental_group_is_hybrid(&g.name))
+        })
+        .collect();
+    experimental.sort_by_key(|g| {
+        let listed = config
+            .experimental_groups
+            .iter()
+            .position(|e| e.eq_ignore_ascii_case(&g.name));
+        (
+            listed.is_none(),
+            listed,
+            std::cmp::Reverse(level(g)),
+            !experimental_group_is_hybrid(&g.name),
+            g.id,
+        )
+    });
+    if !experimental.is_empty() {
+        tuples.push(experimental.into_iter().map(planned).collect());
+    }
+
+    if config.fallback_to_classical && !config.require_hybrid {
+        let mut classical: Vec<&crate::provider_kx::ProviderGroup> = unique
+            .iter()
+            .copied()
+            .filter(|g| !g.kem && standard_pq_group(g.id).is_none())
+            .collect();
+        classical.sort_by_key(|g| {
+            (
+                CLASSICAL_ORDER
+                    .iter()
+                    .position(|id| *id == g.id)
+                    .unwrap_or(CLASSICAL_ORDER.len()),
+                std::cmp::Reverse(g.security_bits),
+                g.id,
+            )
+        });
+        if !classical.is_empty() {
+            tuples.push(classical.into_iter().map(planned).collect());
+        }
+    }
+    tuples
 }
 
 /// The `experimental_groups` entries a listener offers, in the order listed.
@@ -578,6 +742,33 @@ impl PqcTlsProvider {
         available_kems: &[String],
         preferred: Option<PqcKemAlgorithm>,
     ) -> String {
+        // Every group the providers carry, in the tuples the rustls listeners
+        // take them in too (`crate::tls::server_provider`)
+        #[cfg(feature = "pqc")]
+        if config.offer_every_group {
+            if !config.fallback_to_classical || config.require_hybrid {
+                warn!(
+                    "offer_every_group: {}, so no classical group is offered and clients \
+                     without post-quantum support cannot complete a handshake",
+                    if config.require_hybrid {
+                        "require_hybrid is set"
+                    } else {
+                        "fallback_to_classical is off"
+                    }
+                );
+            }
+            return every_group_tuples(config)
+                .iter()
+                .map(|tuple| {
+                    tuple
+                        .iter()
+                        .map(|g| g.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(":")
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+        }
         // (name, NIST level, hybrid) of each post-quantum group offered
         let mut groups: Vec<(&'static str, u8, bool)> = Vec::new();
 
@@ -1973,5 +2164,187 @@ mod tests {
     fn test_hybrid_detection() {
         assert!(PqcKemAlgorithm::X25519MlKem768.is_hybrid());
         assert!(!PqcKemAlgorithm::MlKem768.is_hybrid());
+    }
+
+    /// A provider's statement of one group, for the plan's tests
+    #[cfg(feature = "pqc")]
+    fn stated(name: &str, id: u16, kem: bool, bits: u32) -> crate::provider_kx::ProviderGroup {
+        crate::provider_kx::ProviderGroup {
+            name: name.to_string(),
+            id,
+            algorithm: String::new(),
+            internal: name.to_string(),
+            kem,
+            security_bits: bits,
+            tls13: true,
+            provider: String::new(),
+        }
+    }
+
+    /// The names of a plan, tuple by tuple
+    #[cfg(feature = "pqc")]
+    fn names(plan: &[Vec<PlannedGroup>]) -> Vec<Vec<&str>> {
+        plan.iter()
+            .map(|tuple| tuple.iter().map(|g| g.name.as_str()).collect())
+            .collect()
+    }
+
+    /// A statement shaped like OpenSSL 4.1's default provider and
+    /// oqs-provider 0.12's: aliases, TLS 1.2-only and disabled groups among
+    /// them, out of order
+    #[cfg(feature = "pqc")]
+    fn statement() -> Vec<crate::provider_kx::ProviderGroup> {
+        let mut groups = vec![
+            stated("X25519MLKEM768", 0x11EC, true, 192),
+            stated("x25519", 0x001D, false, 128),
+            stated("x448", 0x001E, false, 224),
+            stated("secp256r1", 0x0017, false, 128),
+            stated("P-256", 0x0017, false, 128),
+            stated("secp384r1", 0x0018, false, 192),
+            stated("secp521r1", 0x0019, false, 256),
+            stated("ffdhe2048", 0x0100, false, 112),
+            stated("MLKEM512", 0x0200, true, 128),
+            stated("MLKEM768", 0x0201, true, 192),
+            stated("MLKEM1024", 0x0202, true, 256),
+            stated("brainpoolP256r1tls13", 0x001F, false, 128),
+            stated("curveSM2MLKEM768", 0x11EE, true, 192),
+            stated("SecP256r1MLKEM768", 0x11EB, true, 192),
+            stated("SecP384r1MLKEM1024", 0x11ED, true, 256),
+            stated("hqc5", 0xFE39, true, 256),
+            stated("p384_frodo976shake", 0xFE42, true, 192),
+            stated("frodo976shake", 0xFE2C, true, 192),
+            stated("frodo1344shake", 0xFE31, true, 256),
+            stated("x25519_mlkem512", 0x11EA, true, 128),
+            stated("SecP256r1MLKEM512", 0x11E9, true, 128),
+        ];
+        let mut tls12 = stated("sect571r1", 0x000E, false, 256);
+        tls12.tls13 = false;
+        let mut disabled = stated("bikel1", 0xFE10, true, 128);
+        disabled.tls13 = false;
+        groups.extend([tls12, disabled]);
+        groups
+    }
+
+    /// Every TLS 1.3 group once, in the tuples of the configured offer: the
+    /// IANA ML-KEM groups by level (ML-KEM-1024 first, then hybrids, the
+    /// named ones as listed, then pure ML-KEM), the other KEMs by level and
+    /// hybrids first, the classical groups P-384, P-256, X25519 first and the
+    /// rest strongest first. TLS 1.2-only and disabled groups are left out.
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn every_group_is_planned_once_in_tuples_of_comparable_strength() {
+        let config = PqcConfig {
+            offer_every_group: true,
+            min_security_level: 1,
+            ..PqcConfig::default()
+        };
+        let plan = plan_every_group(&statement(), &config);
+        assert_eq!(
+            names(&plan),
+            vec![
+                vec!["MLKEM1024", "SecP384r1MLKEM1024"],
+                vec![
+                    "X25519MLKEM768",
+                    "SecP256r1MLKEM768",
+                    "curveSM2MLKEM768",
+                    "MLKEM768"
+                ],
+                vec!["x25519_mlkem512", "SecP256r1MLKEM512", "MLKEM512"],
+                vec![
+                    "frodo1344shake",
+                    "hqc5",
+                    "p384_frodo976shake",
+                    "frodo976shake"
+                ],
+                vec![
+                    "secp384r1",
+                    "secp256r1",
+                    "x25519",
+                    "secp521r1",
+                    "x448",
+                    "brainpoolP256r1tls13",
+                    "ffdhe2048"
+                ],
+            ]
+        );
+    }
+
+    /// The configured offer's settings shape the every-group offer as they
+    /// shape the configured one
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn every_group_keeps_the_offers_settings() {
+        let every = PqcConfig {
+            offer_every_group: true,
+            min_security_level: 1,
+            ..PqcConfig::default()
+        };
+        // min_security_level holds the ML-KEM groups to it
+        let level3 = plan_every_group(
+            &statement(),
+            &PqcConfig {
+                min_security_level: 3,
+                ..every.clone()
+            },
+        );
+        assert!(!level3.concat().iter().any(|g| g.name.contains("512")));
+        // experimental_groups lead their tuple, as listed
+        let listed = plan_every_group(
+            &statement(),
+            &PqcConfig {
+                experimental_groups: vec!["frodo976shake".into(), "hqc5".into()],
+                ..every.clone()
+            },
+        );
+        assert_eq!(
+            names(&listed)[3],
+            vec![
+                "frodo976shake",
+                "hqc5",
+                "frodo1344shake",
+                "p384_frodo976shake"
+            ]
+        );
+        // require_hybrid: hybrids alone, no classical tuple
+        let hybrid = plan_every_group(
+            &statement(),
+            &PqcConfig {
+                require_hybrid: true,
+                ..every.clone()
+            },
+        );
+        assert_eq!(
+            names(&hybrid),
+            vec![
+                vec!["SecP384r1MLKEM1024"],
+                vec!["X25519MLKEM768", "SecP256r1MLKEM768", "curveSM2MLKEM768"],
+                vec!["x25519_mlkem512", "SecP256r1MLKEM512"],
+                vec!["p384_frodo976shake"],
+            ]
+        );
+        // fallback_to_classical off: no classical tuple
+        let no_classical = plan_every_group(
+            &statement(),
+            &PqcConfig {
+                fallback_to_classical: false,
+                ..every
+            },
+        );
+        assert!(!no_classical
+            .concat()
+            .iter()
+            .any(|g| g.name == "secp384r1" || g.name == "x448"));
+    }
+
+    /// The IANA ML-KEM groups, by code point
+    #[test]
+    fn the_standard_ml_kem_groups_are_the_registrys() {
+        assert_eq!(standard_pq_group(0x11EC), Some((3, true)));
+        assert_eq!(standard_pq_group(0x0202), Some((5, false)));
+        assert_eq!(standard_pq_group(0x11EA), Some((1, true)));
+        assert_eq!(standard_pq_group(0xFE31), None, "FrodoKEM is experimental");
+        assert_eq!(standard_pq_group(0x001D), None);
+        assert!(experimental_group_is_hybrid("bp512_mlkem1024"));
+        assert!(!experimental_group_is_hybrid("hqc5"));
     }
 }
