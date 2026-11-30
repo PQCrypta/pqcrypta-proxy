@@ -376,6 +376,7 @@
     "fallback_to_classical": true,
     "log_downgrades": true,
     "min_security_level": 3,
+    "offer_every_group": false,
     "preferred_kem": "X25519MLKEM768",
     "provider": "auto",
     "require_hybrid": false,

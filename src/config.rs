@@ -2235,6 +2235,26 @@ pub struct PqcConfig {
     /// does not apply. Default: none.
     #[serde(default)]
     pub experimental_groups: Vec<String>,
+    /// Offer every TLS 1.3 key-exchange group the linked OpenSSL's providers
+    /// carry, on every listener: each IANA ML-KEM group (hybrids and pure, of
+    /// every NIST level from `min_security_level`), every other
+    /// key-encapsulation group a provider adds (FrodoKEM, HQC, BIKE and their
+    /// hybrids; `experimental_groups` lead that tuple as listed), and every
+    /// classical group (X448, P-521, the brainpool TLS 1.3 curves, the RFC
+    /// 7919 finite-field groups, curveSM2 after P-384, P-256 and X25519).
+    /// The list is the providers' own statement (their TLS-GROUP
+    /// capability), read at startup, so it follows the library rather than
+    /// a table. The tuples keep the configured offer's order of preference:
+    /// a client that supports a standard ML-KEM group gets one, one that
+    /// supports only an experimental group and a classical one gets the
+    /// experimental group, and any client gets the strongest group it has
+    /// from among those it offers. Over QUIC the groups rustls does not
+    /// implement run through the same providers (`provider_kx`).
+    /// `require_hybrid` and `fallback_to_classical` apply as to the
+    /// configured offer. TLS 1.2 groups are never offered: they apply only
+    /// where TLS 1.2 is. Requires the `pqc` build feature. Default false.
+    #[serde(default)]
+    pub offer_every_group: bool,
     /// What is done with a connection whose key exchange is classical, where
     /// `enabled` is true (see pqc_policy.rs): `"allow"` serves it, `"log"`
     /// (the default) serves it and records it in the audit log, `"block"`
@@ -2302,6 +2322,7 @@ impl Default for PqcConfig {
                 "SecP384r1MLKEM1024".to_string(),
             ],
             experimental_groups: Vec::new(),
+            offer_every_group: false,
             downgrade_action: default_downgrade_action(),
             log_downgrades: true,
             enable_signatures: true,
@@ -5399,6 +5420,12 @@ impl ProxyConfig {
         for group in &self.pqc.experimental_groups {
             crate::pqc_tls::check_experimental_group(group)
                 .map_err(|why| anyhow::anyhow!("pqc.experimental_groups: {}", why))?;
+        }
+        if self.pqc.offer_every_group && !cfg!(feature = "pqc") {
+            return Err(anyhow::anyhow!(
+                "pqc.offer_every_group needs the `pqc` build feature: without OpenSSL \
+                 there are no provider groups to offer"
+            ));
         }
         if let Some(kem) = crate::pqc_tls::PqcKemAlgorithm::from_str(&self.pqc.preferred_kem) {
             if kem.security_level() < self.pqc.min_security_level {
