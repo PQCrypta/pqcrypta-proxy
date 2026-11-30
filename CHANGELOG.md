@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.28.0...v0.28.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **tls:** a server name no certificate covers is refused over TCP, as over QUIC ([#345](https://github.com/PQCrypta/pqcrypta-proxy/issues/345)) ([855f26f](https://github.com/PQCrypta/pqcrypta-proxy/commit/855f26fe4e4150daf539ddd45d52fac34bde56e9))
+
 ## [0.28.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.27.1...v0.28.0) (2026-11-30)
 
 
