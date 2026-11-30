@@ -177,7 +177,7 @@ dns-lookup = "4.0"
 arc-swap = "1.7"
 
 # Hot reload - file watching
-notify = "8.2"
+notify = "9.0"
 
 # Rate limiting
 governor = "0.7"
