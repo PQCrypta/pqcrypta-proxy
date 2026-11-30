@@ -259,12 +259,14 @@ pub fn standard_pq_group(id: u16) -> Option<(u8, bool)> {
 /// The order within an ML-KEM tier, strongest first: pure ML-KEM-1024 leads
 /// (the CNSA 2.0 TLS profile admits nothing else), then the hybrids, the
 /// most deployed first, then pure ML-KEM.
+#[cfg(feature = "pqc")]
 const STANDARD_PQ_ORDER: [u16; 9] = [
     0x0202, 0x11ED, 0x11EC, 0x11EB, 0x11EE, 0x0201, 0x11EA, 0x11E9, 0x0200,
 ];
 
 /// The classical groups that lead their tuple: P-384, P-256 (RFC 8446
 /// section 9.1 MUST), X25519 (SHOULD), as every listener has offered them
+#[cfg(feature = "pqc")]
 const CLASSICAL_ORDER: [u16; 3] = [0x0018, 0x0017, 0x001D];
 
 /// A group in an offer: the name the OpenSSL listener sets, the code point
