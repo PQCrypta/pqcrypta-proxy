@@ -1008,6 +1008,25 @@ pub mod openssl_pqc {
         }
     }
 
+    /// The DNS names a certificate file's leaf covers (its subjectAltName
+    /// entries, a wildcard as written), lowercased, each keyed by itself for
+    /// `crate::tls::covering_name`
+    fn default_certificate_names(
+        cert_path: &Path,
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        let pem = std::fs::read(cert_path)
+            .map_err(|e| format!("Failed to read default certificate: {}", e))?;
+        let leaf = openssl::x509::X509::from_pem(&pem)
+            .map_err(|e| format!("Failed to parse default certificate: {}", e))?;
+        Ok(leaf
+            .subject_alt_names()
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.dnsname().map(str::to_ascii_lowercase))
+            .map(|name| (name.clone(), name))
+            .collect())
+    }
+
     /// Whether a server name is an IPv4 or IPv6 address, bracketed or not
     fn is_address_literal(name: &str) -> bool {
         name.trim_start_matches('[')
@@ -1397,8 +1416,14 @@ pub mod openssl_pqc {
 
     /// Create an OpenSSL SSL acceptor with SNI-based per-domain certificate selection.
     ///
-    /// Falls back to the default cert (`default_cert_path` / `default_key_path`) when
-    /// the SNI name is not in the map.
+    /// A server name no certificate covers, neither one of the SNI map's nor
+    /// the default, is refused with `unrecognized_name` (RFC 6066 section 3),
+    /// as the rustls listeners (QUIC, and TCP under `provider = "rustls"`)
+    /// refuse it: answering it with the default certificate gave a client
+    /// another host's certificate over TCP and a failed handshake over QUIC
+    /// for the same name. A ClientHello without a
+    /// server name, or with an address in it, gets the certificate naming the
+    /// address, or the default cert (`default_cert_path` / `default_key_path`).
     ///
     /// The acceptor's servername callback reads from `sni_map` on every TLS handshake.
     /// Because `sni_map` is an `Arc<RwLock<...>>`, calling `reload_sni_map()` on a TLS
@@ -1429,6 +1454,9 @@ pub mod openssl_pqc {
         builder
             .set_private_key_file(default_key_path, SslFiletype::PEM)
             .map_err(|e| format!("Failed to load default private key: {}", e))?;
+        // The names the default certificate covers: a server name among them
+        // is answered with it, whether or not the SNI map has a context for it
+        let default_names = default_certificate_names(default_cert_path)?;
         apply_pqc_groups(&mut builder, pqc_provider);
         enable_cert_compression(builder.as_ptr());
         builder
@@ -1445,12 +1473,22 @@ pub mod openssl_pqc {
         // to clone the Arc<SslContext>, keeping contention near zero. OpenSSL
         // calls it for a ClientHello without a server name too: a client
         // connecting by address, which gets the certificate naming the address.
-        builder.set_servername_callback(move |ssl, _alert| {
+        builder.set_servername_callback(move |ssl, alert| {
             let sni = ssl.servername(NameType::HOST_NAME).map(str::to_string);
             let ctx = sni_map.read().for_server_name(sni.as_deref());
-            if let Some(ctx) = ctx {
-                ssl.set_ssl_context(&ctx)
-                    .map_err(|_| openssl::ssl::SniError::ALERT_FATAL)?;
+            match ctx {
+                Some(ctx) => ssl
+                    .set_ssl_context(&ctx)
+                    .map_err(|_| openssl::ssl::SniError::ALERT_FATAL)?,
+                None if sni.as_deref().is_some_and(|name| {
+                    !is_address_literal(name)
+                        && crate::tls::covering_name(&default_names, name).is_none()
+                }) =>
+                {
+                    *alert = openssl::ssl::SslAlert::UNRECOGNIZED_NAME;
+                    return Err(openssl::ssl::SniError::ALERT_FATAL);
+                }
+                None => {}
             }
             Ok(())
         });

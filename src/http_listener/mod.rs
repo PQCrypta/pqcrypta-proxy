@@ -5481,6 +5481,29 @@ mod pqc_reload_tests {
             ders[1],
             "by its own name"
         );
+
+        // A name no certificate covers is refused, unrecognized_name, as the
+        // rustls (QUIC) listeners refuse it, not given the default certificate
+        let (server_end, client_end) = UnixStream::pair().expect("socket pair");
+        let server_acceptor = acceptor.clone();
+        let server = std::thread::spawn(move || server_acceptor.accept(server_end).is_ok());
+        let mut connector = SslConnector::builder(SslMethod::tls_client()).expect("connector");
+        connector.set_verify(SslVerifyMode::NONE);
+        let refused = connector
+            .build()
+            .configure()
+            .expect("client config")
+            .verify_hostname(false)
+            .connect("elsewhere.example", client_end);
+        assert!(
+            !server.join().expect("server thread"),
+            "the handshake is refused"
+        );
+        let error = refused.expect_err("no certificate for elsewhere.example");
+        assert!(
+            format!("{error:?}").contains("unrecognized name"),
+            "the alert names the reason: {error:?}"
+        );
     }
 
     /// A certificate added to the certificates directory reaches the OpenSSL
