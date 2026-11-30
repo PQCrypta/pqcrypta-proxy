@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.28.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.27.1...v0.28.0) (2026-11-30)
+
+
+### Features
+
+* **pqc:** offer every TLS 1.3 group the providers carry, on TCP and QUIC ([e9a70e1](https://github.com/PQCrypta/pqcrypta-proxy/commit/e9a70e1cb2f27be0134b3db9ac44c4059922b3be))
+* **pqc:** offer every TLS 1.3 group the providers carry, on TCP and QUIC ([823c766](https://github.com/PQCrypta/pqcrypta-proxy/commit/823c766ed82b337aba29f1cd0fd12d621818a2c2))
+* **pqc:** offer every TLS 1.3 group the providers carry, on TCP and QUIC ([1dc02ff](https://github.com/PQCrypta/pqcrypta-proxy/commit/1dc02ffeb6bfe1ef45924aa03e4d32977335f6ba))
+* **pqc:** offer every TLS 1.3 group the providers carry, on TCP and QUIC ([1394fff](https://github.com/PQCrypta/pqcrypta-proxy/commit/1394fffc7d87ccb829ac74089c22698994b58d92))
+
+
+### Bug Fixes
+
+* **pqc:** provider KEM key shares in the TLS encoding OpenSSL uses ([e9a70e1](https://github.com/PQCrypta/pqcrypta-proxy/commit/e9a70e1cb2f27be0134b3db9ac44c4059922b3be))
+* **pqc:** provider KEM key shares in the TLS encoding OpenSSL uses ([823c766](https://github.com/PQCrypta/pqcrypta-proxy/commit/823c766ed82b337aba29f1cd0fd12d621818a2c2))
+* **pqc:** provider KEM key shares in the TLS encoding OpenSSL uses ([1dc02ff](https://github.com/PQCrypta/pqcrypta-proxy/commit/1dc02ffeb6bfe1ef45924aa03e4d32977335f6ba))
+* **pqc:** provider KEM key shares in the TLS encoding OpenSSL uses ([1394fff](https://github.com/PQCrypta/pqcrypta-proxy/commit/1394fffc7d87ccb829ac74089c22698994b58d92))
+
 ## [0.27.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.27.0...v0.27.1) (2026-11-29)
 
 
