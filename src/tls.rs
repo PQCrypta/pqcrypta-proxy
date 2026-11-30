@@ -1973,7 +1973,9 @@ mod server_policy_tests {
     fn experimental_groups_take_their_own_tuple() {
         let carried: Vec<String> = crate::provider_kx::provider_groups()
             .iter()
-            .filter(|g| g.kem && matches!(NamedGroup::from(g.id), NamedGroup::Unknown(_)))
+            .filter(|g| {
+                g.kem && g.tls13 && matches!(NamedGroup::from(g.id), NamedGroup::Unknown(_))
+            })
             .map(|g| g.name.clone())
             .collect();
         let pqc = PqcConfig {

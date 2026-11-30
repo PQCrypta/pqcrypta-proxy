@@ -236,10 +236,11 @@ pub fn experimental_group_is_hybrid(name: &str) -> bool {
     .any(|prefix| name.starts_with(prefix))
 }
 
-/// The ML-KEM groups of the IANA TLS Supported Groups registry, by code
-/// point: their NIST level and whether they are hybrids. Every other
-/// post-quantum group a provider carries (FrodoKEM, HQC, BIKE, the OQS
-/// hybrids) is experimental, offered in a tuple of its own after these.
+/// The IANA registry's ML-KEM groups, by code point: (NIST level, hybrid).
+///
+/// Every other post-quantum group a provider carries (FrodoKEM, HQC, BIKE,
+/// the OQS hybrids) is experimental, offered in a tuple of its own after
+/// these.
 pub fn standard_pq_group(id: u16) -> Option<(u8, bool)> {
     match id {
         0x0200 => Some((1, false)),
@@ -281,8 +282,9 @@ pub fn every_group_tuples(config: &PqcConfig) -> Vec<Vec<PlannedGroup>> {
     plan_every_group(crate::provider_kx::provider_groups(), config)
 }
 
-/// `groups` (the providers' TLS-GROUP statement) as an offer, shaped by
-/// `config`, in tuples of comparable strength: the IANA ML-KEM groups by
+/// `groups` (the providers' TLS-GROUP statement) as an offer, shaped by `config`.
+///
+/// Tuples of comparable strength: the IANA ML-KEM groups by
 /// NIST level (5, 3, 1), then every other key-encapsulation group a provider
 /// carries (FrodoKEM, HQC, BIKE and their hybrids: `experimental_groups`
 /// first as listed, then by level and hybrids first), then every classical
