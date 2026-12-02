@@ -564,6 +564,58 @@ impl ResponseCache {
         )
     }
 
+    /// Shared cache lookup and response construction for TCP and HTTP/3 listeners.
+    ///
+    /// Evaluates `If-None-Match` and `If-Modified-Since` from `request_headers`,
+    /// returning `(Some(response), None)` for a `200`/`304` hit (with `x-cache: HIT`)
+    /// or `(None, leading)` on a miss.
+    pub async fn lookup_response(
+        &self,
+        plan: &CachePlan,
+        method: &Method,
+        path: &str,
+        request_headers: &HeaderMap,
+    ) -> (Option<Response<Body>>, Option<Leading>) {
+        let conditional =
+            |name: HeaderName| request_headers.get(name).and_then(|v| v.to_str().ok());
+        let (found, leading) = self
+            .lookup(
+                plan,
+                method,
+                path,
+                conditional(header::IF_NONE_MATCH),
+                conditional(header::IF_MODIFIED_SINCE),
+            )
+            .await;
+        let stored = match found {
+            CacheLookup::Hit {
+                status,
+                headers,
+                body,
+                age_secs,
+            } => Some(hit_response(
+                *method == Method::HEAD,
+                status,
+                &headers,
+                body,
+                age_secs,
+            )),
+            CacheLookup::NotModified {
+                etag,
+                last_modified,
+                cache_control,
+                age_secs,
+            } => Some(not_modified_response(
+                etag,
+                last_modified,
+                cache_control,
+                age_secs,
+            )),
+            CacheLookup::Miss => None,
+        };
+        (stored, leading)
+    }
+
     /// Look up a response for a request without credentials.
     pub fn get(
         &self,
@@ -814,16 +866,19 @@ impl ResponseCache {
         //     variant.
         //   - `Vary: *` — varies on things not expressible as headers at all.
         //
-        // `Accept-Encoding` is the one safe exception, and only because of where
-        // this cache sits: inside compression, so it only ever stores identity
-        // bodies (backend-compressed responses are already refused above). The
-        // stored entry is correct for every client, and the outer layer applies
-        // the client's encoding to hits and misses alike.
+        // `Accept-Encoding` and `Available-Dictionary` (RFC 9842 §6.2) are safe
+        // exceptions because this cache sits inside the compression layer and
+        // stores only identity bodies; the outer compression layer applies the
+        // client's negotiated coding (including dcz/dcb) to hits and misses alike.
         if let Some(varies_on) = vary.as_deref() {
             let unsupported: Vec<&str> = varies_on
                 .split(',')
                 .map(str::trim)
-                .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("accept-encoding"))
+                .filter(|h| {
+                    !h.is_empty()
+                        && !h.eq_ignore_ascii_case("accept-encoding")
+                        && !h.eq_ignore_ascii_case("available-dictionary")
+                })
                 .collect();
             if !unsupported.is_empty() {
                 trace!(
@@ -1231,8 +1286,27 @@ impl ResponseCache {
         &self,
         plan: &CachePlan,
         per_request: Option<&HeaderName>,
+        parts: axum::http::response::Parts,
+        body: Body,
+    ) -> Response<Body> {
+        let defaults = crate::compression::CompressionConfig::default();
+        self.store_or_stream_for_listener(plan, per_request, parts, body, Some(&defaults))
+            .await
+    }
+
+    /// Shared miss handler for TCP and HTTP/3 listeners.
+    ///
+    /// When `compression` is enabled and the backend sent a single decodable
+    /// content coding for a compressible content type without `Cache-Control: no-transform`,
+    /// decodes the body into identity within the cache size limit so the entry is
+    /// stored once and re-encoded per client by the outer compression pipeline.
+    pub async fn store_or_stream_for_listener(
+        &self,
+        plan: &CachePlan,
+        per_request: Option<&HeaderName>,
         mut parts: axum::http::response::Parts,
         body: Body,
+        compression: Option<&crate::compression::CompressionConfig>,
     ) -> Response<Body> {
         let limit = self.config.max_body_size_bytes;
         if !may_store(&parts.headers, limit) {
@@ -1243,6 +1317,50 @@ impl ResponseCache {
         }
         match buffer_within(body, limit).await {
             Ok(bytes) => {
+                let can_decode = compression.is_some_and(|cfg| {
+                    cfg.enabled
+                        && crate::compression::should_compress_content_type(
+                            parts.headers.get(header::CONTENT_TYPE),
+                            cfg,
+                        )
+                });
+                let (bytes, decoded_backend) = if can_decode
+                    && !bytes.is_empty()
+                    && parts.status != StatusCode::NOT_MODIFIED
+                    && parts.status != StatusCode::NO_CONTENT
+                    && parts.status != StatusCode::PARTIAL_CONTENT
+                    && !crate::compression::forbids_transformation(&parts.headers)
+                    && !parts.headers.contains_key(header::CONTENT_RANGE)
+                {
+                    if let Some(coding) =
+                        crate::compression::decodable_backend_encoding(&parts.headers)
+                    {
+                        let mut budget = crate::body_budget::Reservation::new();
+                        match crate::request_encoding::decode(
+                            Some(coding),
+                            &bytes,
+                            limit,
+                            &mut budget,
+                        ) {
+                            Ok(Some(decoded)) => (Bytes::from(decoded), true),
+                            _ => (bytes, false),
+                        }
+                    } else {
+                        (bytes, false)
+                    }
+                } else {
+                    (bytes, false)
+                };
+                if decoded_backend {
+                    parts.headers.remove(header::CONTENT_ENCODING);
+                    parts
+                        .headers
+                        .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+                    for digest in ["content-digest", "repr-digest", "content-md5"] {
+                        parts.headers.remove(digest);
+                    }
+                    crate::compression::weaken_etag(&mut parts.headers);
+                }
                 let kept: Vec<(String, String)> = parts
                     .headers
                     .iter()
@@ -1530,6 +1648,85 @@ mod miss_tests {
         assert!(headers
             .iter()
             .all(|(k, _)| k != "x-request-id" && k != "x-cache"));
+    }
+
+    #[tokio::test]
+    async fn store_or_stream_decodes_backend_gzip_to_identity_for_caching() {
+        use std::io::Write as _;
+        let c = cache();
+        let raw = b"body { color: #0f172a; }\n".repeat(100);
+        let gzipped = {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(&raw).unwrap();
+            e.finish().unwrap()
+        };
+        let mut resp = Response::new(Body::from(gzipped.clone()));
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/css"));
+        resp.headers_mut().insert(
+            "cache-control",
+            HeaderValue::from_static("public, max-age=60"),
+        );
+        resp.headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        resp.headers_mut()
+            .insert(header::ETAG, HeaderValue::from_static("\"css-1\""));
+        let (parts, body) = resp.into_parts();
+        let sent = c.store_or_stream(&plan(), None, parts, body).await;
+        assert_eq!(sent.headers().get("x-cache").unwrap(), "MISS");
+        assert!(sent.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(sent.headers().get(header::ETAG).unwrap(), "W/\"css-1\"");
+        let out = axum::body::to_bytes(sent.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(out.as_ref(), raw.as_slice());
+        let CacheLookup::Hit { body: cached, .. } = c.get(&plan().key, None, None) else {
+            panic!("decoded identity response should be stored in cache");
+        };
+        assert_eq!(cached.as_ref(), raw.as_slice());
+
+        // Cache-Control: no-transform leaves backend gzip untouched and uncached
+        let c2 = cache();
+        let mut no_tx = Response::new(Body::from(gzipped.clone()));
+        no_tx
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/css"));
+        no_tx.headers_mut().insert(
+            "cache-control",
+            HeaderValue::from_static("public, max-age=60, no-transform"),
+        );
+        no_tx
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        let (parts, body) = no_tx.into_parts();
+        let sent = c2.store_or_stream(&plan(), None, parts, body).await;
+        assert_eq!(
+            sent.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
+        assert_eq!(c2.stats().0, 0);
+
+        // Non-compressible content types leave backend gzip untouched
+        let c3 = cache();
+        let mut binary = Response::new(Body::from(gzipped));
+        binary.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        binary.headers_mut().insert(
+            "cache-control",
+            HeaderValue::from_static("public, max-age=60"),
+        );
+        binary
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        let (parts, body) = binary.into_parts();
+        let sent = c3.store_or_stream(&plan(), None, parts, body).await;
+        assert_eq!(
+            sent.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
+        assert_eq!(c3.stats().0, 0);
     }
 
     #[test]
@@ -1963,10 +2160,12 @@ mod vary_tests {
     fn accept_encoding_is_the_one_safe_variance() {
         // This cache sits inside the compression layer and stores only identity
         // bodies, so one entry is correct for every client whatever encoding
-        // they asked for. Refusing these would give up most of the cache for no
-        // safety gain.
+        // or dictionary they asked for.
         assert!(cached_with_vary("Accept-Encoding"));
         assert!(cached_with_vary("accept-encoding"));
+        assert!(cached_with_vary("Accept-Encoding, Available-Dictionary"));
+        assert!(cached_with_vary("available-dictionary"));
+        assert!(!cached_with_vary("Available-Dictionary, Cookie"));
     }
 
     #[test]

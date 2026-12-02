@@ -22,7 +22,6 @@ use crate::config::{BackendConfig, ProxyConfig};
 use crate::health::HealthMonitor;
 use crate::otel;
 
-/// Response from backend proxy
 /// Hop-by-hop headers, forbidden over HTTP/2 and HTTP/3 (RFC 9113 §8.2.2,
 /// RFC 9114 §4.2). Was declared inline in each forwarding function.
 pub(crate) const HOP_BY_HOP: &[&str] = &[
@@ -37,6 +36,7 @@ pub(crate) const HOP_BY_HOP: &[&str] = &[
     "proxy-authorization",
 ];
 
+/// Response from backend proxy
 #[derive(Debug)]
 pub struct ProxyResponse {
     /// HTTP status code
@@ -348,9 +348,63 @@ fn backend_error(e: crate::backend_client::SendError, context: &str) -> anyhow::
     }
 }
 
+/// The proxy speaks plain HTTP to its backends, so a backend's own absolute
+/// redirects (Apache's DirectorySlash and mod_speling) name `http://`, while
+/// every client reached the proxy over TLS, where that redirect is mixed
+/// content a browser refuses. Both listeners send it as `https://` (the scheme
+/// compares without case, RFC 3986 §3.1).
+pub(crate) fn upgrade_backend_location(headers: &mut HeaderMap) {
+    let upgraded = headers
+        .get(hyper::header::LOCATION)
+        .and_then(|loc| loc.to_str().ok())
+        .and_then(|loc| {
+            loc.get(..7)
+                .filter(|scheme| scheme.eq_ignore_ascii_case("http://"))
+                .map(|_| &loc[7..])
+        })
+        .and_then(|rest| hyper::header::HeaderValue::from_str(&format!("https://{rest}")).ok());
+    if let Some(location) = upgraded {
+        headers.insert(hyper::header::LOCATION, location);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn location_after_upgrade(location: &str) -> String {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            hyper::header::LOCATION,
+            hyper::header::HeaderValue::from_str(location).unwrap(),
+        );
+        upgrade_backend_location(&mut headers);
+        headers[hyper::header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_backend_redirect_to_plain_http_is_sent_as_https() {
+        assert_eq!(
+            location_after_upgrade("http://pqcrypta.com/http3-quic/"),
+            "https://pqcrypta.com/http3-quic/"
+        );
+        assert_eq!(
+            location_after_upgrade("HTTP://pqcrypta.com/Docs/"),
+            "https://pqcrypta.com/Docs/"
+        );
+        assert_eq!(
+            location_after_upgrade("https://pqcrypta.com/a"),
+            "https://pqcrypta.com/a"
+        );
+        assert_eq!(location_after_upgrade("/relative/"), "/relative/");
+        assert_eq!(location_after_upgrade("http:"), "http:");
+        let mut none = HeaderMap::new();
+        upgrade_backend_location(&mut none);
+        assert!(none.is_empty());
+    }
 
     #[test]
     fn a_timed_out_send_is_reported_as_a_backend_timeout() {

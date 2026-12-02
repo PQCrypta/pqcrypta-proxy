@@ -759,10 +759,10 @@ fn logged_stream(body: Body, log: crate::access_logger::DeferredAccessLog) -> Bo
 /// A backend's response body on its way to the client. The request keeps its
 /// place on the pool's server until the body has ended, as it does on HTTP/3,
 /// and a body that fails counts against that server.
-struct HeldBody {
-    body: Body,
-    slot: Option<crate::load_balancer::ConnectionSlot>,
-    on_failure: Option<(
+pub(crate) struct HeldBody {
+    pub(crate) body: Body,
+    pub(crate) slot: Option<crate::load_balancer::ConnectionSlot>,
+    pub(crate) on_failure: Option<(
         Arc<LoadBalancer>,
         String,
         Arc<crate::load_balancer::BackendServer>,
@@ -1178,10 +1178,8 @@ fn build_listener_app(
     // access is unchanged through `Deref`.
     let state = Arc::new(state);
 
-    // Initialize compression state
-    let compression_state = CompressionState {
-        config: config.compression.clone(),
-    };
+    // Initialize compression state with the process-wide RFC 9842 dictionary store
+    let compression_state = CompressionState::shared(config.compression.clone());
 
     // Initialize HTTP/3 features state (Early Hints, Priority, Coalescing)
     let http3_features_state = Http3FeaturesState::from_proxy_config(&config.http3);
@@ -2641,9 +2639,10 @@ fn openssl_ech_status(ech_held: bool) -> &'static str {
 }
 
 /// The rustls acceptor the OpenSSL listener hands the ClientHellos it cannot
-/// serve to (an ECH offer, a signature_algorithms_cert it would refuse), the
+/// serve to (an ECH offer, a signature_algorithms_cert it would refuse, or a
+/// delegated_credential offer for a certificate that allows delegation), the
 /// config ids it holds ECH keys for (none on a node without keys), and the
-/// certificates rustls serves, which judge the second.
+/// certificates rustls serves.
 #[cfg(feature = "pqc")]
 #[derive(Clone)]
 struct EchRoute {
@@ -2887,7 +2886,10 @@ async fn handle_pqc_fingerprinted_connection<S>(
         let hello = &peek_buf[..peek_len];
         let ech =
             !route.config_ids.is_empty() && crate::ech_config::offered_config_id(hello).is_some();
-        if ech || route.resolver.refused_for_cert_signatures(hello) {
+        if ech
+            || route.resolver.refused_for_cert_signatures(hello)
+            || route.resolver.serves_delegated_credential(hello)
+        {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             handle_fingerprinted_connection(
                 stream,
@@ -3871,44 +3873,10 @@ async fn proxy_handler(
         // rather than each going to the backend (ResponseCache::lookup).
         let _leading: Option<crate::cache::Leading> =
             if let Some(plan) = cache_plan.as_ref().filter(|plan| plan.lookup) {
-                let conditional =
-                    |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
-                let (found, leading) = state
+                let (stored, leading) = state
                     .cache
-                    .lookup(
-                        plan,
-                        &method,
-                        &path,
-                        conditional(header::IF_NONE_MATCH),
-                        conditional(header::IF_MODIFIED_SINCE),
-                    )
+                    .lookup_response(plan, &method, &path, &headers)
                     .await;
-                let stored = match found {
-                    crate::cache::CacheLookup::Hit {
-                        status,
-                        headers: kept,
-                        body,
-                        age_secs,
-                    } => Some(crate::cache::hit_response(
-                        method == Method::HEAD,
-                        status,
-                        &kept,
-                        body,
-                        age_secs,
-                    )),
-                    crate::cache::CacheLookup::NotModified {
-                        etag,
-                        last_modified,
-                        cache_control,
-                        age_secs,
-                    } => Some(crate::cache::not_modified_response(
-                        etag,
-                        last_modified,
-                        cache_control,
-                        age_secs,
-                    )),
-                    crate::cache::CacheLookup::Miss => None,
-                };
                 if let Some(mut resp) = stored {
                     // The entry may have been stored by another transport, as the
                     // backend sent it: what the route does to a response's
@@ -4397,18 +4365,7 @@ async fn proxy_handler(
                 // body reaches its end.
                 let incoming_body = crate::backend_client::ReleaseOnEnd::new(incoming_body, lease);
 
-                // The TLS-terminating proxy speaks plain HTTP to the backend, so the
-                // backend's self-referential redirects (Apache mod_speling case-fixes,
-                // DirectorySlash, etc.) come back as `Location: http://…`. Clients are
-                // always on HTTPS, so an http:// redirect is unusable and is blocked by
-                // the browser as mixed content. Upgrade the redirect scheme to https.
-                if let Some(loc) = parts.headers.get(header::LOCATION) {
-                    if let Some(rest) = loc.to_str().ok().and_then(|s| s.strip_prefix("http://")) {
-                        if let Ok(fixed) = HeaderValue::from_str(&format!("https://{rest}")) {
-                            parts.headers.insert(header::LOCATION, fixed);
-                        }
-                    }
-                }
+                crate::proxy::upgrade_backend_location(&mut parts.headers);
 
                 // SSE / chunked-streaming fast path: skip buffering and pipe the body
                 // directly to the client. Buffering an SSE stream would hold the entire
@@ -4715,11 +4672,12 @@ async fn proxy_handler(
                         let (parts, body) = match &cache_plan {
                             Some(plan) if method == Method::GET => state
                                 .cache
-                                .store_or_stream(
+                                .store_or_stream_for_listener(
                                     plan,
                                     request_id.as_ref().map(|(name, _)| name),
                                     parts,
                                     body,
+                                    Some(&state.config.compression),
                                 )
                                 .await
                                 .into_parts(),

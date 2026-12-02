@@ -342,6 +342,8 @@ pub(super) struct H3ConnHeaders {
     /// `x-pqc-enabled`: whether this handshake was post-quantum, as the TCP
     /// listeners report it.
     pub(super) pqc_enabled: HeaderValue,
+    /// Shared compression config and process-wide RFC 9842 dictionary store.
+    pub(super) compression: crate::compression::CompressionState,
     /// The Host value forwarded to the backend, for the first host this
     /// connection asked for. A connection nearly always asks for one host;
     /// another one is simply built per request.
@@ -378,6 +380,7 @@ impl H3ConnHeaders {
             client_name: value(fingerprint.client_name.as_deref()),
             client_cert: std::sync::OnceLock::new(),
             pqc_enabled: HeaderValue::from_static(if pqc { "true" } else { "false" }),
+            compression: crate::compression::CompressionState::shared(config.compression.clone()),
             host: std::sync::OnceLock::new(),
         }
     }
@@ -791,6 +794,35 @@ fn resolve_route_policy(
 /// so Grafana answered over HTTP/3 with two of each cross-origin policy, and
 /// a cache hit got none of its route's overrides at all (a cached font
 /// without its `access-control-allow-origin: *`).
+pub(super) fn apply_response_policy_headers_to_map(
+    h: &mut http::HeaderMap,
+    route: Option<&crate::config::RouteConfig>,
+    set: &crate::http_listener::layers::ResponseHeaderSet,
+    server: Option<&HeaderValue>,
+    host: Option<&str>,
+    path: &str,
+) {
+    let owned = route.map(crate::http_listener::layers::RouteOwnedHeaders::of);
+    if let Some(route) = route {
+        for (key, value) in &route.headers_override {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(key.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                h.insert(name, val);
+            }
+        }
+        if route.stripe_compatibility {
+            h.remove("cross-origin-embedder-policy");
+            h.remove("cross-origin-opener-policy");
+        }
+    }
+    set.apply(h, set.is_addin(host, path), owned.as_ref());
+    if let Some(server) = server {
+        h.insert(header::SERVER, server.clone());
+    }
+}
+
 pub(super) fn apply_response_policy_headers(
     mut builder: http::response::Builder,
     route: Option<&crate::config::RouteConfig>,
@@ -800,25 +832,7 @@ pub(super) fn apply_response_policy_headers(
     path: &str,
 ) -> http::response::Builder {
     if let Some(h) = builder.headers_mut() {
-        let owned = route.map(crate::http_listener::layers::RouteOwnedHeaders::of);
-        if let Some(route) = route {
-            for (key, value) in &route.headers_override {
-                if let (Ok(name), Ok(val)) = (
-                    HeaderName::from_bytes(key.as_bytes()),
-                    HeaderValue::from_str(value),
-                ) {
-                    h.insert(name, val);
-                }
-            }
-            if route.stripe_compatibility {
-                h.remove("cross-origin-embedder-policy");
-                h.remove("cross-origin-opener-policy");
-            }
-        }
-        set.apply(h, set.is_addin(host, path), owned.as_ref());
-        if let Some(server) = server {
-            h.insert(header::SERVER, server.clone());
-        }
+        apply_response_policy_headers_to_map(h, route, set, server, host, path);
     }
     builder
 }
