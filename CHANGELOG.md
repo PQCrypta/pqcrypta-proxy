@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.30.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.29.0...v0.30.0) (2026-12-02)
+
+
+### Features
+
+* **headers:** Reporting-Endpoints, the W3C Reporting API's named endpoints ([e033f60](https://github.com/PQCrypta/pqcrypta-proxy/commit/e033f609c13124fcfd1462440490623c42af4144))
+
+
+### Bug Fixes
+
+* **deps:** pin-project-lite 0.2.19, 0.2.18 having been yanked ([e033f60](https://github.com/PQCrypta/pqcrypta-proxy/commit/e033f609c13124fcfd1462440490623c42af4144))
+* **webtransport:** the WAF reads a session's operation as the JSON request it is forwarded as ([e033f60](https://github.com/PQCrypta/pqcrypta-proxy/commit/e033f609c13124fcfd1462440490623c42af4144))
+
 ## [0.29.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.28.1...v0.29.0) (2026-12-02)
 
 
