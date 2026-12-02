@@ -53,6 +53,8 @@ pub(super) struct Arrival {
 pub(super) struct Services {
     pub config: Arc<ProxyConfig>,
     pub backend_pool: Arc<BackendPool>,
+    /// The backend pools a session's route may name
+    pub load_balancer: Arc<crate::load_balancer::LoadBalancer>,
     pub security: Arc<SecurityState>,
     pub advanced_rate_limiter: Arc<AdvancedRateLimiter>,
 }
@@ -137,6 +139,7 @@ pub(super) async fn serve(arrival: Arrival, services: Services) {
     let Services {
         config,
         backend_pool,
+        load_balancer,
         security,
         advanced_rate_limiter,
     } = services;
@@ -310,6 +313,7 @@ pub(super) async fn serve(arrival: Arrival, services: Services) {
         route.map(crate::webtransport_server::WtTarget::of),
         Arc::clone(&config),
         backend_pool,
+        load_balancer,
         Some((*security).clone()),
     )
     .await;
