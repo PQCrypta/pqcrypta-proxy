@@ -1727,7 +1727,10 @@ own policies (Grafana) answered over HTTP/3 with two contradictory values of
 each, which a browser treats as none.
 
 Every value is optional: **an empty string omits that header** on every
-transport. `accept_ch`, `nel`, `report_to` and `priority` are empty unless set,
+transport. `accept_ch`, `nel`, `report_to`, `reporting_endpoints` and `priority`
+are empty unless set (`reporting_endpoints`, the W3C Reporting API's named
+endpoints, is sent only where the backend sent none, so a page's own wins; keep
+`report_to` beside it while `nel` is set, as browsers read NEL's group from it),
 and the Outlook add-in exception (`addin_hosts`, `addin_path_prefix`,
 `addin_csp`) is off unless all three are configured. `server_timing_enabled`
 adds a `Server-Timing` metric whose description is `server_timing_desc`. The set

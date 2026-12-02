@@ -329,6 +329,11 @@ nel = '{"report_to":"default","max_age":86400,"include_subdomains":true}'
 # endpoints: Array of URLs to receive reports
 report_to = '{"group":"default","max_age":86400,"endpoints":[{"url":"https://example.com/reports"}]}'
 
+# Reporting-Endpoints (W3C Reporting API): named endpoints for every other
+# report (a CSP report-to directive names one), superseding Report-To for all
+# but NEL. Sent only where the backend sent none, so a page's own wins.
+reporting_endpoints = 'default="https://example.com/reports"'
+
 # HTTP/3 Priority (RFC 9218) for response prioritization
 # Format: "u=<urgency>, i" where:
 #   urgency: 0-7 (0=highest priority, 7=lowest)

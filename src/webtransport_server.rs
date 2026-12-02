@@ -838,15 +838,17 @@ async fn proxy_request(
     // same backends (/encrypt, /decrypt, …) as an HTTP request, so it is an
     // attack surface on those backends and must clear the same WAF the HTTP and
     // HTTP/3 paths run, under the policy of the route its path is on (that
-    // route's WAF switch and mode). The payload is treated as the request
-    // body; there are no HTTP headers on a WT frame, so the header map is
-    // empty. When no security state is attached (WAF disabled) this is a no-op.
+    // route's WAF switch and mode). The payload is the request body, and the
+    // headers are those that describe it as it is forwarded: a WT frame has
+    // none, and an empty map made every operation a body without a
+    // Content-Type, which CRS 920640 blocks. When no security state is
+    // attached (WAF disabled) this is a no-op.
     if let Some(sec) = security {
         if sec.waf().is_some() {
             let ip = crate::security::canonical_addr(remote_addr).ip();
             let is_pentest =
                 crate::config::ip_list_contains(&sec.config.read().pentest_bypass_ips, &ip);
-            let headers = axum::http::HeaderMap::new();
+            let headers = forwarded_body_headers(data.len());
             let view = crate::security::SecurityRequestView {
                 ip,
                 peer_port: Some(remote_addr.port()),
@@ -956,7 +958,10 @@ async fn forward_to_backend(
 
     // Create headers for the request
     let mut headers = HashMap::new();
-    headers.insert("Content-Type".to_string(), "application/json".to_string());
+    headers.insert(
+        "Content-Type".to_string(),
+        FORWARDED_CONTENT_TYPE.to_string(),
+    );
     headers.insert("X-Forwarded-For".to_string(), remote_addr.ip().to_string());
     headers.insert(
         "X-WebTransport-Proxy".to_string(),
@@ -978,8 +983,91 @@ async fn forward_to_backend(
     Ok(response)
 }
 
+/// The Content-Type of a session's operation as its backend receives it:
+/// `forward_to_backend` sends every one as a JSON request.
+const FORWARDED_CONTENT_TYPE: &str = "application/json";
+
+/// The headers the WAF reads on a session's operation: those of the request
+/// the proxy forwards that describe its body (the credential it adds is not
+/// the client's, and stays out).
+fn forwarded_body_headers(len: usize) -> axum::http::HeaderMap {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(FORWARDED_CONTENT_TYPE),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_LENGTH,
+        axum::http::HeaderValue::from(len),
+    );
+    headers
+}
+
 #[cfg(test)]
 mod tests {
+    /// A session's operation reaches the WAF as the JSON request it is
+    /// forwarded as. With no headers, CRS 920640 (a body without a
+    /// Content-Type) refused every one, key generation on /streaming/
+    /// among them.
+    #[test]
+    fn an_operation_reaches_the_waf_as_the_json_request_it_is_forwarded_as() {
+        let dir = std::env::temp_dir().join(format!("wt-waf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let entry = dir.join("main.conf");
+        // 920640 as CRS 4.30 writes it, denying on its own
+        std::fs::write(
+            &entry,
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecRule REQUEST_BODY_LENGTH \"@gt 0\" \"id:920640,phase:2,deny,status:400,chain\"\n\
+             \x20   SecRule &REQUEST_HEADERS:Content-Type \"@eq 0\" \"t:none\"\n",
+        )
+        .expect("rules written");
+        let config = crate::config::WafConfig {
+            enabled: true,
+            crs: crate::config::WafCrsConfig {
+                enabled: true,
+                mode: "block".to_string(),
+                entry: entry.display().to_string(),
+            },
+            ..Default::default()
+        };
+        let engine = crate::waf::WafEngine::new(&config);
+        let body = br#"{"algorithm":"ml-kem-1024","format":"base64"}"#;
+        let explain = |headers: &axum::http::HeaderMap| {
+            engine.explain(&crate::waf::WafRequest {
+                method: "POST",
+                path: "/keys/generate",
+                query: "",
+                headers,
+                body: Some(body),
+                skip_bot_ua_check: true,
+                generic_client_allowed: true,
+                mode_override: None,
+                version: Some(http::Version::HTTP_3),
+                authority: Some("api.example"),
+            })
+        };
+        // CRS's verdict is its own part of the explanation
+        let fires = |x: &crate::waf::WafExplanation| {
+            x.crs
+                .as_ref()
+                .is_some_and(|c| c.denied || c.rules.iter().any(|r| r.contains("920640")))
+        };
+        let bare = explain(&axum::http::HeaderMap::new());
+        assert!(
+            fires(&bare) && bare.would_block,
+            "the rule is loaded and refuses a body alone: {:?}",
+            bare.crs
+        );
+        let forwarded = explain(&forwarded_body_headers(body.len()));
+        assert!(
+            !fires(&forwarded) && !forwarded.would_block,
+            "{:?}",
+            forwarded.crs
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// An origin's entry is there while it has a session, and gone with its
     /// last: the table holds the origins in use, not every one ever sent
     #[test]

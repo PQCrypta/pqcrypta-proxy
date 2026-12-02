@@ -243,6 +243,7 @@
     "priority": "",
     "referrer_policy": "strict-origin-when-cross-origin",
     "report_to": "",
+    "reporting_endpoints": "",
     "server_timing_desc": "PQ Crypta Processing",
     "server_timing_enabled": true,
     "x_content_type_options": "nosniff",
