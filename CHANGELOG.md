@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.29.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.28.1...v0.29.0) (2026-12-02)
+
+
+### Features
+
+* **compression:** one response pipeline for both listeners, with zstd and dictionary compression ([#347](https://github.com/PQCrypta/pqcrypta-proxy/issues/347)) ([0477ed3](https://github.com/PQCrypta/pqcrypta-proxy/commit/0477ed3a4920e1447fa596cc4a86c1f71959d9c1))
+
 ## [0.28.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.28.0...v0.28.1) (2026-11-30)
 
 
