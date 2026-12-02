@@ -257,7 +257,7 @@ impl ResponseHeaderSet {
             }
         }
 
-        let table: [(HeaderName, &str, HeaderRule); 16] = [
+        let table: [(HeaderName, &str, HeaderRule); 17] = [
             (
                 header::STRICT_TRANSPORT_SECURITY,
                 &config.hsts,
