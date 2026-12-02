@@ -338,6 +338,13 @@ impl ResponseHeaderSet {
                 &config.report_to,
                 HeaderRule::Always,
             ),
+            // A page that names its own endpoints (its CSP's report-to
+            // directive refers to them by name) keeps them.
+            (
+                HeaderName::from_static("reporting-endpoints"),
+                &config.reporting_endpoints,
+                HeaderRule::IfAbsent,
+            ),
         ];
         let mut entries: Vec<_> = table
             .into_iter()
@@ -1008,5 +1015,48 @@ mod alt_svc_tcp_tests {
             crate::path_canon::PathCanon::from(&crate::config::ServerConfig::default())
         )
         .is_empty());
+    }
+
+    #[test]
+    fn reporting_endpoints_beside_report_to_and_a_pages_own_kept() {
+        let canon = crate::path_canon::PathCanon::from(&crate::config::ServerConfig::default());
+        let h = crate::config::HeadersConfig {
+            nel: r#"{"report_to":"default","max_age":86400}"#.into(),
+            report_to: r#"{"group":"default","max_age":86400,"endpoints":[{"url":"https://r.example/reports"}]}"#.into(),
+            reporting_endpoints: r#"default="https://r.example/reports""#.into(),
+            ..Default::default()
+        };
+        let set = super::ResponseHeaderSet::from_config(&h, canon);
+
+        // A backend that names none: both, Report-To kept for NEL
+        let mut headers = super::HeaderMap::new();
+        set.apply(&mut headers, false, None);
+        assert_eq!(
+            headers["reporting-endpoints"],
+            r#"default="https://r.example/reports""#
+        );
+        assert!(headers.contains_key("report-to"));
+        assert!(headers.contains_key("nel"));
+
+        // A page that names its own endpoints (its CSP's report-to refers to
+        // them) keeps them
+        let mut headers = super::HeaderMap::new();
+        headers.insert(
+            "reporting-endpoints",
+            super::HeaderValue::from_static(r#"csp="https://page.example/csp""#),
+        );
+        set.apply(&mut headers, false, None);
+        assert_eq!(headers.get_all("reporting-endpoints").iter().count(), 1);
+        assert_eq!(
+            headers["reporting-endpoints"],
+            r#"csp="https://page.example/csp""#
+        );
+
+        // Unset, it is not sent
+        let set =
+            super::ResponseHeaderSet::from_config(&crate::config::HeadersConfig::default(), canon);
+        let mut headers = super::HeaderMap::new();
+        set.apply(&mut headers, false, None);
+        assert!(!headers.contains_key("reporting-endpoints"));
     }
 }

@@ -3683,6 +3683,15 @@ pub struct HeadersConfig {
     #[serde(default)]
     pub report_to: String,
 
+    /// Reporting-Endpoints header (W3C Reporting API): named endpoints for a
+    /// page's reports, e.g. `default="https://example.com/reports"`, which a
+    /// CSP `report-to` directive and the other Reporting API reports name.
+    /// It supersedes Report-To for every report but NEL's, which browsers
+    /// still read from Report-To, so a configuration with `nel` keeps both.
+    /// Sent only where the backend sent none, so a page's own wins.
+    #[serde(default)]
+    pub reporting_endpoints: String,
+
     /// Priority header for HTTP/3 response prioritization (RFC 9218)
     /// Format: `u=<urgency>, i` where urgency is 0-7 and i indicates incremental
     #[serde(default)]
@@ -3749,7 +3758,8 @@ impl Default for HeadersConfig {
             server_timing_enabled: true,
             server_timing_desc: default_server_timing_desc(),
 
-            // Accept-CH, NEL, Report-To and Priority are empty by default, the same
+            // Accept-CH, NEL, Report-To, Reporting-Endpoints and Priority are
+            // empty by default, the same
             // value `#[serde(default)]` gives each field when a `[headers]` section
             // omits it. The two used to disagree: a config with no `[headers]`
             // section at all took these from here, and this default pointed every
@@ -3757,6 +3767,7 @@ impl Default for HeadersConfig {
             accept_ch: String::new(),
             nel: String::new(),
             report_to: String::new(),
+            reporting_endpoints: String::new(),
             priority: String::new(),
 
             // Outlook add-in surface exception
@@ -5310,6 +5321,11 @@ impl ProxyConfig {
                 "content-security-policy",
                 "access-control-allow-origin",
                 "cache-control",
+                "accept-ch",
+                "nel",
+                "report-to",
+                "reporting-endpoints",
+                "priority",
             ];
             let bad: Vec<String> = self
                 .routes
