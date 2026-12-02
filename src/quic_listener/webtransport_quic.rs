@@ -314,6 +314,9 @@ pub(super) async fn serve(arrival: Arrival, services: Services) {
         Arc::clone(&config),
         backend_pool,
         load_balancer,
+        // The client indication carries no request headers: what
+        // `session_request` holds is the proxy's own derivation
+        None,
         Some((*security).clone()),
     )
     .await;
