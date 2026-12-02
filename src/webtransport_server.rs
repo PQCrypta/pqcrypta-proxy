@@ -804,12 +804,29 @@ async fn proxy_request(
         });
         return Ok(serde_json::to_vec(&response)?);
     }
-    let forward_path = match operation {
-        Some("encrypt") => "/encrypt",
-        Some("decrypt") => "/decrypt",
-        Some("generate_keys" | "keygen") => "/keys/generate",
-        Some("health") => "/health",
-        _ => session.path.as_str(),
+    // An operation's backend path, and the method and body it is sent with:
+    // one that acts on what it carries goes with the route's method and the
+    // payload; health reads the backend's state, a GET with no body (as the
+    // backend answers it, and nothing else)
+    let (forward_path, reads) = match operation {
+        Some("encrypt") => ("/encrypt", false),
+        Some("decrypt") => ("/decrypt", false),
+        Some("generate_keys" | "keygen") => ("/keys/generate", false),
+        Some("health") => ("/health", true),
+        _ => (session.path.as_str(), false),
+    };
+    let forward = if reads {
+        Forward {
+            path: forward_path,
+            method: &http::Method::GET,
+            body: &[],
+        }
+    } else {
+        Forward {
+            path: forward_path,
+            method: session.method(),
+            body: data,
+        }
     };
 
     // Each stream or datagram request is a request: refused from an address
@@ -854,15 +871,15 @@ async fn proxy_request(
             let ip = crate::security::canonical_addr(remote_addr).ip();
             let is_pentest =
                 crate::config::ip_list_contains(&sec.config.read().pentest_bypass_ips, &ip);
-            let headers = forwarded_body_headers(data.len());
+            let headers = forwarded_body_headers(forward.body.len());
             let view = crate::security::SecurityRequestView {
                 ip,
                 peer_port: Some(remote_addr.port()),
-                method: session.method().as_str(),
+                method: forward.method.as_str(),
                 path: forward_path,
                 query: "",
                 headers: &headers,
-                body: Some(data),
+                body: Some(forward.body),
                 version: Some(http::Version::HTTP_3),
                 authority: session.host.as_deref(),
             };
@@ -870,7 +887,7 @@ async fn proxy_request(
                 config,
                 session.host.as_deref(),
                 forward_path,
-                session.method(),
+                forward.method,
             );
             if let crate::security::SecurityDecision::WafBlock { rule } =
                 sec.inspect_body(&view, &policy, is_pentest)
@@ -895,8 +912,7 @@ async fn proxy_request(
         .filter(|_| operation.is_some())
         .and_then(request_credential);
     forward_to_backend(
-        data,
-        forward_path,
+        &forward,
         session,
         credential.as_deref(),
         remote_addr,
@@ -904,6 +920,14 @@ async fn proxy_request(
         backend_pool,
     )
     .await
+}
+
+/// What a session's payload is forwarded as: the backend path, and the
+/// method and body the request carries there
+struct Forward<'a> {
+    path: &'a str,
+    method: &'a http::Method,
+    body: &'a [u8],
 }
 
 /// The API key a WebTransport request carries in its body ("api_key"),
@@ -926,17 +950,17 @@ fn request_credential(request: &serde_json::Value) -> Option<String> {
 /// A session no WebTransport route covers has no backend, and what it sends
 /// is answered here: nothing is forwarded on a guess.
 async fn forward_to_backend(
-    data: &[u8],
-    path: &str,
+    forward: &Forward<'_>,
     session: &SessionRoute,
     api_key: Option<&str>,
     remote_addr: SocketAddr,
     config: &Arc<ProxyConfig>,
     backend_pool: &Arc<BackendPool>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let Forward { path, method, body } = *forward;
     let Some(WtTarget {
         backend: backend_name,
-        method,
+        ..
     }) = session.target.as_ref()
     else {
         debug!(
@@ -983,7 +1007,7 @@ async fn forward_to_backend(
                 host: session.host.as_deref().unwrap_or_default(),
                 client_ip: remote_addr.ip(),
                 headers,
-                body: data,
+                body,
             },
             backend_pool,
         )
@@ -996,14 +1020,33 @@ async fn forward_to_backend(
             )
         })?;
         backend_pool
-            .proxy_http(backend, method.as_str(), path, headers, data)
+            .proxy_http_full(backend, method.as_str(), path, headers, body)
             .await
             .map_err(|e| format!("Backend proxy error: {}", e))?
     };
 
-    debug!("✅ Backend response received ({} bytes)", response.len());
+    debug!(
+        "✅ Backend response received ({} bytes, status {})",
+        response.body.len(),
+        response.status
+    );
 
-    Ok(response)
+    Ok(session_answer(response.status, &response.body)?)
+}
+
+/// What a session receives for a backend's answer: its body, as the backend
+/// wrote it; and for a refusal with no body (a 405 has none) a JSON answer
+/// that says so, where the client would otherwise read nothing.
+fn session_answer(status: u16, body: &[u8]) -> serde_json::Result<Vec<u8>> {
+    if body.is_empty() && !(200..300).contains(&status) {
+        return serde_json::to_vec(&json!({
+            "success": false,
+            "error": format!("The backend answered {status}"),
+            "status": status,
+            "webtransport": true,
+        }));
+    }
+    Ok(body.to_vec())
 }
 
 /// One operation of a session, as a pool member receives it
@@ -1029,7 +1072,7 @@ async fn forward_to_pool(
     name: &str,
     operation: PoolOperation<'_>,
     backend_pool: &BackendPool,
-) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<crate::proxy::ProxyResponse, Box<dyn std::error::Error + Send + Sync>> {
     // A session's operation carries no request headers of its own (no
     // cookie, no query): the client's address is what places it
     let ctx = SelectionContext::for_request(
@@ -1060,7 +1103,7 @@ async fn forward_to_pool(
         match sent {
             Ok(response) => {
                 pools.record_response(name, &chosen.server, started.elapsed(), response.status);
-                return Ok(response.body.to_vec());
+                return Ok(response);
             }
             Err(error) => {
                 let unreached = error.is::<crate::proxy::BackendUnreached>();
@@ -1110,6 +1153,67 @@ fn forwarded_body_headers(len: usize) -> axum::http::HeaderMap {
 
 #[cfg(test)]
 mod tests {
+    /// The health operation reads the backend's state: a GET with no body,
+    /// whatever method the route sends payloads with. Sent as the route's
+    /// POST, the API answered 405 with no body, and the session read nothing.
+    #[tokio::test]
+    async fn the_health_operation_is_a_get_and_a_bodiless_refusal_is_answered() {
+        use super::*;
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async { r#"{"status":"healthy"}"# }),
+            )
+            .route(
+                "/keys/generate",
+                axum::routing::post(|| async { axum::http::StatusCode::METHOD_NOT_ALLOWED }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut config = ProxyConfig::default();
+        config.backends.insert(
+            "api".into(),
+            toml::from_str(&format!(
+                r#"
+                name = "api"
+                type = "http1"
+                address = "{address}"
+                "#
+            ))
+            .expect("backend"),
+        );
+        let config = Arc::new(config);
+        let backend_pool = Arc::new(BackendPool::new(&config));
+        let session = SessionRoute {
+            host: Some("api.example".into()),
+            path: "/webtransport".into(),
+            target: Some(WtTarget {
+                backend: "api".into(),
+                method: http::Method::POST,
+            }),
+            buffered: Arc::new(AtomicUsize::new(0)),
+            pools: Arc::new(LoadBalancer::new(Arc::default())),
+        };
+        let client: SocketAddr = "198.51.100.7:50000".parse().expect("address");
+        let ask = |data: &'static [u8]| {
+            let (session, config, backend_pool) = (&session, &config, &backend_pool);
+            async move {
+                let answer = proxy_request(data, session, client, config, backend_pool, &None)
+                    .await
+                    .expect("answered");
+                serde_json::from_slice::<serde_json::Value>(&answer).expect("JSON")
+            }
+        };
+        assert_eq!(ask(br#"{"operation":"health"}"#).await["status"], "healthy");
+        let refused = ask(br#"{"operation":"generate_keys","algorithm":"x"}"#).await;
+        assert_eq!(refused["success"], false, "{refused}");
+        assert_eq!(refused["status"], 405, "{refused}");
+    }
+
     /// A route whose backend names a pool (the API's pair, since it became
     /// one) has each operation answered by a member of it, a member that
     /// cannot be reached passed over for one that can. Pools were never
@@ -1176,8 +1280,11 @@ mod tests {
         // Round robin offers the unreachable member first to one of the two
         for _ in 0..2 {
             let answer = forward_to_backend(
-                body,
-                "/keys/generate",
+                &Forward {
+                    path: "/keys/generate",
+                    method: &http::Method::POST,
+                    body,
+                },
                 &session,
                 None,
                 client,
