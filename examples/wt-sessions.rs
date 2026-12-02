@@ -51,16 +51,24 @@ struct Args {
     /// An operation the first held session sends to the route's backend.
     #[arg(long)]
     operation: Option<String>,
+    /// User-Agent header the sessions are opened with, as a browser's are:
+    /// the WAF judges each operation of a session by the headers it opened
+    /// with.
+    #[arg(long)]
+    user_agent: Option<String>,
 }
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn options(args: &Args) -> ConnectOptions {
-    let builder = ConnectOptions::builder(&args.wt_url);
-    match &args.origin {
-        Some(o) => builder.add_header("origin", o).build(),
-        None => builder.build(),
+    let mut builder = ConnectOptions::builder(&args.wt_url);
+    if let Some(o) = &args.origin {
+        builder = builder.add_header("origin", o);
     }
+    if let Some(ua) = &args.user_agent {
+        builder = builder.add_header("user-agent", ua);
+    }
+    builder.build()
 }
 
 #[tokio::main]
