@@ -10,16 +10,17 @@
 //! information), and sets a level:
 //!
 //! - [`Level::Elevated`]: at 80 % of `MemoryHigh` (70 % of `MemoryMax` where
-//!   there is no `MemoryHigh`), or stalled 20 % of the time. No response is
-//!   cached and the cache is cut to half its budget; the request bodies held
+//!   there is no `MemoryHigh`), or stalled 20 % of the time. No response or
+//!   compression dictionary is stored, and both the response cache and
+//!   dictionary store are cut to half their budgets; the request bodies held
 //!   at once may take half theirs; connections with nothing in flight are
 //!   closed (HTTP/1.1 closed, HTTP/2 and HTTP/3 sent GOAWAY), and the others
 //!   once they have been idle 5 s instead of the configured idle time; the
 //!   allocator returns what has been freed to the system.
 //! - [`Level::Critical`]: at 95 % of `MemoryHigh` or 90 % of `MemoryMax`. As
-//!   above, with the cache emptied, request bodies held to an eighth of
-//!   their budget, and new connections refused but from exempt addresses
-//!   (the operator's own), on every listener.
+//!   above, with the response cache and dictionary store emptied, request
+//!   bodies held to an eighth of their budget, and new connections refused
+//!   but from exempt addresses (the operator's own), on every listener.
 //!
 //! A level is left only well below where it is entered, so the proxy does not
 //! flap at a threshold, and while it lasts the relief is applied again every
@@ -403,9 +404,13 @@ pub fn spawn() {
     });
 }
 
-/// Give up what the proxy keeps that it can do without, at `level`.
-fn relieve(level: Level) {
-    if let Some(cache) = crate::cache::built() {
+/// Apply response-cache and compression-dictionary relief for `level`.
+fn relieve_stores(
+    level: Level,
+    cache: Option<&crate::cache::ResponseCache>,
+    dicts: Option<&crate::compression::DictionaryStore>,
+) {
+    if let Some(cache) = cache {
         match level {
             Level::Normal => {}
             Level::Elevated => cache.shrink_to_half(),
@@ -414,6 +419,23 @@ fn relieve(level: Level) {
             }
         }
     }
+    if let Some(dicts) = dicts {
+        match level {
+            Level::Normal => {}
+            Level::Elevated => dicts.shrink_to_half(),
+            Level::Critical => dicts.clear(),
+        }
+    }
+    if level != Level::Normal {
+        crate::compression::clear_prepared_dcb();
+    }
+}
+
+/// Give up what the proxy keeps that it can do without, at `level`.
+fn relieve(level: Level) {
+    let cache = crate::cache::built();
+    let dicts = crate::compression::dictionaries_if_initialized();
+    relieve_stores(level, cache.as_deref(), dicts.as_deref());
     RELIEF.send_modify(|generation| *generation = generation.wrapping_add(1));
     return_freed_memory(level == Level::Critical);
 }
@@ -520,5 +542,74 @@ mod tests {
         );
         assert_eq!(parse_stall("some avg10=7.5 avg60=0 total=0\n"), Some(750));
         assert_eq!(parse_stall("full avg10=3.00\n"), None);
+    }
+
+    #[test]
+    fn relief_shrinks_and_clears_cache_and_dictionary_store() {
+        use bytes::Bytes;
+
+        let cache = crate::cache::ResponseCache::new(crate::cache::ResponseCacheConfig {
+            enabled: true,
+            max_size_mb: 1,
+            ..Default::default()
+        });
+        let fresh = vec![("cache-control".to_string(), "max-age=60".to_string())];
+        for i in 0..12 {
+            cache.put(
+                &crate::cache::ResponseCache::build_key("GET", "pqcrypta.com", &format!("/p-{i}")),
+                200,
+                &fresh,
+                Bytes::from(vec![b'x'; 64 * 1024]),
+            );
+        }
+        assert!(cache.stats().1 > 512 * 1024);
+
+        let dicts = crate::compression::DictionaryStore::new(4096, 8);
+        let ha = dicts
+            .insert(
+                Bytes::from(vec![b'a'; 1200]),
+                "/js/a.js".into(),
+                None,
+                Some("pqcrypta.com"),
+            )
+            .unwrap();
+        let hb = dicts
+            .insert(
+                Bytes::from(vec![b'b'; 1200]),
+                "/js/b.js".into(),
+                None,
+                Some("pqcrypta.com"),
+            )
+            .unwrap();
+        let hc = dicts
+            .insert(
+                Bytes::from(vec![b'c'; 1200]),
+                "/js/c.js".into(),
+                None,
+                Some("pqcrypta.com"),
+            )
+            .unwrap();
+        assert!(dicts.get(&ha, Some("pqcrypta.com")).is_some());
+        assert_eq!(dicts.len(), 3);
+        assert_eq!(dicts.total_bytes(), 3600);
+
+        let before_cache = cache.stats();
+        relieve_stores(Level::Normal, Some(&cache), Some(&dicts));
+        assert_eq!(cache.stats(), before_cache);
+        assert_eq!(dicts.len(), 3);
+        assert_eq!(dicts.total_bytes(), 3600);
+
+        relieve_stores(Level::Elevated, Some(&cache), Some(&dicts));
+        assert!(cache.stats().1 <= 512 * 1024);
+        assert!(dicts.total_bytes() <= 2048);
+        assert_eq!(dicts.len(), 1);
+        assert!(dicts.get(&ha, Some("pqcrypta.com")).is_some());
+        assert!(dicts.get(&hb, Some("pqcrypta.com")).is_none());
+        assert!(dicts.get(&hc, Some("pqcrypta.com")).is_none());
+
+        relieve_stores(Level::Critical, Some(&cache), Some(&dicts));
+        assert_eq!(cache.stats(), (0, 0));
+        assert!(dicts.is_empty());
+        assert_eq!(dicts.total_bytes(), 0);
     }
 }

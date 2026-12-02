@@ -730,6 +730,52 @@ impl MultiDomainCertResolver {
                 })
             })
     }
+
+    /// Whether this resolver holds a minted RFC 9345 delegated credential
+    /// matching the `delegated_credential` extension (`0x0022`) in the
+    /// ClientHello `record`.
+    ///
+    /// Used by the OpenSSL TCP listener to hand eligible handshakes to the
+    /// rustls acceptor so TCP and QUIC serve delegated credentials uniformly.
+    pub fn serves_delegated_credential(&self, record: &[u8]) -> bool {
+        use crate::client_hello::{extension, server_name, u16_list};
+        let Some(dc_codes) = extension(record, 0x0022).and_then(u16_list) else {
+            return false;
+        };
+        if dc_codes.is_empty() {
+            return false;
+        }
+        let dc_schemes: Vec<rustls::SignatureScheme> = dc_codes
+            .into_iter()
+            .map(rustls::SignatureScheme::from)
+            .collect();
+        let offered: Vec<rustls::SignatureScheme> = extension(record, 0x000d)
+            .and_then(u16_list)
+            .unwrap_or_default()
+            .into_iter()
+            .map(rustls::SignatureScheme::from)
+            .collect();
+        self.refresh_delegated_credentials();
+        let now = UnixTime::now().as_secs();
+        let certs = self.certs.read();
+        let domain = match server_name(record) {
+            Some(sni) => covering_name(&certs.by_name, &sni),
+            None => certs
+                .by_address
+                .as_deref()
+                .or(self.default_domain.as_deref())
+                .and_then(|d| certs.by_name.get(d)),
+        };
+        let Some(domain) = domain else {
+            return false;
+        };
+        let key = choose_certified_key(domain, &offered);
+        key.delegated_credentials.iter().any(|dc| {
+            dc.expires().as_secs() > now
+                && dc_schemes.contains(&dc.scheme())
+                && offered.contains(&dc.algorithm())
+        })
+    }
 }
 
 impl rustls::server::ResolvesServerCert for MultiDomainCertResolver {
@@ -1601,6 +1647,128 @@ mod delegated_credential_tests {
             credential(&resolver, "plain.example"),
             Vec::<Vec<u8>>::new()
         );
+    }
+
+    #[test]
+    fn serves_delegated_credential_matches_extension_0x0022_and_certificate_capability() {
+        use crate::client_hello::tests::{client_hello, list, sni};
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, delegates) in [("dc.example", true), ("plain.example", false)] {
+            let (cert, key) = certificate(name, delegates, true);
+            std::fs::write(dir.path().join(format!("{name}.crt")), cert.pem()).unwrap();
+            std::fs::write(dir.path().join(format!("{name}.key")), key.serialize_pem()).unwrap();
+        }
+        let resolver = MultiDomainCertResolver::new(dir.path()).unwrap();
+
+        // Delegating cert + extension 0x0022 naming ECDSA P-256 -> routes to rustls
+        let dc_p256 = client_hello(&[
+            (0x0000, sni("dc.example")),
+            (0x000d, list(&[0x0403])),
+            (0x0022, list(&[0x0403])),
+        ]);
+        assert!(resolver.serves_delegated_credential(&dc_p256));
+
+        // Delegating cert + extension 0x0022 naming ML-DSA-87 -> routes to rustls
+        let dc_mldsa = client_hello(&[
+            (0x0000, sni("dc.example")),
+            (0x000d, list(&[0x0403, 0x0906])),
+            (0x0022, list(&[0x0906])),
+        ]);
+        assert!(resolver.serves_delegated_credential(&dc_mldsa));
+
+        // Non-delegating cert + extension 0x0022 -> stays on OpenSSL
+        let plain_dc = client_hello(&[
+            (0x0000, sni("plain.example")),
+            (0x000d, list(&[0x0403])),
+            (0x0022, list(&[0x0403])),
+        ]);
+        assert!(!resolver.serves_delegated_credential(&plain_dc));
+
+        // Delegating cert without extension 0x0022 -> stays on OpenSSL
+        let no_ext = client_hello(&[(0x0000, sni("dc.example")), (0x000d, list(&[0x0403]))]);
+        assert!(!resolver.serves_delegated_credential(&no_ext));
+
+        // Delegating cert + extension 0x0022 with only an unminted scheme (Ed25519)
+        let unminted = client_hello(&[
+            (0x0000, sni("dc.example")),
+            (0x000d, list(&[0x0403])),
+            (0x0022, list(&[0x0807])),
+        ]);
+        assert!(!resolver.serves_delegated_credential(&unminted));
+
+        // Client signature_algorithms (0x000d) omits the parent cert's signature scheme
+        let parent_unaccepted = client_hello(&[
+            (0x0000, sni("dc.example")),
+            (0x000d, list(&[0x0807])),
+            (0x0022, list(&[0x0403])),
+        ]);
+        assert!(!resolver.serves_delegated_credential(&parent_unaccepted));
+    }
+
+    #[test]
+    fn stapled_key_preserves_delegated_credentials_and_handshakes_on_both_configs() {
+        use std::sync::Arc;
+
+        use rustls::pki_types::ServerName;
+        use rustls::{ClientConfig, ClientConnection, RootCertStore};
+
+        use crate::config::{ClientAuth, PqcConfig, TlsConfig};
+        use crate::startup_verify::pump_handshake;
+
+        let (cert, key) = certificate("dc.example", true, true);
+        let minted = mint_delegated_credentials(&certified(&cert, &key))
+            .unwrap()
+            .expect("delegated credentials minted");
+        let stapled = crate::ocsp::stapled(Arc::new(minted.clone()));
+        assert_eq!(
+            stapled.delegated_credentials.len(),
+            minted.delegated_credentials.len()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("dc.example.crt"), cert.pem()).unwrap();
+        std::fs::write(dir.path().join("dc.example.key"), key.serialize_pem()).unwrap();
+        let resolver = Arc::new(MultiDomainCertResolver::new(dir.path()).unwrap());
+
+        let tls = TlsConfig {
+            min_version: "1.3".to_string(),
+            ..TlsConfig::default()
+        };
+        let pqc = PqcConfig::default();
+
+        let quic_cfg = super::TlsProvider::create_rustls_config_with_resolver(
+            &tls,
+            &pqc,
+            true,
+            ClientAuth::None,
+            Arc::clone(&resolver),
+            &[b"h3".to_vec()],
+        )
+        .unwrap();
+
+        let policy =
+            super::ServerTlsPolicy::from_config(&tls, &pqc, true, ClientAuth::None).unwrap();
+        let mut tcp_cfg = policy.builder().unwrap().with_cert_resolver(resolver);
+        policy.apply_group_tuples(&mut tcp_cfg);
+        tcp_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+        for server_cfg in [quic_cfg, tcp_cfg] {
+            let mut roots = RootCertStore::empty();
+            roots.add(cert.der().clone()).unwrap();
+            let client_cfg = ClientConfig::builder_with_provider(Arc::new(build_pqc_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let mut client = ClientConnection::new(
+                Arc::new(client_cfg),
+                ServerName::try_from("dc.example").unwrap().to_owned(),
+            )
+            .unwrap();
+            let mut server = rustls::ServerConnection::new(Arc::new(server_cfg)).unwrap();
+            pump_handshake(&mut client, &mut server).unwrap();
+        }
     }
 }
 

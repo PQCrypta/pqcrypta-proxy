@@ -12,7 +12,7 @@ use http_body_util::BodyExt as _;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::access_logger::{log_access, AccessLogEntry};
-use crate::cache::{CacheLookup, ResponseCache};
+use crate::cache::ResponseCache;
 use crate::config::{BackendConfig, ProxyConfig};
 use crate::http3_features::EarlyHintsState;
 use crate::load_balancer::{LoadBalancer, SelectionContext};
@@ -107,6 +107,61 @@ where
     drain_request(stream).await;
     stream.finish().await?;
     Ok(())
+}
+
+/// Write an `axum::response::Response` produced by the shared cache and
+/// compression pipeline onto an HTTP/3 request stream, honouring RFC 9218
+/// priority headers and client `PRIORITY_UPDATE` frames.
+async fn send_h3_response<S>(
+    stream: &mut h3::server::RequestStream<S, Bytes>,
+    response: axum::response::Response,
+) -> anyhow::Result<usize>
+where
+    S: h3::quic::BidiStream<Bytes>,
+{
+    let (parts, mut resp_body) = response.into_parts();
+    let head = http::Response::from_parts(parts, ());
+
+    if let Some(origin) = head
+        .headers()
+        .get("priority")
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::http3_features::PriorityState::parse_client_priority)
+    {
+        stream.set_priority(origin.urgency, origin.incremental);
+    }
+    fn reprioritise<S: h3::quic::BidiStream<Bytes>>(
+        stream: &mut h3::server::RequestStream<S, Bytes>,
+    ) {
+        if let Some(update) = stream
+            .take_priority_update()
+            .and_then(|field| String::from_utf8(field.to_vec()).ok())
+            .and_then(|field| crate::http3_features::PriorityState::parse_client_priority(&field))
+        {
+            stream.set_priority(update.urgency, update.incremental);
+        }
+    }
+    reprioritise(stream);
+
+    stream.send_response(head).await?;
+
+    let mut sent = 0usize;
+    let mut frames = 0usize;
+    while let Some(frame_result) = resp_body.frame().await {
+        let frame =
+            frame_result.map_err(|e| anyhow::anyhow!("HTTP/3 response body stream failed: {e}"))?;
+        if let Some(data) = frame.data_ref() {
+            if !data.is_empty() {
+                sent += data.len();
+                frames += 1;
+                reprioritise(stream);
+                stream.send_data(data.clone()).await?;
+            }
+        }
+    }
+    trace!("HTTP/3 sent {sent} bytes to client in {frames} frames");
+    stream.finish().await?;
+    Ok(sent)
 }
 
 /// The headers this proxy derives from the connection rather than taking
@@ -1205,119 +1260,6 @@ impl QuicListener {
             }
         }
 
-        // Pool-aware backend selection: supports canary routing and load balancing.
-        // Falls back to direct backend config lookup if no matching pool is configured.
-        // Borrowed from the config unless a pool built one for this request:
-        // cloning the configured backend copied its name, address and every
-        // other owned field on each request, to read them once.
-        // The place the pool gave this request: held to the end of a response
-        // body, and given back at the head of an event stream, as on TCP.
-        let mut pool_slot: Option<crate::load_balancer::ConnectionSlot> = None;
-        // The pool and what it chose by, for a member that cannot be reached:
-        // the request goes on to another.
-        let mut pool_choice: Option<(Arc<crate::load_balancer::BackendPool>, SelectionContext)> =
-            None;
-        let (backend, mut canary_cookie_to_set, mut pool_server): (
-            Cow<'_, BackendConfig>,
-            Option<String>,
-            Option<Arc<crate::load_balancer::BackendServer>>,
-        ) = {
-            if let Some(pool) = load_balancer.get_pool(&route.backend) {
-                let ctx = SelectionContext::for_request(
-                    &pool,
-                    &load_balancer.cookie_config,
-                    request.headers(),
-                    remote_addr.ip(),
-                    &path,
-                    host.as_deref().unwrap_or_default(),
-                    request.uri().query(),
-                );
-                let chosen = pool.select_queued(&ctx).await;
-                pool_choice = Some((Arc::clone(&pool), ctx));
-                match chosen {
-                    Some(result) => {
-                        let cfg = result.server.backend_config();
-                        pool_slot = Some(result.slot);
-                        (
-                            Cow::Owned(cfg),
-                            result.set_canary_cookie,
-                            Some(result.server),
-                        )
-                    }
-                    None => {
-                        error!("No healthy server available in pool: {}", route.backend);
-                        metrics.requests.request_end_full(
-                            503,
-                            start_time.elapsed(),
-                            0,
-                            0,
-                            Some(&path),
-                        );
-                        let response = http::Response::builder()
-                            .status(http::StatusCode::SERVICE_UNAVAILABLE)
-                            .server_header(&config)
-                            .body(())?;
-                        respond_and_finish(&mut stream, response).await?;
-                        return Ok(());
-                    }
-                }
-            } else {
-                match config.get_backend(&route.backend) {
-                    // The same circuit breaker the TCP listener consults: HTTP/3
-                    // used to send traffic to a backend whose breaker was open,
-                    // and its failures never counted towards opening it.
-                    Some(_) if !security.circuit_allows(&route.backend) => {
-                        warn!(
-                            "Circuit breaker open for backend '{}', rejecting HTTP/3 request",
-                            route.backend
-                        );
-                        metrics.requests.request_end_full(
-                            503,
-                            start_time.elapsed(),
-                            0,
-                            0,
-                            Some(&path),
-                        );
-                        log_h3_refusal(
-                            remote_addr,
-                            method,
-                            &path,
-                            host.as_deref(),
-                            referer,
-                            user_agent,
-                            fingerprint.ja3_hash.as_deref(),
-                            fingerprint.ja4_hash.as_deref(),
-                            start_time,
-                            503,
-                        );
-                        let response = http::Response::builder()
-                            .status(http::StatusCode::SERVICE_UNAVAILABLE)
-                            .server_header(&config)
-                            .body(())?;
-                        respond_and_finish(&mut stream, response).await?;
-                        return Ok(());
-                    }
-                    Some(b) => (Cow::Borrowed(b), None, None),
-                    None => {
-                        error!("Backend not found: {}", route.backend);
-                        metrics.requests.request_end_full(
-                            502,
-                            start_time.elapsed(),
-                            0,
-                            0,
-                            Some(&path),
-                        );
-                        let response = http::Response::builder()
-                            .status(http::StatusCode::BAD_GATEWAY)
-                            .server_header(&config)
-                            .body(())?;
-                        respond_and_finish(&mut stream, response).await?;
-                        return Ok(());
-                    }
-                }
-            }
-        };
-
         // Read request body — handle recv_data errors gracefully so a single
         // stream error (e.g. QUIC flow-control exhaustion on large uploads) does
         // not propagate up and kill the entire QUIC connection.
@@ -1643,211 +1585,8 @@ impl QuicListener {
             }
         }
 
-        // --- Response cache lookup (GET / HEAD only, HTTP/3 path) ---
-        // Range requests bypass the cache entirely: the cache stores whole responses
-        // and must hand range requests to the backend so they get a correct 206 with
-        // a matching Content-Range, rather than a cached full 200 body.
-        // Whether the cache may answer this request and keep its response:
-        // the same rule as on TCP (`ResponseCache::plan`).
-        let cache_plan = cache.plan(
-            request.method(),
-            request.headers(),
-            host.as_deref().unwrap_or(""),
-            &path,
-            request.uri().query(),
-        );
-        let _leading: Option<crate::cache::Leading> =
-            if let Some(plan) = cache_plan.as_ref().filter(|plan| plan.lookup) {
-                let if_none_match = request
-                    .headers()
-                    .get("if-none-match")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
-                let if_modified_since = request
-                    .headers()
-                    .get("if-modified-since")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
-
-                // The first to miss leads the fetch and holds `_leading` until its
-                // response is stored; identical requests wait for it rather than
-                // each going to the backend (ResponseCache::lookup).
-                let (found, leading) = cache
-                    .lookup(
-                        plan,
-                        request.method(),
-                        &path,
-                        if_none_match.as_deref(),
-                        if_modified_since.as_deref(),
-                    )
-                    .await;
-                match found {
-                    CacheLookup::Hit {
-                        status,
-                        headers: cached_headers,
-                        body: cached_body,
-                        age_secs,
-                    } => {
-                        debug!(
-                            "HTTP/3 cache HIT: {} {} (age {}s)",
-                            method, path_with_query, age_secs
-                        );
-                        let status_code =
-                            http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::OK);
-                        let mut response_builder = http::Response::builder()
-                            .status(status_code)
-                            .header("age", age_secs.to_string())
-                            .header("x-cache", "HIT")
-                            .header(
-                                header::ALT_SVC,
-                                conn_headers.alt_svc(&config, host.as_deref()),
-                            )
-                            .server_header(&config);
-                        for (k, v) in &cached_headers {
-                            // Skip headers the proxy sets itself in this block. The cached
-                            // entry holds the raw backend headers, so replaying `server`
-                            // would emit a second `server: <backend>` alongside our own
-                            // server_header — duplicate `server` values that leak the backend
-                            // identity and shadow ours for some HTTP/3 clients. Same for
-                            // alt-svc/age/x-cache/content-length which are set above.
-                            let lk = k.to_lowercase();
-                            if matches!(
-                                lk.as_str(),
-                                "content-length" | "server" | "alt-svc" | "age" | "x-cache"
-                            ) {
-                                continue;
-                            }
-                            response_builder = response_builder.header(k.as_str(), v.as_str());
-                        }
-                        // HEAD sends no body but must report the length a GET would
-                        // have (RFC 9110 §9.3.2). Deriving the header from the
-                        // stripped body reported every cached HEAD as zero-length.
-                        let content_length = cached_body.len();
-                        // Refcount bump, not a copy: serving a cache hit used to
-                        // clone the whole body out of the entry.
-                        let body_bytes: Bytes = if method == "HEAD" {
-                            Bytes::new()
-                        } else {
-                            cached_body.clone()
-                        };
-                        response_builder =
-                            response_builder.header("content-length", content_length.to_string());
-                        // A cache hit replays the stored origin headers and nothing
-                        // else, so without this it answered with none of the security
-                        // headers a miss gets — including CSP.
-                        response_builder = super::apply_response_policy_headers(
-                            response_builder,
-                            Some(route),
-                            &conn_headers.response_headers,
-                            conn_headers.server.as_ref(),
-                            host.as_deref(),
-                            &path,
-                        );
-                        let response = response_builder.body(())?;
-                        let body_size = body_bytes.len();
-                        let latency = start_time.elapsed();
-                        stream.send_response(response).await?;
-                        if !body_bytes.is_empty() {
-                            stream.send_data(body_bytes).await?;
-                        }
-                        stream.finish().await?;
-                        metrics.requests.request_end_full(
-                            status,
-                            latency,
-                            body.len() as u64,
-                            body_size as u64,
-                            Some(&path),
-                        );
-                        log_access(&AccessLogEntry {
-                            ja3: fingerprint.ja3_hash.as_deref(),
-                            ja4: fingerprint.ja4_hash.as_deref(),
-                            backend: Some(route.backend.as_str()),
-                            remote_addr,
-                            method,
-                            path: &path,
-                            protocol: "HTTP/3",
-                            status,
-                            body_size,
-                            referer,
-                            user_agent,
-                            host: host.as_deref(),
-                            response_time_ms: latency.as_millis().try_into().unwrap_or(u64::MAX),
-                        });
-                        return Ok(());
-                    }
-
-                    CacheLookup::NotModified {
-                        etag,
-                        last_modified,
-                        cache_control,
-                        age_secs,
-                    } => {
-                        debug!(
-                            "HTTP/3 cache 304: {} {} (age {}s)",
-                            method, path_with_query, age_secs
-                        );
-                        let mut response_builder = http::Response::builder()
-                            .status(http::StatusCode::NOT_MODIFIED)
-                            .header("age", age_secs.to_string())
-                            .header("x-cache", "HIT")
-                            .header(
-                                header::ALT_SVC,
-                                conn_headers.alt_svc(&config, host.as_deref()),
-                            )
-                            .server_header(&config);
-                        if let Some(et) = etag {
-                            response_builder = response_builder.header("etag", et);
-                        }
-                        if let Some(lm) = last_modified {
-                            response_builder = response_builder.header("last-modified", lm);
-                        }
-                        if let Some(cc) = cache_control {
-                            response_builder = response_builder.header("cache-control", cc);
-                        }
-                        let response = response_builder.body(())?;
-                        let latency = start_time.elapsed();
-                        respond_and_finish(&mut stream, response).await?;
-                        metrics.requests.request_end_full(
-                            304,
-                            latency,
-                            body.len() as u64,
-                            0,
-                            Some(&path),
-                        );
-                        log_access(&AccessLogEntry {
-                            ja3: fingerprint.ja3_hash.as_deref(),
-                            ja4: fingerprint.ja4_hash.as_deref(),
-                            backend: Some(route.backend.as_str()),
-                            remote_addr,
-                            method,
-                            path: &path,
-                            protocol: "HTTP/3",
-                            status: 304,
-                            // RFC 9110 §15.4.5: a 304 carries no body.
-                            body_size: 0,
-                            referer,
-                            user_agent,
-                            host: host.as_deref(),
-                            response_time_ms: latency.as_millis().try_into().unwrap_or(u64::MAX),
-                        });
-                        return Ok(());
-                    }
-
-                    CacheLookup::Miss => {}
-                }
-                leading
-            } else {
-                None
-            };
-
-        // RFC 9114 §4.2: HTTP/3 has no Transfer-Encoding. A request carrying one
-        // MUST be treated as malformed, not silently repaired — the header used
-        // to be dropped and the request forwarded, which is what an attacker
-        // probing for a TE/CL desync is counting on. Rejecting the stream is the
-        // enforcement the security pages claim, mirroring how the h2 path fails a
-        // TE-bearing request. `te` is a request header a client legitimately
-        // sends over h2/h3 to negotiate trailers, so only `transfer-encoding`
-        // makes a request malformed here.
+        // RFC 9114 §4.2: HTTP/3 has no Transfer-Encoding; reject malformed
+        // requests before consulting the cache or selecting a backend.
         if request
             .headers()
             .contains_key(http::header::TRANSFER_ENCODING)
@@ -1866,6 +1605,212 @@ impl QuicListener {
             respond_and_finish(&mut stream, response).await?;
             return Ok(());
         }
+
+        // Resolve per-request ID and compression inputs once for both cache hits and misses.
+        let request_id =
+            crate::request_id::header_name(&config.server.request_id_header).map(|name| {
+                let id = crate::request_id::resolve(request.headers(), &name);
+                (name, id)
+            });
+        let comp_req = crate::compression::CompressionRequest::from_parts(
+            request.method(),
+            &path,
+            request.headers(),
+            host.as_deref(),
+        );
+
+        // Shared response cache lookup (GET / HEAD), using the same lookup and
+        // compression pipeline as the TCP listener.
+        let cache_plan = cache.plan(
+            request.method(),
+            request.headers(),
+            host.as_deref().unwrap_or(""),
+            &path,
+            request.uri().query(),
+        );
+        let leading: Option<crate::cache::Leading> =
+            if let Some(plan) = cache_plan.as_ref().filter(|plan| plan.lookup) {
+                let (cached, leading) = cache
+                    .lookup_response(plan, request.method(), &path, request.headers())
+                    .await;
+                if let Some(mut response) = cached {
+                    let status = response.status().as_u16();
+                    debug!(
+                        "HTTP/3 cache HIT ({}): {} {}",
+                        status, method, path_with_query
+                    );
+                    {
+                        let h = response.headers_mut();
+                        for key in &route.remove_headers {
+                            if let Ok(name) = HeaderName::from_bytes(key.as_bytes()) {
+                                h.remove(&name);
+                            }
+                        }
+                        super::apply_response_policy_headers_to_map(
+                            h,
+                            Some(route),
+                            &conn_headers.response_headers,
+                            conn_headers.server.as_ref(),
+                            host.as_deref(),
+                            &path,
+                        );
+                        h.insert(
+                            header::ALT_SVC,
+                            conn_headers.alt_svc(&config, host.as_deref()),
+                        );
+                        if let Some((name, id)) = &request_id {
+                            h.insert(name.clone(), id.clone());
+                        }
+                        if config.headers.server_timing_enabled {
+                            let processing_time = start_time.elapsed();
+                            let server_timing = format!(
+                                "proxy;dur={:.2};desc=\"{}\", quic;desc=\"QUIC v1\"",
+                                processing_time.as_secs_f64() * 1000.0,
+                                config.headers.server_timing_desc.replace('"', "'")
+                            );
+                            if let Ok(v) = HeaderValue::from_str(&server_timing) {
+                                h.insert("server-timing", v);
+                            }
+                        }
+                    }
+                    let response = crate::compression::compress_response(
+                        &comp_req,
+                        response,
+                        &conn_headers.compression,
+                    )
+                    .await;
+                    let body_size = send_h3_response(&mut stream, response).await?;
+                    let latency = start_time.elapsed();
+                    metrics.requests.request_end_full(
+                        status,
+                        latency,
+                        body.len() as u64,
+                        body_size as u64,
+                        Some(&path),
+                    );
+                    log_access(&AccessLogEntry {
+                        ja3: fingerprint.ja3_hash.as_deref(),
+                        ja4: fingerprint.ja4_hash.as_deref(),
+                        backend: Some("cache"),
+                        remote_addr,
+                        method,
+                        path: &path,
+                        protocol: "HTTP/3",
+                        status,
+                        body_size,
+                        referer,
+                        user_agent,
+                        host: host.as_deref(),
+                        response_time_ms: latency.as_millis().try_into().unwrap_or(u64::MAX),
+                    });
+                    return Ok(());
+                }
+                leading
+            } else {
+                None
+            };
+
+        // Pool-aware backend selection on cache miss, matching the TCP listener order.
+        let mut pool_slot: Option<crate::load_balancer::ConnectionSlot> = None;
+        let mut pool_choice: Option<(Arc<crate::load_balancer::BackendPool>, SelectionContext)> =
+            None;
+        let (backend, mut canary_cookie_to_set, mut pool_server): (
+            Cow<'_, BackendConfig>,
+            Option<String>,
+            Option<Arc<crate::load_balancer::BackendServer>>,
+        ) = {
+            if let Some(pool) = load_balancer.get_pool(&route.backend) {
+                let ctx = SelectionContext::for_request(
+                    &pool,
+                    &load_balancer.cookie_config,
+                    request.headers(),
+                    remote_addr.ip(),
+                    &path,
+                    host.as_deref().unwrap_or_default(),
+                    request.uri().query(),
+                );
+                let chosen = pool.select_queued(&ctx).await;
+                pool_choice = Some((Arc::clone(&pool), ctx));
+                match chosen {
+                    Some(result) => {
+                        let cfg = result.server.backend_config();
+                        pool_slot = Some(result.slot);
+                        (
+                            Cow::Owned(cfg),
+                            result.set_canary_cookie,
+                            Some(result.server),
+                        )
+                    }
+                    None => {
+                        error!("No healthy server available in pool: {}", route.backend);
+                        metrics.requests.request_end_full(
+                            503,
+                            start_time.elapsed(),
+                            body.len() as u64,
+                            0,
+                            Some(&path),
+                        );
+                        let response = http::Response::builder()
+                            .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                            .server_header(&config)
+                            .body(())?;
+                        respond_and_finish(&mut stream, response).await?;
+                        return Ok(());
+                    }
+                }
+            } else {
+                match config.get_backend(&route.backend) {
+                    Some(_) if !security.circuit_allows(&route.backend) => {
+                        warn!(
+                            "Circuit breaker open for backend '{}', rejecting HTTP/3 request",
+                            route.backend
+                        );
+                        metrics.requests.request_end_full(
+                            503,
+                            start_time.elapsed(),
+                            body.len() as u64,
+                            0,
+                            Some(&path),
+                        );
+                        log_h3_refusal(
+                            remote_addr,
+                            method,
+                            &path,
+                            host.as_deref(),
+                            referer,
+                            user_agent,
+                            fingerprint.ja3_hash.as_deref(),
+                            fingerprint.ja4_hash.as_deref(),
+                            start_time,
+                            503,
+                        );
+                        let response = http::Response::builder()
+                            .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                            .server_header(&config)
+                            .body(())?;
+                        respond_and_finish(&mut stream, response).await?;
+                        return Ok(());
+                    }
+                    Some(b) => (Cow::Borrowed(b), None, None),
+                    None => {
+                        error!("Backend not found: {}", route.backend);
+                        metrics.requests.request_end_full(
+                            502,
+                            start_time.elapsed(),
+                            body.len() as u64,
+                            0,
+                            Some(&path),
+                        );
+                        let response = http::Response::builder()
+                            .status(http::StatusCode::BAD_GATEWAY)
+                            .server_header(&config)
+                            .body(())?;
+                        respond_and_finish(&mut stream, response).await?;
+                        return Ok(());
+                    }
+                }
+            }
+        };
 
         // Build the header map the backend will receive.
         //
@@ -1906,14 +1851,8 @@ impl QuicListener {
         // Stripping them again here would have discarded the real JA3/JA4 and
         // re-asserted only the subset this block knew about.
 
-        // `server.request_id_header`: the same module the TCP path calls, so
-        // both transports keep or mint an ID by one rule. After the forwarding
-        // loop, so a client's malformed ID cannot survive it.
-        let request_id =
-            crate::request_id::header_name(&config.server.request_id_header).map(|name| {
-                let id = crate::request_id::resolve(request.headers(), &name);
-                (name, id)
-            });
+        // Forward the resolved request ID after copying client headers so a
+        // client's malformed ID cannot survive.
         if let Some((name, id)) = &request_id {
             headers.insert(name.clone(), id.clone());
         }
@@ -2199,6 +2138,7 @@ impl QuicListener {
         // The route's Set-Cookie policy, before anything forwards or caches a
         // header: the same method the TCP paths call, so the transports agree.
         route.apply_set_cookie_policy(&mut stream_headers);
+        crate::proxy::upgrade_backend_location(&mut stream_headers);
         // routes.remove_headers, as on the TCP path: HTTP/3 forwards only an
         // allowlist, but a listed header on that allowlist (cache-control,
         // vary, ...) used to reach HTTP/3 clients regardless.
@@ -2326,47 +2266,17 @@ impl QuicListener {
             return Ok(());
         }
 
-        // Only the cache needs the whole body in hand. Everything else can be
-        // forwarded frame by frame as the backend produces it, which is what the
-        // origin is already doing.
-        //
-        // Buffering was costing three things at once: `Collected::to_bytes()`
-        // allocates and copies whenever a body arrives in more than one frame,
-        // the full body stays resident until the last byte arrives (a hundred
-        // concurrent 64 KB responses is 6.4 MB of live buffer), and nothing
-        // reaches the client until the origin has finished.
-        //
-        // HEAD is buffered too, but its body is empty by definition, so that
-        // costs nothing and keeps the length logic below in one place.
-        let cache_limit = cache.config.max_body_size_bytes;
-        // A document with fields to strip is read whole and stripped, and,
-        // as on TCP, not kept by the cache
+        // Build the response body using the same ReleaseOnEnd + HeldBody streaming
+        // wrapper as the TCP listener, then pass it through the shared cache and
+        // compression pipeline.
         let strip_json = method != "HEAD" && crate::json_strip::applies(route, &stream_headers);
-        let will_cache = method == "GET"
-            && !strip_json
-            && cache_plan.is_some()
-            && crate::cache::may_store(&stream_headers, cache_limit);
-
-        // Released once the body has been read to its end, from whichever of
-        // the two paths below reads it.
-        let mut backend_lease = Some(backend_lease);
-        let mut streaming_body: Option<crate::backend_client::BackendBody> = None;
-        // What was read of a body that turned out longer than the cache
-        // keeps: sent first, then the rest as it arrives.
-        let mut read_ahead: Vec<Bytes> = Vec::new();
-        let buffered: Option<Bytes> = if method == "HEAD" {
-            let body = stream_body
-                .collect()
-                .await
-                .map_err(|e| {
-                    body_failed();
-                    anyhow::anyhow!("Failed to read response body: {}", e)
-                })?
-                .to_bytes();
-            if let Some(lease) = backend_lease.take() {
-                lease.release();
-            }
-            Some(body)
+        let response_body: axum::body::Body = if method == "HEAD" {
+            let _ = stream_body.collect().await.map_err(|e| {
+                body_failed();
+                anyhow::anyhow!("Failed to read response body: {}", e)
+            })?;
+            backend_lease.release();
+            axum::body::Body::empty()
         } else if strip_json {
             let whole = http_body_util::Limited::new(stream_body, crate::json_strip::MAX_BYTES)
                 .collect()
@@ -2376,9 +2286,7 @@ impl QuicListener {
                     anyhow::anyhow!("Failed to read a response body to strip: {}", e)
                 })?
                 .to_bytes();
-            if let Some(lease) = backend_lease.take() {
-                lease.release();
-            }
+            backend_lease.release();
             let stripped = crate::json_strip::strip(
                 whole,
                 &route.strip_response_json_fields,
@@ -2389,99 +2297,25 @@ impl QuicListener {
                     "A response to strip fields from does not decode as its Content-Encoding says"
                 )
             })?;
-            Some(stripped)
-        } else if will_cache {
-            // Read no further than the cache's own limit: a longer body is not
-            // kept, so it is not held either.
-            let mut body = stream_body;
-            let mut total = 0usize;
-            let whole = loop {
-                match body.frame().await {
-                    None => break true,
-                    Some(Ok(frame)) => {
-                        if let Ok(data) = frame.into_data() {
-                            total += data.len();
-                            read_ahead.push(data);
-                            if total > cache_limit {
-                                break false;
-                            }
-                        }
-                    }
-                    Some(Err(e)) => {
-                        body_failed();
-                        return Err(anyhow::anyhow!("Failed to read response body: {}", e));
-                    }
-                }
-            };
-            if whole {
-                if let Some(lease) = backend_lease.take() {
-                    lease.release();
-                }
-                let mut all = bytes::BytesMut::with_capacity(total);
-                for data in std::mem::take(&mut read_ahead) {
-                    all.extend_from_slice(&data);
-                }
-                Some(all.freeze())
-            } else {
-                streaming_body = Some(body);
-                None
-            }
+            axum::body::Body::from(stripped)
         } else {
-            streaming_body = Some(stream_body);
-            None
+            let leased = crate::backend_client::ReleaseOnEnd::new(stream_body, backend_lease);
+            axum::body::Body::new(crate::http_listener::HeldBody {
+                body: axum::body::Body::new(leased),
+                slot: pool_slot.take(),
+                on_failure: pool_server
+                    .clone()
+                    .map(|server| (Arc::clone(&load_balancer), route.backend.clone(), server)),
+            })
         };
 
-        // Store response in cache (GET only; the cache enforces all Cache-Control
-        // rules). HEAD is deliberately excluded: its body is empty by definition,
-        // so the entry holds nothing worth serving.
-        if let (true, Some(plan), Some(body)) = (will_cache, cache_plan.as_ref(), buffered.as_ref())
-        {
-            // The cache stores `Vec<(String, String)>`; converting here rather
-            // than upstream keeps the forwarding path on `HeaderMap`, and this
-            // runs only for cacheable GETs rather than every request.
-            let cache_headers: Vec<(String, String)> = stream_headers
-                .iter()
-                .filter_map(|(n, v)| {
-                    v.to_str()
-                        .ok()
-                        .map(|v| (n.as_str().to_string(), v.to_string()))
-                })
-                .collect();
-            cache.put_for(
-                &plan.key,
-                plan.credentialed,
-                stream_status.as_u16(),
-                &cache_headers,
-                body.clone(),
-            );
-        }
-
-        // Build HTTP/3 response with headers from backend. Sized up front for
-        // the forwarded headers, the static set and the handful added below,
-        // instead of growing from empty one header at a time.
         let mut response_builder = http::Response::builder().status(stream_status);
         if let Some(h) = response_builder.headers_mut() {
             h.reserve(stream_headers.len() + conn_headers.response_headers.len() + 8);
         }
-        if let Some((name, id)) = &request_id {
-            response_builder = response_builder.header(name, id);
-        }
-
-        // The origin's headers, forwarded as the TCP listeners forward them:
-        // hop-by-hop headers are already gone (`proxy::HOP_BY_HOP`), the length
-        // is set below from the body, Alt-Svc is this listener's own, and
-        // `server` passes through only when `server.server_header` is empty
-        // (the configured value replaces it). The security headers are applied
-        // over these by their rules (`apply_response_policy_headers`): a
-        // cross-origin policy the origin set is kept, the rest replaced.
-        //
-        // This was an allowlist until 2026-10-11, and HTTP/3 dropped every
-        // header not on it that HTTP/1.1 and HTTP/2 delivered: the
-        // cross-origin policies a page sets to be cross-origin isolated, the
-        // music API's X-Audio-Quality, Link, Retry-After, WWW-Authenticate.
         for (name, value) in &stream_headers {
             let forwarded = match name.as_str() {
-                "content-length" | "alt-svc" => false,
+                "alt-svc" => false,
                 "server" => config.server.server_header.is_empty(),
                 other => !crate::proxy::HOP_BY_HOP.contains(&other),
             };
@@ -2489,62 +2323,9 @@ impl QuicListener {
                 response_builder = response_builder.header(name, value);
             }
         }
-
-        // Add content-length from known body size (helps browsers finalize responses).
-        //
-        // Not on HEAD: the origin returns no body there, so the buffered length is
-        // zero and synthesizing from it asserts an empty resource. RFC 9110 §9.3.2
-        // wants the header a GET would have carried — forward the origin's own
-        // value when it sent one, and otherwise send none, matching the chunked
-        // GET these backends actually serve.
-        if method == "HEAD" {
-            if let Some(origin_len) = stream_headers.get(header::CONTENT_LENGTH) {
-                response_builder = response_builder.header(header::CONTENT_LENGTH, origin_len);
-            }
-        } else if let Some(ref b) = buffered {
-            response_builder = response_builder.header(header::CONTENT_LENGTH, b.len());
-        } else if let Some(origin_len) = stream_headers.get(header::CONTENT_LENGTH) {
-            // Streaming: the length is not known until the last frame, so forward
-            // the origin's own value. When it sent none the response is chunked
-            // and HTTP/3 needs no length at all.
-            response_builder = response_builder.header(header::CONTENT_LENGTH, origin_len);
-        }
-
-        // Inject canary sticky cookie if pool selection assigned one
         if let Some(ref cookie_header) = canary_cookie_to_set {
             response_builder = response_builder.header("set-cookie", cookie_header.as_str());
         }
-
-        // Add Alt-Svc header to advertise HTTP/3 support
-        response_builder = response_builder.header(
-            header::ALT_SVC,
-            conn_headers.alt_svc(&config, host.as_deref()),
-        );
-
-        // The route's overrides, then the security headers (built once per
-        // connection), by the TCP listeners' rules and in their order
-        response_builder = super::apply_response_policy_headers(
-            response_builder,
-            Some(route),
-            &conn_headers.response_headers,
-            conn_headers.server.as_ref(),
-            host.as_deref(),
-            &path,
-        );
-
-        // Server-Timing carries this request's elapsed time, so it cannot be
-        // part of that set.
-        if config.headers.server_timing_enabled {
-            let processing_time = start_time.elapsed();
-            let server_timing = format!(
-                "proxy;dur={:.2};desc=\"{}\", quic;desc=\"QUIC v1\"",
-                processing_time.as_secs_f64() * 1000.0,
-                config.headers.server_timing_desc.replace('"', "'")
-            );
-            response_builder = response_builder.header("server-timing", server_timing);
-        }
-
-        // Add CORS headers from route.cors (proxy-level CORS) if configured
         if let Some(ref cors) = route.cors {
             let req_origin = request
                 .headers()
@@ -2552,82 +2333,82 @@ impl QuicListener {
                 .and_then(|v| v.to_str().ok());
             response_builder = add_cors_headers_to_builder(response_builder, cors, req_origin);
         }
-
-        let response = response_builder.body(())?;
-        let response_status = stream_status.as_u16();
-
-        // The origin's priority for its response (RFC 9218 section 5) wins
-        // over the request's: it knows what the response is
-        if let Some(origin) = response
-            .headers()
-            .get("priority")
-            .and_then(|v| v.to_str().ok())
-            .and_then(crate::http3_features::PriorityState::parse_client_priority)
-        {
-            stream.set_priority(origin.urgency, origin.incremental);
+        if let Some(h) = response_builder.headers_mut() {
+            for (key, value) in &route.headers_override {
+                if let (Ok(name), Ok(val)) = (
+                    HeaderName::from_bytes(key.as_bytes()),
+                    HeaderValue::from_str(value),
+                ) {
+                    h.insert(name, val);
+                }
+            }
+            if route.stripe_compatibility {
+                h.remove("cross-origin-embedder-policy");
+                h.remove("cross-origin-opener-policy");
+            }
+            if let Some(server) = &conn_headers.server {
+                h.insert(header::SERVER, server.clone());
+            }
+            if let Some((name, id)) = &request_id {
+                h.insert(name.clone(), id.clone());
+            }
         }
-        // A PRIORITY_UPDATE the client sent while the request was forwarded
-        // (or before it arrived) wins over both
-        let reprioritise = |stream: &mut h3::server::RequestStream<S, Bytes>| {
-            if let Some(update) = stream
-                .take_priority_update()
-                .and_then(|field| String::from_utf8(field.to_vec()).ok())
-                .and_then(|field| {
-                    crate::http3_features::PriorityState::parse_client_priority(&field)
-                })
-            {
-                stream.set_priority(update.urgency, update.incremental);
-            }
-        };
-        reprioritise(&mut stream);
+        let response = response_builder.body(response_body)?;
 
-        stream.send_response(response).await?;
-
-        // Buffered only when the cache needed the whole body; otherwise each
-        // frame goes out as the backend produces it.
-        let body_size = match buffered {
-            Some(body) => {
-                let len = body.len();
-                if !body.is_empty() {
-                    stream.send_data(body).await?;
-                }
-                len
+        // Store cacheable GET responses through the same store_or_stream path as TCP
+        // (emitting x-cache: MISS and decoding backend-compressed entries to identity).
+        let mut response = match &cache_plan {
+            Some(plan) if method == "GET" && !strip_json => {
+                let (parts, body) = response.into_parts();
+                cache
+                    .store_or_stream_for_listener(
+                        plan,
+                        request_id.as_ref().map(|(name, _)| name),
+                        parts,
+                        body,
+                        Some(&config.compression),
+                    )
+                    .await
             }
-            None => {
-                let mut sent = 0usize;
-                let mut frames = 0usize;
-                let mut body = streaming_body
-                    .take()
-                    .ok_or_else(|| anyhow::anyhow!("streaming body already consumed"))?;
-                for data in read_ahead {
-                    if !data.is_empty() {
-                        sent += data.len();
-                        frames += 1;
-                        stream.send_data(data).await?;
-                    }
-                }
-                while let Some(frame_result) = body.frame().await {
-                    let frame = frame_result.map_err(|e| {
-                        body_failed();
-                        anyhow::anyhow!("Backend body stream failed: {}", e)
-                    })?;
-                    if let Some(data) = frame.data_ref() {
-                        if !data.is_empty() {
-                            sent += data.len();
-                            frames += 1;
-                            reprioritise(&mut stream);
-                            stream.send_data(data.clone()).await?;
-                        }
-                    }
-                }
-                trace!("HTTP/3 streamed {sent} bytes to client in {frames} frames");
-                if let Some(lease) = backend_lease.take() {
-                    lease.release();
-                }
-                sent
-            }
+            _ => response,
         };
-        stream.finish().await?;
+        // Wake coalesced waiters immediately once the response has been stored.
+        drop(leading);
+
+        // Apply security headers, Alt-Svc, and Server-Timing outside cache storage.
+        {
+            let h = response.headers_mut();
+            let owned = crate::http_listener::layers::RouteOwnedHeaders::of(route);
+            conn_headers.response_headers.apply(
+                h,
+                conn_headers
+                    .response_headers
+                    .is_addin(host.as_deref(), &path),
+                (!owned.is_empty()).then_some(&owned),
+            );
+            h.insert(
+                header::ALT_SVC,
+                conn_headers.alt_svc(&config, host.as_deref()),
+            );
+            if config.headers.server_timing_enabled {
+                let processing_time = start_time.elapsed();
+                let server_timing = format!(
+                    "proxy;dur={:.2};desc=\"{}\", quic;desc=\"QUIC v1\"",
+                    processing_time.as_secs_f64() * 1000.0,
+                    config.headers.server_timing_desc.replace('"', "'")
+                );
+                if let Ok(v) = HeaderValue::from_str(&server_timing) {
+                    h.insert("server-timing", v);
+                }
+            }
+        }
+
+        // Compress or re-encode using the shared TCP/HTTP/3 compression pipeline.
+        let response =
+            crate::compression::compress_response(&comp_req, response, &conn_headers.compression)
+                .await;
+        let response_status = response.status().as_u16();
+        let body_size = send_h3_response(&mut stream, response).await?;
 
         // Record metrics
         let latency = start_time.elapsed();
