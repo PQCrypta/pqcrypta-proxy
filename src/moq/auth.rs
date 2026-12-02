@@ -264,7 +264,10 @@ mod tests {
             Err(Refusal::Malformed)
         );
         let mut bad = auth.issue(&ns(&[b"a"]), future());
-        bad.replace_range(bad.len() - 2.., "00");
+        // Another last hex digit than the one signed, whatever that was (writing
+        // "00" over the last two changed nothing for a tag that ended in them)
+        let last = bad.pop().expect("a tag");
+        bad.push(if last == '0' { '1' } else { '0' });
         assert_eq!(
             auth.check(bad.as_bytes(), &ns(&[b"a"])),
             Err(Refusal::Unauthorized)

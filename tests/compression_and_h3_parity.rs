@@ -9,22 +9,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::http::{header, HeaderValue, Method, Request, StatusCode};
-use axum::middleware;
-use axum::response::Response;
-use axum::routing::get;
-use axum::Router;
+use axum::http::{header, Method, StatusCode};
 use bytes::{Buf as _, Bytes};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
-use tower::ServiceExt as _;
 
 use pqcrypta_proxy::cache::{ResponseCache, ResponseCacheConfig};
 use pqcrypta_proxy::compression::{
-    compression_middleware, decode_dcb, decode_dcz, format_available_dictionary, CompressionConfig,
-    CompressionState, DCB_MAGIC, DCZ_MAGIC,
+    decode_dcb, decode_dcz, format_available_dictionary, DCB_MAGIC, DCZ_MAGIC,
 };
 use pqcrypta_proxy::config::ProxyConfig;
 use pqcrypta_proxy::http3_features::EarlyHintsState;
@@ -541,156 +534,175 @@ async fn http3_reencodes_backend_gzip_and_compresses_api_json() {
 
 /// The TCP listener's stack for the cross-listener test: the compression middleware on the process-wide
 /// dictionary store, a cached script route and a backend-gzipped page.
-fn tcp_app_for(corpus: &MockCorpus, shared_cache: Arc<ResponseCache>) -> Router {
-    // TCP compression middleware backed by the process-wide shared dictionary store
-    let tcp_comp = CompressionState::shared(CompressionConfig {
-        min_size: 256,
-        ..CompressionConfig::default()
-    });
-    let v1_tcp = corpus.js_v1.clone();
-    let gz_html = corpus.html_gz.clone();
-    let cache_for_tcp = shared_cache;
-    Router::new()
-        .route(
+/// The TCP listener's half: not in a `bench-null-middleware` build, whose
+/// compression middleware does none of its work (it measures the plumbing
+/// alone).
+#[cfg(not(feature = "bench-null-middleware"))]
+mod over_tcp {
+    use super::*;
+
+    use axum::body::Body;
+    use axum::http::{HeaderValue, Request};
+    use axum::middleware;
+    use axum::response::Response;
+    use axum::routing::get;
+    use axum::Router;
+    use pqcrypta_proxy::compression::{
+        compression_middleware, CompressionConfig, CompressionState,
+    };
+    use tower::ServiceExt as _;
+
+    fn tcp_app_for(corpus: &MockCorpus, shared_cache: Arc<ResponseCache>) -> Router {
+        // TCP compression middleware backed by the process-wide shared dictionary store
+        let tcp_comp = CompressionState::shared(CompressionConfig {
+            min_size: 256,
+            ..CompressionConfig::default()
+        });
+        let v1_tcp = corpus.js_v1.clone();
+        let gz_html = corpus.html_gz.clone();
+        let cache_for_tcp = shared_cache;
+        Router::new()
+            .route(
+                "/js/app.a1b2c3d4.js",
+                get(move || {
+                    let body = v1_tcp.clone();
+                    let cache = Arc::clone(&cache_for_tcp);
+                    async move {
+                        let mut resp = Response::new(Body::from(body));
+                        resp.headers_mut().insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/javascript"),
+                        );
+                        resp.headers_mut().insert(
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("public, max-age=60"),
+                        );
+                        let plan = cache
+                            .plan(
+                                &Method::GET,
+                                &http::HeaderMap::new(),
+                                "localhost",
+                                "/js/app.a1b2c3d4.js",
+                                None,
+                            )
+                            .unwrap();
+                        let (parts, body) = resp.into_parts();
+                        cache.store_or_stream(&plan, None, parts, body).await
+                    }
+                }),
+            )
+            .route(
+                "/doc",
+                get(move || {
+                    let body = gz_html.clone();
+                    async move {
+                        let mut resp = Response::new(Body::from(body));
+                        resp.headers_mut().insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/html; charset=utf-8"),
+                        );
+                        resp.headers_mut()
+                            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                        resp
+                    }
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                tcp_comp,
+                compression_middleware,
+            ))
+    }
+
+    #[tokio::test]
+    async fn tcp_and_http3_share_cache_and_dictionary_store() {
+        let (addr, corpus) = start_mock_backend("cross").await;
+        let shared_cache = Arc::new(ResponseCache::new(ResponseCacheConfig {
+            enabled: true,
+            ..ResponseCacheConfig::default()
+        }));
+        let (mut h3_send, stop_tx, _dir) = start_test_h3(addr, Arc::clone(&shared_cache)).await;
+
+        let tcp_app = tcp_app_for(&corpus, Arc::clone(&shared_cache));
+
+        // 1. Fetch v1 over TCP: populates shared cache and shared RFC 9842 dictionary store
+        let r_tcp = tcp_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/js/app.a1b2c3d4.js")
+                    .header(header::HOST, "localhost")
+                    .header(header::ACCEPT_ENCODING, "gzip, deflate, br, zstd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_tcp.headers().get("x-cache").unwrap(), "MISS");
+        assert_eq!(
+            r_tcp.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "zstd"
+        );
+        assert_eq!(
+            r_tcp.headers().get("use-as-dictionary").unwrap(),
+            "match=\"/js/app.*.js\""
+        );
+
+        // 2. Fetch same URL over HTTP/3: served as HIT from the shared cache (0 backend hits)
+        let (r_h3_hit, b_h3_hit) = h3_get(
+            &mut h3_send,
             "/js/app.a1b2c3d4.js",
-            get(move || {
-                let body = v1_tcp.clone();
-                let cache = Arc::clone(&cache_for_tcp);
-                async move {
-                    let mut resp = Response::new(Body::from(body));
-                    resp.headers_mut().insert(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("application/javascript"),
-                    );
-                    resp.headers_mut().insert(
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static("public, max-age=60"),
-                    );
-                    let plan = cache
-                        .plan(
-                            &Method::GET,
-                            &http::HeaderMap::new(),
-                            "localhost",
-                            "/js/app.a1b2c3d4.js",
-                            None,
-                        )
-                        .unwrap();
-                    let (parts, body) = resp.into_parts();
-                    cache.store_or_stream(&plan, None, parts, body).await
-                }
-            }),
+            &[("accept-encoding", "gzip, deflate, br, zstd")],
         )
-        .route(
-            "/doc",
-            get(move || {
-                let body = gz_html.clone();
-                async move {
-                    let mut resp = Response::new(Body::from(body));
-                    resp.headers_mut().insert(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("text/html; charset=utf-8"),
-                    );
-                    resp.headers_mut()
-                        .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-                    resp
-                }
-            }),
+        .await;
+        assert_eq!(r_h3_hit.headers().get("x-cache").unwrap(), "HIT");
+        assert_eq!(
+            r_h3_hit.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "zstd"
+        );
+        assert_eq!(zstd::decode_all(&b_h3_hit[..]).unwrap(), corpus.js_v1);
+        assert_eq!(corpus.js_v1_hits.load(Ordering::SeqCst), 0);
+
+        // 3. Fetch v2 over HTTP/3 using the dictionary registered on TCP -> dcz
+        let v1_hash: [u8; 32] = Sha256::digest(&corpus.js_v1).into();
+        let avail = format_available_dictionary(&v1_hash);
+        let (r_h3_dcz, b_h3_dcz) = h3_get(
+            &mut h3_send,
+            "/js/app.99887766.js",
+            &[
+                ("accept-encoding", "gzip, deflate, br, zstd, dcb, dcz"),
+                ("available-dictionary", &avail),
+            ],
         )
-        .layer(middleware::from_fn_with_state(
-            tcp_comp,
-            compression_middleware,
-        ))
-}
+        .await;
+        assert_eq!(
+            r_h3_dcz.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "dcz"
+        );
+        assert_eq!(decode_dcz(&b_h3_dcz, &corpus.js_v1).unwrap(), corpus.js_v2);
 
-#[tokio::test]
-async fn tcp_and_http3_share_cache_and_dictionary_store() {
-    let (addr, corpus) = start_mock_backend("cross").await;
-    let shared_cache = Arc::new(ResponseCache::new(ResponseCacheConfig {
-        enabled: true,
-        ..ResponseCacheConfig::default()
-    }));
-    let (mut h3_send, stop_tx, _dir) = start_test_h3(addr, Arc::clone(&shared_cache)).await;
+        // 4. Backend-gzipped HTML re-encoded to zstd on TCP
+        let r_doc = tcp_app
+            .oneshot(
+                Request::builder()
+                    .uri("/doc")
+                    .header(header::HOST, "localhost")
+                    .header(header::ACCEPT_ENCODING, "gzip, deflate, br, zstd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r_doc.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "zstd"
+        );
+        let b_doc = axum::body::to_bytes(r_doc.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(zstd::decode_all(&b_doc[..]).unwrap(), corpus.html_raw);
 
-    let tcp_app = tcp_app_for(&corpus, Arc::clone(&shared_cache));
-
-    // 1. Fetch v1 over TCP: populates shared cache and shared RFC 9842 dictionary store
-    let r_tcp = tcp_app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/js/app.a1b2c3d4.js")
-                .header(header::HOST, "localhost")
-                .header(header::ACCEPT_ENCODING, "gzip, deflate, br, zstd")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_tcp.headers().get("x-cache").unwrap(), "MISS");
-    assert_eq!(
-        r_tcp.headers().get(header::CONTENT_ENCODING).unwrap(),
-        "zstd"
-    );
-    assert_eq!(
-        r_tcp.headers().get("use-as-dictionary").unwrap(),
-        "match=\"/js/app.*.js\""
-    );
-
-    // 2. Fetch same URL over HTTP/3: served as HIT from the shared cache (0 backend hits)
-    let (r_h3_hit, b_h3_hit) = h3_get(
-        &mut h3_send,
-        "/js/app.a1b2c3d4.js",
-        &[("accept-encoding", "gzip, deflate, br, zstd")],
-    )
-    .await;
-    assert_eq!(r_h3_hit.headers().get("x-cache").unwrap(), "HIT");
-    assert_eq!(
-        r_h3_hit.headers().get(header::CONTENT_ENCODING).unwrap(),
-        "zstd"
-    );
-    assert_eq!(zstd::decode_all(&b_h3_hit[..]).unwrap(), corpus.js_v1);
-    assert_eq!(corpus.js_v1_hits.load(Ordering::SeqCst), 0);
-
-    // 3. Fetch v2 over HTTP/3 using the dictionary registered on TCP -> dcz
-    let v1_hash: [u8; 32] = Sha256::digest(&corpus.js_v1).into();
-    let avail = format_available_dictionary(&v1_hash);
-    let (r_h3_dcz, b_h3_dcz) = h3_get(
-        &mut h3_send,
-        "/js/app.99887766.js",
-        &[
-            ("accept-encoding", "gzip, deflate, br, zstd, dcb, dcz"),
-            ("available-dictionary", &avail),
-        ],
-    )
-    .await;
-    assert_eq!(
-        r_h3_dcz.headers().get(header::CONTENT_ENCODING).unwrap(),
-        "dcz"
-    );
-    assert_eq!(decode_dcz(&b_h3_dcz, &corpus.js_v1).unwrap(), corpus.js_v2);
-
-    // 4. Backend-gzipped HTML re-encoded to zstd on TCP
-    let r_doc = tcp_app
-        .oneshot(
-            Request::builder()
-                .uri("/doc")
-                .header(header::HOST, "localhost")
-                .header(header::ACCEPT_ENCODING, "gzip, deflate, br, zstd")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        r_doc.headers().get(header::CONTENT_ENCODING).unwrap(),
-        "zstd"
-    );
-    let b_doc = axum::body::to_bytes(r_doc.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(zstd::decode_all(&b_doc[..]).unwrap(), corpus.html_raw);
-
-    drop(stop_tx);
+        drop(stop_tx);
+    }
 }
 
 fn build_dc_client_hello(host: &str, with_dc_ext: bool) -> Vec<u8> {

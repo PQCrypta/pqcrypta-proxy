@@ -556,11 +556,7 @@ mod tests {
         let fresh = vec![("cache-control".to_string(), "max-age=60".to_string())];
         for i in 0..12 {
             cache.put(
-                &crate::cache::ResponseCache::build_key(
-                    "GET",
-                    "pqcrypta.com",
-                    &format!("/p-{i}"),
-                ),
+                &crate::cache::ResponseCache::build_key("GET", "pqcrypta.com", &format!("/p-{i}")),
                 200,
                 &fresh,
                 Bytes::from(vec![b'x'; 64 * 1024]),

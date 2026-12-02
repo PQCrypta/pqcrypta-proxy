@@ -861,11 +861,14 @@ pub fn decode_dcz(encoded: &[u8], dict: &[u8]) -> std::io::Result<Vec<u8>> {
 /// Prepared (indexed) `dcb` dictionaries by hash: preparing is the costly
 /// half of a dictionary encode and one dictionary serves many responses.
 /// Bounded; emptied with the dictionary store under memory pressure.
-static PREPARED_DCB: std::sync::LazyLock<Mutex<VecDeque<([u8; 32], Arc<mbrotli::dictionary::PreparedDictionary>)>>> =
-    std::sync::LazyLock::new(|| Mutex::new(VecDeque::new()));
+static PREPARED_DCB: std::sync::LazyLock<
+    Mutex<VecDeque<([u8; 32], Arc<mbrotli::dictionary::PreparedDictionary>)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(VecDeque::new()));
 const PREPARED_DCB_MAX: usize = 16;
 
-fn prepared_dcb(dict: &StoredDictionary) -> std::io::Result<Arc<mbrotli::dictionary::PreparedDictionary>> {
+fn prepared_dcb(
+    dict: &StoredDictionary,
+) -> std::io::Result<Arc<mbrotli::dictionary::PreparedDictionary>> {
     if let Some(found) = PREPARED_DCB.lock().iter().find(|(h, _)| *h == dict.hash) {
         return Ok(Arc::clone(&found.1));
     }
@@ -937,7 +940,9 @@ pub fn encode_dcb(data: &[u8], dict: &StoredDictionary, quality: u32) -> std::io
     // A stream that does not decode to the body is never sent: the caller
     // falls back to a standard coding
     if decode_dcb(&out, &dict.bytes)? != data {
-        return Err(std::io::Error::other("dcb stream does not decode to the body"));
+        return Err(std::io::Error::other(
+            "dcb stream does not decode to the body",
+        ));
     }
     Ok(Bytes::from(out))
 }
@@ -2104,7 +2109,8 @@ mod tests {
         }
         for reps in [1usize, 4, 15] {
             let dict_text = base.repeat(reps);
-            let body = dict_text.replace("handler_7(", "handler_7_v2(") + "export const TAIL = 1;\n";
+            let body =
+                dict_text.replace("handler_7(", "handler_7_v2(") + "export const TAIL = 1;\n";
             let dict = StoredDictionary {
                 hash: Sha256::digest(dict_text.as_bytes()).into(),
                 bytes: Bytes::from(dict_text.clone()),
@@ -2132,7 +2138,8 @@ mod tests {
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("br, zstd, dcz"),
         );
-        let req = CompressionRequest::from_parts(&Method::GET, "/js/app.js", &h, Some("pqcrypta.com"));
+        let req =
+            CompressionRequest::from_parts(&Method::GET, "/js/app.js", &h, Some("pqcrypta.com"));
         assert_eq!(
             negotiate_encoding(req.accept_encoding.as_ref(), false),
             CompressionEncoding::Zstd
