@@ -2392,6 +2392,7 @@ impl QuicListener {
                             config.clone(),
                             backend_pool.clone(),
                             load_balancer.clone(),
+                            Some(request.headers().clone()),
                             Some((*security).clone()),
                         );
                         let close_requests = session.close_requests();

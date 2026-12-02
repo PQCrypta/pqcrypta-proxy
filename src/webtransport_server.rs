@@ -196,6 +196,11 @@ struct SessionRoute {
     /// The backend pools: a route whose backend names one is served by a
     /// member of it, as the listeners serve one
     pools: Arc<LoadBalancer>,
+    /// The headers the session was opened with (its extended CONNECT's): the
+    /// client's own, which the WAF reads on each of its operations as on any
+    /// request of that client's. None for a session over QUIC, whose client
+    /// indication carries no request headers.
+    opened_with: Option<axum::http::HeaderMap>,
 }
 
 impl SessionRoute {
@@ -362,6 +367,7 @@ pub async fn serve_session<S: WtSession>(
     config: Arc<ProxyConfig>,
     backend_pool: Arc<BackendPool>,
     pools: Arc<LoadBalancer>,
+    opened_with: Option<axum::http::HeaderMap>,
     security: Option<crate::security::SecurityState>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!(
@@ -384,6 +390,7 @@ pub async fn serve_session<S: WtSession>(
         target: session_target,
         buffered: Arc::new(AtomicUsize::new(0)),
         pools,
+        opened_with,
     });
 
     // Per-session datagram budget window (see webtransport_max_datagrams_per_sec).
@@ -871,7 +878,7 @@ async fn proxy_request(
             let ip = crate::security::canonical_addr(remote_addr).ip();
             let is_pentest =
                 crate::config::ip_list_contains(&sec.config.read().pentest_bypass_ips, &ip);
-            let headers = forwarded_body_headers(forward.body.len());
+            let headers = operation_headers(session.opened_with.as_ref(), forward.body.len());
             let view = crate::security::SecurityRequestView {
                 ip,
                 peer_port: Some(remote_addr.port()),
@@ -883,12 +890,18 @@ async fn proxy_request(
                 version: Some(http::Version::HTTP_3),
                 authority: session.host.as_deref(),
             };
-            let policy = crate::security::request_policy(
+            let mut policy = crate::security::request_policy(
                 config,
                 session.host.as_deref(),
                 forward_path,
                 forward.method,
             );
+            // A session over QUIC carried no headers of its client's: the
+            // user-agent rules, which judge a client by what it sends, have
+            // nothing to judge (its payload is inspected all the same)
+            if session.opened_with.is_none() {
+                policy.skip_bot_blocking = true;
+            }
             if let crate::security::SecurityDecision::WafBlock { rule } =
                 sec.inspect_body(&view, &policy, is_pentest)
             {
@@ -1135,11 +1148,24 @@ async fn forward_to_pool(
 /// `forward_to_backend` sends every one as a JSON request.
 const FORWARDED_CONTENT_TYPE: &str = "application/json";
 
-/// The headers the WAF reads on a session's operation: those of the request
-/// the proxy forwards that describe its body (the credential it adds is not
-/// the client's, and stays out).
-fn forwarded_body_headers(len: usize) -> axum::http::HeaderMap {
-    let mut headers = axum::http::HeaderMap::new();
+/// The headers the WAF reads on a session's operation: the client's own, as
+/// it opened the session (its User-Agent among them, without which every
+/// operation was a request with none), and those of the request the proxy
+/// forwards that describe its body. The credential the proxy adds is not the
+/// client's, and stays out.
+fn operation_headers(
+    opened_with: Option<&axum::http::HeaderMap>,
+    len: usize,
+) -> axum::http::HeaderMap {
+    let mut headers = opened_with.cloned().unwrap_or_default();
+    for describes_a_body in [
+        axum::http::header::CONTENT_TYPE,
+        axum::http::header::CONTENT_LENGTH,
+        axum::http::header::CONTENT_ENCODING,
+        axum::http::header::TRANSFER_ENCODING,
+    ] {
+        headers.remove(describes_a_body);
+    }
     headers.insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static(FORWARDED_CONTENT_TYPE),
@@ -1153,6 +1179,64 @@ fn forwarded_body_headers(len: usize) -> axum::http::HeaderMap {
 
 #[cfg(test)]
 mod tests {
+    /// The WAF judges a session's operation as a request of the client that
+    /// opened the session: with that client's own User-Agent. With none of
+    /// its headers, every operation was a request without one, which the
+    /// no-User-Agent rule refused from every address not exempt from it.
+    #[test]
+    fn an_operation_carries_the_user_agent_its_session_was_opened_with() {
+        use super::*;
+        let engine = crate::waf::WafEngine::new(&crate::config::WafConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let body = br#"{"algorithm":"ml-kem-1024","format":"base64"}"#;
+        let explain = |opened_with: Option<&axum::http::HeaderMap>| {
+            let headers = operation_headers(opened_with, body.len());
+            engine.explain(&crate::waf::WafRequest {
+                method: "POST",
+                path: "/keys/generate",
+                query: "",
+                headers: &headers,
+                body: Some(body),
+                skip_bot_ua_check: false,
+                generic_client_allowed: false,
+                mode_override: None,
+                version: Some(http::Version::HTTP_3),
+                authority: Some("api.example"),
+            })
+        };
+        let mut browser = axum::http::HeaderMap::new();
+        browser.insert(
+            axum::http::header::USER_AGENT,
+            axum::http::HeaderValue::from_static(
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0 Safari/537.36",
+            ),
+        );
+        browser.insert(
+            axum::http::header::ORIGIN,
+            axum::http::HeaderValue::from_static("https://pqcrypta.com"),
+        );
+        let opened = explain(Some(&browser));
+        assert!(!opened.would_block, "{:?}", opened.matches);
+        let bare = explain(Some(&axum::http::HeaderMap::new()));
+        assert!(
+            bare.would_block && bare.matches.iter().any(|m| m.rule.contains("PQW-BOT-900")),
+            "a session opened with no User-Agent is judged as one: {:?}",
+            bare.matches
+        );
+        // The body is described as forwarded, whatever the session opened with
+        let headers = operation_headers(Some(&browser), body.len());
+        assert_eq!(
+            headers[axum::http::header::CONTENT_TYPE],
+            FORWARDED_CONTENT_TYPE
+        );
+        assert_eq!(
+            headers[axum::http::header::CONTENT_LENGTH],
+            body.len().to_string().as_str()
+        );
+    }
+
     /// The health operation reads the backend's state: a GET with no body,
     /// whatever method the route sends payloads with. Sent as the route's
     /// POST, the API answered 405 with no body, and the session read nothing.
@@ -1197,6 +1281,7 @@ mod tests {
             }),
             buffered: Arc::new(AtomicUsize::new(0)),
             pools: Arc::new(LoadBalancer::new(Arc::default())),
+            opened_with: None,
         };
         let client: SocketAddr = "198.51.100.7:50000".parse().expect("address");
         let ask = |data: &'static [u8]| {
@@ -1274,6 +1359,7 @@ mod tests {
             }),
             buffered: Arc::new(AtomicUsize::new(0)),
             pools,
+            opened_with: None,
         };
         let client: SocketAddr = "198.51.100.7:50000".parse().expect("address");
         let body = br#"{"algorithm":"ml-kem-1024","format":"base64"}"#;
@@ -1354,7 +1440,7 @@ mod tests {
             "the rule is loaded and refuses a body alone: {:?}",
             bare.crs
         );
-        let forwarded = explain(&forwarded_body_headers(body.len()));
+        let forwarded = explain(&operation_headers(None, body.len()));
         assert!(
             !fires(&forwarded) && !forwarded.would_block,
             "{:?}",
