@@ -1022,11 +1022,15 @@ mod tests {
              \x20   SecRule &REQUEST_HEADERS:Content-Type \"@eq 0\" \"t:none\"\n",
         )
         .expect("rules written");
-        let mut config = crate::config::WafConfig::default();
-        config.enabled = true;
-        config.crs.enabled = true;
-        config.crs.mode = "block".to_string();
-        config.crs.entry = entry.display().to_string();
+        let config = crate::config::WafConfig {
+            enabled: true,
+            crs: crate::config::WafCrsConfig {
+                enabled: true,
+                mode: "block".to_string(),
+                entry: entry.display().to_string(),
+            },
+            ..Default::default()
+        };
         let engine = crate::waf::WafEngine::new(&config);
         let body = br#"{"algorithm":"ml-kem-1024","format":"base64"}"#;
         let explain = |headers: &axum::http::HeaderMap| {
