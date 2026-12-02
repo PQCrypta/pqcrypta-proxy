@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.30.2](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.30.1...v0.30.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **webtransport:** the health operation is a GET, and a refusal with no body reaches the session as JSON ([b2b3b08](https://github.com/PQCrypta/pqcrypta-proxy/commit/b2b3b083b09770f7bce637a206cd679ce030b8e8))
+* **webtransport:** the WAF reads a session's operation with the headers the session was opened with ([b2b3b08](https://github.com/PQCrypta/pqcrypta-proxy/commit/b2b3b083b09770f7bce637a206cd679ce030b8e8))
+
 ## [0.30.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.30.0...v0.30.1) (2026-12-02)
 
 
