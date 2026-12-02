@@ -1537,6 +1537,7 @@ impl QuicListener {
                 webtransport_quic::Services {
                     config,
                     backend_pool,
+                    load_balancer,
                     security,
                     advanced_rate_limiter,
                 },
@@ -2390,6 +2391,7 @@ impl QuicListener {
                             wt_route.map(crate::webtransport_server::WtTarget::of),
                             config.clone(),
                             backend_pool.clone(),
+                            load_balancer.clone(),
                             Some((*security).clone()),
                         );
                         let close_requests = session.close_requests();

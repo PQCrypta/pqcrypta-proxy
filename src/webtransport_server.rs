@@ -21,6 +21,7 @@ use crate::wt_session::WtSession;
 use tracing::{debug, error, info, warn, Instrument};
 
 use crate::config::ProxyConfig;
+use crate::load_balancer::{LoadBalancer, SelectionContext};
 use crate::proxy::BackendPool;
 
 /// One origin's claim on a concurrent-session slot, given back on drop.
@@ -192,6 +193,9 @@ struct SessionRoute {
     /// The bytes this session's streams hold while their requests are read
     /// (see [`SESSION_BUFFERED_REQUESTS`])
     buffered: Arc<AtomicUsize>,
+    /// The backend pools: a route whose backend names one is served by a
+    /// member of it, as the listeners serve one
+    pools: Arc<LoadBalancer>,
 }
 
 impl SessionRoute {
@@ -357,6 +361,7 @@ pub async fn serve_session<S: WtSession>(
     session_target: Option<WtTarget>,
     config: Arc<ProxyConfig>,
     backend_pool: Arc<BackendPool>,
+    pools: Arc<LoadBalancer>,
     security: Option<crate::security::SecurityState>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!(
@@ -378,6 +383,7 @@ pub async fn serve_session<S: WtSession>(
         path,
         target: session_target,
         buffered: Arc::new(AtomicUsize::new(0)),
+        pools,
     });
 
     // Per-session datagram budget window (see webtransport_max_datagrams_per_sec).
@@ -891,7 +897,7 @@ async fn proxy_request(
     forward_to_backend(
         data,
         forward_path,
-        session.target.as_ref(),
+        session,
         credential.as_deref(),
         remote_addr,
         config,
@@ -914,14 +920,15 @@ fn request_credential(request: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Forward a request to the backend of the session's route.
+/// Forward a request to the backend of the session's route: a member of the
+/// pool it names, or the backend it names.
 ///
 /// A session no WebTransport route covers has no backend, and what it sends
 /// is answered here: nothing is forwarded on a guess.
 async fn forward_to_backend(
     data: &[u8],
     path: &str,
-    target: Option<&WtTarget>,
+    session: &SessionRoute,
     api_key: Option<&str>,
     remote_addr: SocketAddr,
     config: &Arc<ProxyConfig>,
@@ -930,7 +937,7 @@ async fn forward_to_backend(
     let Some(WtTarget {
         backend: backend_name,
         method,
-    }) = target
+    }) = session.target.as_ref()
     else {
         debug!(
             "WebTransport request from {} for {}: the session has no route",
@@ -943,13 +950,6 @@ async fn forward_to_backend(
         });
         return Ok(serde_json::to_vec(&body)?);
     };
-
-    let backend = config.backends.get(backend_name).ok_or_else(|| {
-        format!(
-            "Backend '{}' of the session's route is not configured",
-            backend_name
-        )
-    })?;
 
     debug!(
         "🔄 Forwarding WebTransport request to backend '{}': {}",
@@ -972,15 +972,120 @@ async fn forward_to_backend(
         headers.insert("X-API-Key".to_string(), key.to_string());
     }
 
-    // Use the BackendPool's proxy_http method
-    let response = backend_pool
-        .proxy_http(backend, method.as_str(), path, headers, data)
-        .await
-        .map_err(|e| format!("Backend proxy error: {}", e))?;
+    let response = if let Some(pool) = session.pools.get_pool(backend_name) {
+        forward_to_pool(
+            &session.pools,
+            &pool,
+            backend_name,
+            PoolOperation {
+                method: method.as_str(),
+                path,
+                host: session.host.as_deref().unwrap_or_default(),
+                client_ip: remote_addr.ip(),
+                headers,
+                body: data,
+            },
+            backend_pool,
+        )
+        .await?
+    } else {
+        let backend = config.backends.get(backend_name).ok_or_else(|| {
+            format!(
+                "Backend '{}' of the session's route is not configured",
+                backend_name
+            )
+        })?;
+        backend_pool
+            .proxy_http(backend, method.as_str(), path, headers, data)
+            .await
+            .map_err(|e| format!("Backend proxy error: {}", e))?
+    };
 
     debug!("✅ Backend response received ({} bytes)", response.len());
 
     Ok(response)
+}
+
+/// One operation of a session, as a pool member receives it
+struct PoolOperation<'a> {
+    method: &'a str,
+    path: &'a str,
+    /// The host the session was opened for
+    host: &'a str,
+    client_ip: IpAddr,
+    headers: HashMap<String, String>,
+    body: &'a [u8],
+}
+
+/// Send an operation to a member of `pool` as the listeners send a request:
+/// the member its policy chooses for this client (a canary's share of clients
+/// included), held until the answer is read; a member that cannot be reached
+/// was sent nothing, leaves rotation (its health check puts it back) and the
+/// operation goes to another while the pool has one; and the outcome is the
+/// pool's, by status, as a request's is.
+async fn forward_to_pool(
+    pools: &LoadBalancer,
+    pool: &Arc<crate::load_balancer::BackendPool>,
+    name: &str,
+    operation: PoolOperation<'_>,
+    backend_pool: &BackendPool,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    // A session's operation carries no request headers of its own (no
+    // cookie, no query): the client's address is what places it
+    let ctx = SelectionContext::for_request(
+        pool,
+        &pools.cookie_config,
+        &http::HeaderMap::new(),
+        operation.client_ip,
+        operation.path,
+        operation.host,
+        None,
+    );
+    let mut chosen = pool
+        .select_queued(&ctx)
+        .await
+        .ok_or_else(|| format!("No healthy server available in pool '{}'", name))?;
+    let mut tried = 1;
+    loop {
+        let started = std::time::Instant::now();
+        let sent = backend_pool
+            .proxy_http_full(
+                &chosen.server.backend_config(),
+                operation.method,
+                operation.path,
+                operation.headers.clone(),
+                operation.body,
+            )
+            .await;
+        match sent {
+            Ok(response) => {
+                pools.record_response(name, &chosen.server, started.elapsed(), response.status);
+                return Ok(response.body.to_vec());
+            }
+            Err(error) => {
+                let unreached = error.is::<crate::proxy::BackendUnreached>();
+                if unreached {
+                    chosen.server.mark_unreachable();
+                }
+                pools.record_completion(name, &chosen.server, started.elapsed(), false);
+                let failed = Arc::clone(&chosen.server);
+                let next = (unreached && tried < pool.member_count())
+                    .then(|| pool.select(&ctx))
+                    .flatten()
+                    .filter(|next| !Arc::ptr_eq(&next.server, &failed));
+                let Some(next) = next else {
+                    return Err(format!("Backend proxy error: {:#}", error).into());
+                };
+                warn!(
+                    "Pool '{}': {} could not be reached ({:#}); sent to {}",
+                    name, failed.id, error, next.server.id
+                );
+                // The place on the failed member goes as the next is taken
+                chosen = next;
+                tried += 1;
+            }
+        }
+    }
 }
 
 /// The Content-Type of a session's operation as its backend receives it:
@@ -1005,6 +1110,89 @@ fn forwarded_body_headers(len: usize) -> axum::http::HeaderMap {
 
 #[cfg(test)]
 mod tests {
+    /// A route whose backend names a pool (the API's pair, since it became
+    /// one) has each operation answered by a member of it, a member that
+    /// cannot be reached passed over for one that can. Pools were never
+    /// looked up here: every operation on such a route failed with "Backend
+    /// ... is not configured".
+    #[tokio::test]
+    async fn an_operation_goes_to_a_member_of_the_pool_its_route_names() {
+        use super::*;
+        let answered = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&answered);
+        let app = axum::Router::new().route(
+            "/keys/generate",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        let json = headers
+                            .get(axum::http::header::CONTENT_TYPE)
+                            .is_some_and(|v| v == FORWARDED_CONTENT_TYPE);
+                        format!(r#"{{"success":{json},"received":{}}}"#, body.len())
+                    }
+                },
+            ),
+        );
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let live_addr = live.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(live, app).await });
+        // An address nothing listens on: bound, then let go
+        let gone_addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("address");
+
+        let pools = Arc::new(LoadBalancer::new(Arc::default()));
+        let pool: crate::config::BackendPoolConfig = toml::from_str(&format!(
+            r#"
+            name = "api"
+            algorithm = "round_robin"
+            [[servers]]
+            address = "{gone_addr}"
+            [[servers]]
+            address = "{live_addr}"
+            "#
+        ))
+        .expect("pool");
+        pools.reconcile_pools(&HashMap::from([("api".to_string(), pool)]));
+        let config = Arc::new(ProxyConfig::default());
+        assert!(!config.backends.contains_key("api"));
+        let backend_pool = Arc::new(BackendPool::new(&config));
+        let session = SessionRoute {
+            host: Some("api.example".into()),
+            path: "/webtransport".into(),
+            target: Some(WtTarget {
+                backend: "api".into(),
+                method: http::Method::POST,
+            }),
+            buffered: Arc::new(AtomicUsize::new(0)),
+            pools,
+        };
+        let client: SocketAddr = "198.51.100.7:50000".parse().expect("address");
+        let body = br#"{"algorithm":"ml-kem-1024","format":"base64"}"#;
+        // Round robin offers the unreachable member first to one of the two
+        for _ in 0..2 {
+            let answer = forward_to_backend(
+                body,
+                "/keys/generate",
+                &session,
+                None,
+                client,
+                &config,
+                &backend_pool,
+            )
+            .await
+            .expect("an operation on a pool's route is forwarded");
+            let answer: serde_json::Value = serde_json::from_slice(&answer).expect("JSON");
+            assert_eq!(answer["success"], true, "{answer}");
+            assert_eq!(answer["received"], body.len());
+        }
+        assert_eq!(answered.load(Ordering::SeqCst), 2);
+    }
+
     /// A session's operation reaches the WAF as the JSON request it is
     /// forwarded as. With no headers, CRS 920640 (a body without a
     /// Content-Type) refused every one, key generation on /streaming/

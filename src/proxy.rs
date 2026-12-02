@@ -234,11 +234,19 @@ impl BackendPool {
         // attempt's, and the whole exchange's, the body read included
         let timeout = Duration::from_millis(backend.timeout_ms);
         let deadline = tokio::time::Instant::now() + timeout;
-        let (response, lease) = self
+        // A request that never reached the backend says so, as `proxy_stream`'s
+        // does: a pool's caller may send it to another member
+        let (response, lease) = match self
             .client
-            .send_with_retry(backend, request, timeout)
+            .send_or_hand_back(backend, request, timeout)
             .await
-            .map_err(|e| backend_error(e, "Backend request failed"))?;
+        {
+            Ok(sent) => sent,
+            Err((crate::backend_client::SendError::Failed(e), Some(_))) => {
+                return Err(anyhow::Error::new(BackendUnreached(e)));
+            }
+            Err((e, _)) => return Err(backend_error(e, "Backend request failed")),
+        };
 
         // Extract status and headers (use Vec to preserve multiple headers with same name).
         // Strip HTTP/1.1 hop-by-hop headers — these are connection-specific and forbidden
