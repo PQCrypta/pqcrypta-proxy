@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.30.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.30.0...v0.30.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **webtransport:** an operation on a route that names a backend pool goes to a member of it ([0bae9d3](https://github.com/PQCrypta/pqcrypta-proxy/commit/0bae9d31253a26bf77bbd395722039ccf29ee40a))
+
 ## [0.30.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.29.0...v0.30.0) (2026-12-02)
 
 
