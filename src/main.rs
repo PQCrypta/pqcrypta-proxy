@@ -1929,13 +1929,14 @@ async fn run() -> anyhow::Result<()> {
         let c = metrics_registry.snapshot().connections;
         format!(
             "{} client connection(s) held; open: http1 {}, http2 {}, http3 {}, \
-             webtransport {}, connect-udp {}, passthrough {}, doq {}, moqt {}",
+             webtransport {}, connect-udp {}, connect-ip {}, passthrough {}, doq {}, moqt {}",
             held,
             c.open_http1,
             c.open_http2,
             c.open_http3,
             c.open_webtransport,
             c.open_connect_udp,
+            c.open_connect_ip,
             c.open_passthrough,
             c.open_doq,
             c.open_moqt

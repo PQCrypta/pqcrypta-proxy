@@ -321,6 +321,7 @@
   "masque": {
     "allowed_clients": [],
     "allowed_targets": [],
+    "connect_ip": false,
     "enabled": false,
     "max_sessions_per_connection": 8,
     "private_target_clients": [],

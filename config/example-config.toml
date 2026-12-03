@@ -104,6 +104,9 @@ enable_quic_retry = false
 # allowlist before a session is established.
 [masque]
 enabled = false
+# CONNECT-IP (RFC 9484) over the same allowlist: each session is assigned an
+# address and reaches, as IP packets, the addresses and UDP ports below.
+connect_ip = false
 # Permitted relay targets: "host:port". host or port may be "*" (wildcard).
 # A request is allowed only if it matches at least one entry; empty = deny all.
 allowed_targets = []

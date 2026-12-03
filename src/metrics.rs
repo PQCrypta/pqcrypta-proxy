@@ -783,6 +783,7 @@ impl ConnectionMetrics {
             http1: opened(ConnectionProtocol::Http1),
             webtransport: opened(ConnectionProtocol::WebTransport),
             connect_udp: opened(ConnectionProtocol::ConnectUdp),
+            connect_ip: opened(ConnectionProtocol::ConnectIp),
             passthrough: opened(ConnectionProtocol::Passthrough),
             doq: opened(ConnectionProtocol::Doq),
             moqt: opened(ConnectionProtocol::Moqt),
@@ -791,6 +792,7 @@ impl ConnectionMetrics {
             open_http1: open(ConnectionProtocol::Http1),
             open_webtransport: open(ConnectionProtocol::WebTransport),
             open_connect_udp: open(ConnectionProtocol::ConnectUdp),
+            open_connect_ip: open(ConnectionProtocol::ConnectIp),
             open_passthrough: open(ConnectionProtocol::Passthrough),
             open_doq: open(ConnectionProtocol::Doq),
             open_moqt: open(ConnectionProtocol::Moqt),
@@ -809,6 +811,8 @@ pub enum ConnectionProtocol {
     WebTransport,
     /// A CONNECT-UDP (MASQUE) session
     ConnectUdp,
+    /// A CONNECT-IP (MASQUE, RFC 9484) session
+    ConnectIp,
     Passthrough,
     /// DNS over QUIC (RFC 9250): a QUIC connection that negotiated `doq`
     Doq,
@@ -818,12 +822,13 @@ pub enum ConnectionProtocol {
 }
 
 impl ConnectionProtocol {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Http3,
         Self::Http2,
         Self::Http1,
         Self::WebTransport,
         Self::ConnectUdp,
+        Self::ConnectIp,
         Self::Passthrough,
         Self::Doq,
         Self::Moqt,
@@ -839,6 +844,7 @@ impl ConnectionProtocol {
             Self::Passthrough => 5,
             Self::Doq => 6,
             Self::Moqt => 7,
+            Self::ConnectIp => 8,
         }
     }
 
@@ -852,6 +858,7 @@ impl ConnectionProtocol {
             Self::Passthrough => "passthrough",
             Self::Doq => "doq",
             Self::Moqt => "moqt",
+            Self::ConnectIp => "connect_ip",
         }
     }
 }
@@ -868,6 +875,7 @@ pub struct ConnectionMetricsSnapshot {
     pub http1: u64,
     pub webtransport: u64,
     pub connect_udp: u64,
+    pub connect_ip: u64,
     pub passthrough: u64,
     pub doq: u64,
     pub moqt: u64,
@@ -877,6 +885,7 @@ pub struct ConnectionMetricsSnapshot {
     pub open_http1: u64,
     pub open_webtransport: u64,
     pub open_connect_udp: u64,
+    pub open_connect_ip: u64,
     pub open_passthrough: u64,
     pub open_doq: u64,
     pub open_moqt: u64,

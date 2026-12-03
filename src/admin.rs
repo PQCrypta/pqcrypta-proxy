@@ -1491,6 +1491,7 @@ struct QuicHealthResponse {
     webtransport_sessions: u64,
     /// CONNECT-UDP sessions open now
     connect_udp_sessions: u64,
+    connect_ip_sessions: u64,
 }
 
 /// WebTransport health response
@@ -1529,6 +1530,7 @@ async fn health_quic_handler(State(state): State<Arc<AdminState>>) -> Json<QuicH
         http3_connections_total: snapshot.connections.http3,
         webtransport_sessions: snapshot.connections.open_webtransport,
         connect_udp_sessions: snapshot.connections.open_connect_udp,
+        connect_ip_sessions: snapshot.connections.open_connect_ip,
     })
 }
 
