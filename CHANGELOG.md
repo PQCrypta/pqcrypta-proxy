@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.31.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.30.2...v0.31.0) (2026-12-03)
+
+
+### Features
+
+* **masque:** CONNECT-IP (RFC 9484) over the [masque] allowlist ([ce9eeff](https://github.com/PQCrypta/pqcrypta-proxy/commit/ce9eeff16d52e990931e6671597b8336bf3d4b16))
+* **metrics:** multipath QUIC path events at GET /metrics/paths ([ce9eeff](https://github.com/PQCrypta/pqcrypta-proxy/commit/ce9eeff16d52e990931e6671597b8336bf3d4b16))
+
+
+### Bug Fixes
+
+* **http3:** a CONNECT the listener does not terminate is answered 501 at once ([ce9eeff](https://github.com/PQCrypta/pqcrypta-proxy/commit/ce9eeff16d52e990931e6671597b8336bf3d4b16))
+
 ## [0.30.2](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.30.1...v0.30.2) (2026-12-02)
 
 
