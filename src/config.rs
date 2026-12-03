@@ -933,6 +933,12 @@ pub struct MasqueConfig {
     /// Master switch for CONNECT-UDP. Default: false.
     pub enabled: bool,
 
+    /// CONNECT-IP (RFC 9484) over the same allowlist (connect_ip.rs): a
+    /// session is assigned an address of its own and reaches, as IP packets,
+    /// the addresses and UDP ports `allowed_targets` lists, under the same
+    /// client rules. Needs `enabled`. Default: false.
+    pub connect_ip: bool,
+
     /// Allowlist of permitted relay targets. Each entry is `host:port`, where
     /// `host` may be an exact name/IP or `*` (any host), and `port` may be an
     /// exact port or `*` (any port). A request is permitted only if it matches
@@ -969,6 +975,7 @@ impl Default for MasqueConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            connect_ip: false,
             allowed_targets: Vec::new(),
             session_idle_timeout_secs: 60,
             max_sessions_per_connection: 8,

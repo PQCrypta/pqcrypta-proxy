@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use futures_util::StreamExt as _;
 use h3::ext::Protocol;
 use h3_quinn::Connection as H3Connection;
@@ -26,6 +26,7 @@ use tracing::{debug, error, info, warn, Instrument};
 
 use crate::cache::ResponseCache;
 use crate::config::{ConfigReloadEvent, ProxyConfig};
+use crate::connect_ip;
 use crate::connect_udp::{self, DatagramRouter};
 use crate::http3_features::EarlyHintsState;
 use crate::load_balancer::LoadBalancer;
@@ -1479,7 +1480,7 @@ impl QuicListener {
                     );
                     return Ok(());
                 }
-                watch_paths(&connection, remote_addr);
+                watch_paths(&connection, remote_addr, metrics.paths.clone());
                 moq.serve_quic(connection, alpn, remote_addr).await;
                 return Ok(());
             }
@@ -1521,7 +1522,7 @@ impl QuicListener {
             ) else {
                 return Ok(());
             };
-            watch_paths(&connection, remote_addr);
+            watch_paths(&connection, remote_addr, metrics.paths.clone());
             // Boxed: the session's state machine (serve_session's) is held
             // on the heap for its session alone, not inside every
             // connection's future
@@ -1649,7 +1650,7 @@ impl QuicListener {
         ) else {
             return Ok(());
         };
-        watch_paths(&connection, remote_addr);
+        watch_paths(&connection, remote_addr, metrics.paths.clone());
 
         match h3_built {
             Ok(mut h3) => {
@@ -2032,14 +2033,18 @@ impl QuicListener {
                             .map(|p| p.as_str() == "connect-udp")
                             .unwrap_or(false);
 
+                    // RFC 9484: CONNECT-IP uses Extended CONNECT with :protocol = connect-ip
+                    let is_connect_ip = method == http::Method::CONNECT
+                        && protocol_ext.is_some_and(|p| p.as_str() == connect_ip::PROTOCOL);
+
                     // What this listener answers itself is held to the rules
                     // every other request meets before anything is opened, and
                     // written to the access log either way.
-                    if is_webtransport || is_ws_h3 || is_connect_udp {
+                    if is_webtransport || is_ws_h3 || is_connect_udp || is_connect_ip {
                         // The route each is served by, whose gates it meets:
                         // a WebTransport or WebSocket route, and for
-                        // CONNECT-UDP (governed by `[masque]`) any route that
-                        // covers its path.
+                        // CONNECT-UDP and CONNECT-IP (governed by `[masque]`)
+                        // any route that covers its path.
                         let gate_route = if is_webtransport {
                             config
                                 .find_route(host.as_deref(), &path, true)
@@ -2566,6 +2571,155 @@ impl QuicListener {
                             .await;
                             drop(udp_open);
                         });
+                    } else if is_connect_ip {
+                        // RFC 9484: CONNECT-IP, over [masque]'s allowlist: the
+                        // session's address, its routes, and its UDP relayed
+                        // (connect_ip.rs)
+                        let mut stream = stream;
+                        let refuse =
+                            |status: http::StatusCode, proxy_status: Option<&'static str>| {
+                                let mut r = http::Response::builder().status(status);
+                                if let Some(p) = proxy_status {
+                                    r = r.header("proxy-status", p);
+                                }
+                                r.body(())
+                            };
+
+                        if !config.masque.enabled || !config.masque.connect_ip {
+                            log_outcome(http::StatusCode::NOT_IMPLEMENTED);
+                            let reject = refuse(http::StatusCode::NOT_IMPLEMENTED, None)?;
+                            if stream.send_response(reject).await.is_ok() {
+                                let _ = stream.finish().await;
+                            }
+                            continue;
+                        }
+                        let Some(scope) = connect_ip::parse_scope(&path) else {
+                            debug!("CONNECT-IP bad scope '{}' from {}", path, remote_addr);
+                            log_outcome(http::StatusCode::BAD_REQUEST);
+                            let reject = refuse(http::StatusCode::BAD_REQUEST, None)?;
+                            if stream.send_response(reject).await.is_ok() {
+                                let _ = stream.finish().await;
+                            }
+                            continue;
+                        };
+                        let ipv6 = {
+                            let quarter_id = stream.id().into_inner() / 4;
+                            connect_ip::carries_ipv6(
+                                quic_connection.max_datagram_size(),
+                                quarter_id,
+                            )
+                        };
+                        let destinations =
+                            connect_ip::destinations(&config.masque, &scope, remote_addr.ip())
+                                .await
+                                .map(|d| {
+                                    // No IPv6 address, no IPv6 route
+                                    d.into_iter()
+                                        .filter(|d| ipv6 || d.ip.is_ipv4())
+                                        .collect::<Vec<_>>()
+                                })
+                                .and_then(|d| {
+                                    if d.is_empty() {
+                                        Err(connect_ip::Refusal::Scope)
+                                    } else {
+                                        Ok(d)
+                                    }
+                                });
+                        let destinations = match destinations {
+                            Ok(d) => d,
+                            Err(refusal) => {
+                                warn!(
+                                    "CONNECT-IP {} from {} refused: {:?}",
+                                    path, remote_addr, refusal
+                                );
+                                log_outcome(refusal.status());
+                                let reject =
+                                    refuse(refusal.status(), Some(refusal.proxy_status()))?;
+                                if stream.send_response(reject).await.is_ok() {
+                                    let _ = stream.finish().await;
+                                }
+                                continue;
+                            }
+                        };
+
+                        let router = datagram_router
+                            .get_or_insert_with(|| DatagramRouter::new(quic_connection.clone()))
+                            .clone();
+                        if router.session_count() >= config.masque.max_sessions_per_connection {
+                            warn!("CONNECT-IP: session limit reached for {}", remote_addr);
+                            log_outcome(http::StatusCode::SERVICE_UNAVAILABLE);
+                            let reject = refuse(http::StatusCode::SERVICE_UNAVAILABLE, None)?;
+                            if stream.send_response(reject).await.is_ok() {
+                                let _ = stream.finish().await;
+                            }
+                            continue;
+                        }
+
+                        let quarter_id = stream.id().into_inner() / 4;
+                        let from_client = router.register_session(quarter_id);
+                        // 2xx, starting the Capsule Protocol (RFC 9297 section 3.2)
+                        let accept = http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .header("capsule-protocol", "?1")
+                            .body(())?;
+                        if let Err(e) = stream.send_response(accept).await {
+                            error!("CONNECT-IP: failed to accept for {}: {}", remote_addr, e);
+                            router.unregister_session(quarter_id);
+                            continue;
+                        }
+                        log_outcome(http::StatusCode::OK);
+                        let ip_open = metrics
+                            .connections
+                            .connection_opened(ConnectionProtocol::ConnectIp);
+                        let assigned = connect_ip::assign(ipv6);
+                        let idle =
+                            Duration::from_secs(config.masque.session_idle_timeout_secs.max(1));
+                        let conn_clone = quic_connection.clone();
+                        let flight = activity.begin();
+                        tokio::spawn(async move {
+                            let _flight = flight;
+                            let (mut send, mut recv) = stream.split();
+                            let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Bytes>(16);
+                            let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Bytes>(16);
+                            let session = connect_ip::run_session(
+                                connect_ip::SessionIo {
+                                    datagrams: Arc::new(conn_clone),
+                                    datagrams_in: from_client,
+                                    stream_in: in_rx,
+                                    stream_out: out_tx,
+                                },
+                                quarter_id,
+                                assigned,
+                                destinations,
+                                idle,
+                            );
+                            // The request stream's data to the session; its end
+                            // (FIN or reset) ends the session
+                            let reader = async move {
+                                while let Ok(Some(mut chunk)) = recv.recv_data().await {
+                                    let data = chunk.copy_to_bytes(chunk.remaining());
+                                    if in_tx.send(data).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            };
+                            // The session's capsules to the request stream
+                            let writer = tokio::spawn(async move {
+                                while let Some(capsule) = out_rx.recv().await {
+                                    if send.send_data(capsule).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                let _ = send.finish().await;
+                            });
+                            tokio::select! {
+                                () = session => {}
+                                () = reader => {}
+                            }
+                            router.unregister_session(quarter_id);
+                            let _ = writer.await;
+                            drop(ip_open);
+                        });
                     } else if is_ws_h3 {
                         // RFC 9220: WebSocket-over-HTTP/3 extended CONNECT tunnel.
                         // Respond with 200 OK (not 101), then bridge the HTTP/3 bidi stream
@@ -2644,9 +2798,21 @@ impl QuicListener {
                                 debug!("WS/H3 tunnel ended: {}", e);
                             }
                         });
+                    } else if method == http::Method::CONNECT {
+                        // A CONNECT this listener does not terminate (another
+                        // :protocol, or a classic CONNECT: this is no forward
+                        // proxy) is answered at once: as an ordinary request
+                        // its tunnel, which never ends, was read as a body
+                        // until the body's pace gave up
+                        log_outcome(http::StatusCode::NOT_IMPLEMENTED);
+                        let mut stream = stream;
+                        let reject = http::Response::builder()
+                            .status(http::StatusCode::NOT_IMPLEMENTED)
+                            .body(())?;
+                        if stream.send_response(reject).await.is_ok() {
+                            let _ = stream.finish().await;
+                        }
                     } else {
-                        // An extended CONNECT with a protocol this listener does
-                        // not terminate itself: an ordinary request.
                         spawn_request(stream, request);
                     }
                 }
@@ -2833,24 +2999,50 @@ fn current_handshake_data(
 /// makes real multipath activity (a second path opening, its per-path
 /// stats, and teardown) observable in the server logs, not silent inside
 /// the transport. Costs nothing when no extra paths are opened.
-fn watch_paths(connection: &QuinnConnection, remote_addr: SocketAddr) {
+fn watch_paths(
+    connection: &QuinnConnection,
+    remote_addr: SocketAddr,
+    paths: Arc<crate::metrics::PathMetrics>,
+) {
     let conn_for_paths = connection.clone();
     let peer = remote_addr;
+    // The peer as the path metrics name it: this host (a client on the
+    // address the connection reached), else its family, never its address
+    let reached = conn_for_paths
+        .path(quinn::PathId::ZERO)
+        .and_then(|path| path.local_ip().ok().flatten());
+    let peer_kind = if reached.is_some_and(|local| local.to_canonical() == peer.ip().to_canonical())
+    {
+        "this host"
+    } else if peer.ip().to_canonical().is_ipv4() {
+        "ipv4"
+    } else {
+        "ipv6"
+    };
+    let event = move |path: u32, event: &'static str| crate::metrics::PathEvent {
+        at: jiff::Timestamp::now().to_string(),
+        path,
+        event,
+        peer: peer_kind,
+        rtt_ms: None,
+        cwnd_bytes: None,
+        mtu_bytes: None,
+        lost_packets: None,
+        reason: None,
+    };
     tokio::spawn(async move {
         let mut events = conn_for_paths.path_events();
         while let Some(ev) = events.next().await {
             match ev {
                 Ok(quinn::PathEvent::Established { id, .. }) => {
-                    let (rtt_ms, cwnd, mtu) = conn_for_paths
-                        .path_stats(id)
-                        .map(|s| {
-                            (
-                                u64::try_from(s.rtt.as_millis()).unwrap_or(u64::MAX),
-                                s.cwnd,
-                                u64::from(s.current_mtu),
-                            )
-                        })
-                        .unwrap_or((0, 0, 0));
+                    let stats = conn_for_paths.path_stats(id).map(|s| {
+                        (
+                            u64::try_from(s.rtt.as_millis()).unwrap_or(u64::MAX),
+                            s.cwnd,
+                            u64::from(s.current_mtu),
+                        )
+                    });
+                    let (rtt_ms, cwnd, mtu) = stats.unwrap_or((0, 0, 0));
                     info!(
                         "Multipath: path {} ESTABLISHED for {} (rtt={}ms cwnd={}B mtu={}B)",
                         id.get(),
@@ -2859,6 +3051,12 @@ fn watch_paths(connection: &QuinnConnection, remote_addr: SocketAddr) {
                         cwnd,
                         mtu
                     );
+                    paths.record(crate::metrics::PathEvent {
+                        rtt_ms: stats.map(|s| s.0),
+                        cwnd_bytes: stats.map(|s| s.1),
+                        mtu_bytes: stats.map(|s| s.2),
+                        ..event(id.get(), "established")
+                    });
                 }
                 Ok(quinn::PathEvent::Abandoned { id, reason, .. }) => {
                     info!(
@@ -2867,16 +3065,27 @@ fn watch_paths(connection: &QuinnConnection, remote_addr: SocketAddr) {
                         peer,
                         reason
                     );
+                    paths.record(crate::metrics::PathEvent {
+                        reason: Some(format!("{reason:?}")),
+                        ..event(id.get(), "abandoned")
+                    });
                 }
                 Ok(quinn::PathEvent::Discarded { id, path_stats, .. }) => {
+                    let rtt_ms = u64::try_from(path_stats.rtt.as_millis()).unwrap_or(u64::MAX);
                     info!(
                         "Multipath: path {} DISCARDED for {} (final: rtt={}ms cwnd={}B lost_pkts={})",
                         id.get(),
                         peer,
-                        u64::try_from(path_stats.rtt.as_millis()).unwrap_or(u64::MAX),
+                        rtt_ms,
                         path_stats.cwnd,
                         path_stats.lost_packets
                     );
+                    paths.record(crate::metrics::PathEvent {
+                        rtt_ms: Some(rtt_ms),
+                        cwnd_bytes: Some(path_stats.cwnd),
+                        lost_packets: Some(path_stats.lost_packets),
+                        ..event(id.get(), "discarded")
+                    });
                 }
                 Ok(_) => {}
                 Err(_lagged) => {

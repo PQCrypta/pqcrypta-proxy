@@ -3498,6 +3498,14 @@ async fn proxy_handler(
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.eq_ignore_ascii_case("websocket")));
     let request_start = std::time::Instant::now();
+    // A CONNECT this listener does not terminate (an extended CONNECT other
+    // than WebSocket's, or a classic CONNECT: this is no forward proxy) is
+    // answered at once, rather than its tunnel being read as a body
+    if method == Method::CONNECT && !ws_extended_connect {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_IMPLEMENTED;
+        return resp;
+    }
     // In progress until this handler returns or is dropped
     let _in_progress = state.metrics.requests.request_start();
     // Strip port from host if present — the request's host includes the port

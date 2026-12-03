@@ -53,6 +53,8 @@ pub struct MetricsRegistry {
     pub rate_limiter: RateLimiterMetrics,
     /// TLS/PQC metrics
     pub tls: TlsMetrics,
+    /// Multipath QUIC path events (`GET /metrics/paths`)
+    pub paths: Arc<PathMetrics>,
     /// Server start time
     start_time: Instant,
     /// Read the gauges whose values live elsewhere (blocked addresses, the
@@ -87,6 +89,7 @@ impl MetricsRegistry {
             pools: PoolMetrics::new(),
             rate_limiter: RateLimiterMetrics::new(),
             tls: TlsMetrics::new(),
+            paths: Arc::new(PathMetrics::new()),
             start_time: Instant::now(),
             samplers: RwLock::new(Vec::new()),
         }
@@ -653,6 +656,103 @@ pub struct RequestMetricsSnapshot {
 // ============================================================================
 
 /// Connection metrics
+/// Multipath QUIC (RFC 10069) path events on this process's connections.
+///
+/// How many paths beyond a connection's first were established, abandoned
+/// and discarded since it started, and the most recent events, each with
+/// that path's own statistics. A peer is named only as this host or by its
+/// address family, never by its address.
+pub struct PathMetrics {
+    since: String,
+    established: AtomicU64,
+    abandoned: AtomicU64,
+    discarded: AtomicU64,
+    recent: Mutex<std::collections::VecDeque<PathEvent>>,
+}
+
+/// The path events [`PathMetrics`] keeps
+const RECENT_PATH_EVENTS: usize = 32;
+
+/// One path event, as the journal line it is logged as carries it
+#[derive(Debug, Clone, Serialize)]
+pub struct PathEvent {
+    /// When, RFC 3339 in UTC
+    pub at: String,
+    /// The path's ID (RFC 10069 section 2)
+    pub path: u32,
+    /// `established`, `abandoned` or `discarded`
+    pub event: &'static str,
+    /// `this host` where the peer is the address the connection reached,
+    /// else `ipv4` or `ipv6`
+    pub peer: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwnd_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtu_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost_packets: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// [`PathMetrics`] as `GET /metrics/paths` answers
+#[derive(Debug, Clone, Serialize)]
+pub struct PathSnapshot {
+    pub since: String,
+    pub established: u64,
+    pub abandoned: u64,
+    pub discarded: u64,
+    pub recent: Vec<PathEvent>,
+}
+
+impl PathMetrics {
+    pub fn new() -> Self {
+        Self {
+            since: jiff::Timestamp::now().to_string(),
+            established: AtomicU64::new(0),
+            abandoned: AtomicU64::new(0),
+            discarded: AtomicU64::new(0),
+            recent: Mutex::new(std::collections::VecDeque::with_capacity(
+                RECENT_PATH_EVENTS,
+            )),
+        }
+    }
+
+    /// Count an event and keep it among the recent ones
+    pub fn record(&self, event: PathEvent) {
+        let counter = match event.event {
+            "established" => &self.established,
+            "abandoned" => &self.abandoned,
+            _ => &self.discarded,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        let mut recent = self.recent.lock();
+        if recent.len() == RECENT_PATH_EVENTS {
+            recent.pop_front();
+        }
+        recent.push_back(event);
+    }
+
+    pub fn snapshot(&self) -> PathSnapshot {
+        PathSnapshot {
+            since: self.since.clone(),
+            established: self.established.load(Ordering::Relaxed),
+            abandoned: self.abandoned.load(Ordering::Relaxed),
+            discarded: self.discarded.load(Ordering::Relaxed),
+            // Newest first
+            recent: self.recent.lock().iter().rev().cloned().collect(),
+        }
+    }
+}
+
+impl Default for PathMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct ConnectionMetrics {
     counters: Arc<ConnectionCounters>,
 }
@@ -783,6 +883,7 @@ impl ConnectionMetrics {
             http1: opened(ConnectionProtocol::Http1),
             webtransport: opened(ConnectionProtocol::WebTransport),
             connect_udp: opened(ConnectionProtocol::ConnectUdp),
+            connect_ip: opened(ConnectionProtocol::ConnectIp),
             passthrough: opened(ConnectionProtocol::Passthrough),
             doq: opened(ConnectionProtocol::Doq),
             moqt: opened(ConnectionProtocol::Moqt),
@@ -791,6 +892,7 @@ impl ConnectionMetrics {
             open_http1: open(ConnectionProtocol::Http1),
             open_webtransport: open(ConnectionProtocol::WebTransport),
             open_connect_udp: open(ConnectionProtocol::ConnectUdp),
+            open_connect_ip: open(ConnectionProtocol::ConnectIp),
             open_passthrough: open(ConnectionProtocol::Passthrough),
             open_doq: open(ConnectionProtocol::Doq),
             open_moqt: open(ConnectionProtocol::Moqt),
@@ -809,6 +911,8 @@ pub enum ConnectionProtocol {
     WebTransport,
     /// A CONNECT-UDP (MASQUE) session
     ConnectUdp,
+    /// A CONNECT-IP (MASQUE, RFC 9484) session
+    ConnectIp,
     Passthrough,
     /// DNS over QUIC (RFC 9250): a QUIC connection that negotiated `doq`
     Doq,
@@ -818,7 +922,7 @@ pub enum ConnectionProtocol {
 }
 
 impl ConnectionProtocol {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Http3,
         Self::Http2,
         Self::Http1,
@@ -827,6 +931,7 @@ impl ConnectionProtocol {
         Self::Passthrough,
         Self::Doq,
         Self::Moqt,
+        Self::ConnectIp,
     ];
 
     const fn index(self) -> usize {
@@ -839,6 +944,7 @@ impl ConnectionProtocol {
             Self::Passthrough => 5,
             Self::Doq => 6,
             Self::Moqt => 7,
+            Self::ConnectIp => 8,
         }
     }
 
@@ -852,6 +958,7 @@ impl ConnectionProtocol {
             Self::Passthrough => "passthrough",
             Self::Doq => "doq",
             Self::Moqt => "moqt",
+            Self::ConnectIp => "connect_ip",
         }
     }
 }
@@ -868,6 +975,7 @@ pub struct ConnectionMetricsSnapshot {
     pub http1: u64,
     pub webtransport: u64,
     pub connect_udp: u64,
+    pub connect_ip: u64,
     pub passthrough: u64,
     pub doq: u64,
     pub moqt: u64,
@@ -877,6 +985,7 @@ pub struct ConnectionMetricsSnapshot {
     pub open_http1: u64,
     pub open_webtransport: u64,
     pub open_connect_udp: u64,
+    pub open_connect_ip: u64,
     pub open_passthrough: u64,
     pub open_doq: u64,
     pub open_moqt: u64,

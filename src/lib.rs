@@ -140,6 +140,7 @@ pub mod compression;
 pub mod config;
 pub mod conformance;
 pub mod conn_limits;
+pub mod connect_ip;
 pub mod connect_udp;
 pub mod crawler_verify;
 pub mod data_file;
