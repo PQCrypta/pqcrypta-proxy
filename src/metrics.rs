@@ -656,8 +656,9 @@ pub struct RequestMetricsSnapshot {
 // ============================================================================
 
 /// Connection metrics
-/// Multipath QUIC (RFC 10069) path events on this process's connections:
-/// how many paths beyond a connection's first were established, abandoned
+/// Multipath QUIC (RFC 10069) path events on this process's connections.
+///
+/// How many paths beyond a connection's first were established, abandoned
 /// and discarded since it started, and the most recent events, each with
 /// that path's own statistics. A peer is named only as this host or by its
 /// address family, never by its address.
@@ -927,10 +928,10 @@ impl ConnectionProtocol {
         Self::Http1,
         Self::WebTransport,
         Self::ConnectUdp,
-        Self::ConnectIp,
         Self::Passthrough,
         Self::Doq,
         Self::Moqt,
+        Self::ConnectIp,
     ];
 
     const fn index(self) -> usize {
