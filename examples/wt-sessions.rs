@@ -204,7 +204,9 @@ async fn operation(session: &wtransport::Connection, name: &str) -> Result<usize
         )
     })?;
     if json.get("success") == Some(&serde_json::Value::Bool(false)) {
-        return Err(format!("refused by the proxy: {json}"));
+        // The proxy's refusals and a backend's own both read so: which one
+        // is in the answer's error
+        return Err(format!("answered with success false: {json}"));
     }
     Ok(answer.len())
 }
