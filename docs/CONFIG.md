@@ -521,7 +521,7 @@ LoadCredentialEncrypted=admin-hmac
 | `generated_token_path` | path | `"/var/lib/pqcrypta-proxy/state/admin-token"` | Where a generated token is written (mode 0600) |
 | `allowed_ips` | array[string] | `["127.0.0.1", "::1"]` | Addresses that may reach the API at all (a filter, not authentication); one that is not loopback-only needs `auth_token` |
 | `hmac_secret` | string? | `null` | Per-request proof of possession: `X-Admin-Signature` (HMAC-SHA256 of method, path and query, timestamp, nonce and the SHA-256 of the body) with `X-Admin-Timestamp` (±300 s) and `X-Admin-Nonce` (each accepted once) |
-| `metrics_token` | string? | `null` | A bearer token that reads the metrics alone (`GET`/`HEAD` of `/metrics`, `/metrics/json`, `/metrics/errors`), unsigned, for a scraper that cannot sign (Prometheus's `authorization.credentials_file`); it authorises nothing else. At least 32 characters, and not `auth_token` |
+| `metrics_token` | string? | `null` | A bearer token that reads the metrics alone (`GET`/`HEAD` of `/metrics`, `/metrics/json`, `/metrics/errors`, `/metrics/paths`), unsigned, for a scraper that cannot sign (Prometheus's `authorization.credentials_file`); it authorises nothing else. At least 32 characters, and not `auth_token` |
 
 ### Admin API Endpoints
 

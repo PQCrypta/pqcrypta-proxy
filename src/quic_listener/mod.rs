@@ -1480,7 +1480,7 @@ impl QuicListener {
                     );
                     return Ok(());
                 }
-                watch_paths(&connection, remote_addr);
+                watch_paths(&connection, remote_addr, metrics.paths.clone());
                 moq.serve_quic(connection, alpn, remote_addr).await;
                 return Ok(());
             }
@@ -1522,7 +1522,7 @@ impl QuicListener {
             ) else {
                 return Ok(());
             };
-            watch_paths(&connection, remote_addr);
+            watch_paths(&connection, remote_addr, metrics.paths.clone());
             // Boxed: the session's state machine (serve_session's) is held
             // on the heap for its session alone, not inside every
             // connection's future
@@ -1650,7 +1650,7 @@ impl QuicListener {
         ) else {
             return Ok(());
         };
-        watch_paths(&connection, remote_addr);
+        watch_paths(&connection, remote_addr, metrics.paths.clone());
 
         match h3_built {
             Ok(mut h3) => {
@@ -2999,24 +2999,49 @@ fn current_handshake_data(
 /// makes real multipath activity (a second path opening, its per-path
 /// stats, and teardown) observable in the server logs, not silent inside
 /// the transport. Costs nothing when no extra paths are opened.
-fn watch_paths(connection: &QuinnConnection, remote_addr: SocketAddr) {
+fn watch_paths(
+    connection: &QuinnConnection,
+    remote_addr: SocketAddr,
+    paths: Arc<crate::metrics::PathMetrics>,
+) {
     let conn_for_paths = connection.clone();
     let peer = remote_addr;
+    // The peer as the path metrics name it: this host (a client on the
+    // address the connection reached), else its family, never its address
+    let peer_kind = if conn_for_paths
+        .local_ip()
+        .is_some_and(|local| local.to_canonical() == peer.ip().to_canonical())
+    {
+        "this host"
+    } else if peer.ip().to_canonical().is_ipv4() {
+        "ipv4"
+    } else {
+        "ipv6"
+    };
+    let event = move |path: u32, event: &'static str| crate::metrics::PathEvent {
+        at: jiff::Timestamp::now().to_string(),
+        path,
+        event,
+        peer: peer_kind,
+        rtt_ms: None,
+        cwnd_bytes: None,
+        mtu_bytes: None,
+        lost_packets: None,
+        reason: None,
+    };
     tokio::spawn(async move {
         let mut events = conn_for_paths.path_events();
         while let Some(ev) = events.next().await {
             match ev {
                 Ok(quinn::PathEvent::Established { id, .. }) => {
-                    let (rtt_ms, cwnd, mtu) = conn_for_paths
-                        .path_stats(id)
-                        .map(|s| {
-                            (
-                                u64::try_from(s.rtt.as_millis()).unwrap_or(u64::MAX),
-                                s.cwnd,
-                                u64::from(s.current_mtu),
-                            )
-                        })
-                        .unwrap_or((0, 0, 0));
+                    let stats = conn_for_paths.path_stats(id).map(|s| {
+                        (
+                            u64::try_from(s.rtt.as_millis()).unwrap_or(u64::MAX),
+                            s.cwnd,
+                            u64::from(s.current_mtu),
+                        )
+                    });
+                    let (rtt_ms, cwnd, mtu) = stats.unwrap_or((0, 0, 0));
                     info!(
                         "Multipath: path {} ESTABLISHED for {} (rtt={}ms cwnd={}B mtu={}B)",
                         id.get(),
@@ -3025,6 +3050,12 @@ fn watch_paths(connection: &QuinnConnection, remote_addr: SocketAddr) {
                         cwnd,
                         mtu
                     );
+                    paths.record(crate::metrics::PathEvent {
+                        rtt_ms: stats.map(|s| s.0),
+                        cwnd_bytes: stats.map(|s| s.1),
+                        mtu_bytes: stats.map(|s| s.2),
+                        ..event(id.get(), "established")
+                    });
                 }
                 Ok(quinn::PathEvent::Abandoned { id, reason, .. }) => {
                     info!(
@@ -3033,16 +3064,27 @@ fn watch_paths(connection: &QuinnConnection, remote_addr: SocketAddr) {
                         peer,
                         reason
                     );
+                    paths.record(crate::metrics::PathEvent {
+                        reason: Some(format!("{reason:?}")),
+                        ..event(id.get(), "abandoned")
+                    });
                 }
                 Ok(quinn::PathEvent::Discarded { id, path_stats, .. }) => {
+                    let rtt_ms = u64::try_from(path_stats.rtt.as_millis()).unwrap_or(u64::MAX);
                     info!(
                         "Multipath: path {} DISCARDED for {} (final: rtt={}ms cwnd={}B lost_pkts={})",
                         id.get(),
                         peer,
-                        u64::try_from(path_stats.rtt.as_millis()).unwrap_or(u64::MAX),
+                        rtt_ms,
                         path_stats.cwnd,
                         path_stats.lost_packets
                     );
+                    paths.record(crate::metrics::PathEvent {
+                        rtt_ms: Some(rtt_ms),
+                        cwnd_bytes: Some(path_stats.cwnd),
+                        lost_packets: Some(path_stats.lost_packets),
+                        ..event(id.get(), "discarded")
+                    });
                 }
                 Ok(_) => {}
                 Err(_lagged) => {

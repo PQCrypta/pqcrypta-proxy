@@ -289,6 +289,7 @@ impl AdminServer {
             .route("/metrics", get(metrics_handler))
             .route("/metrics/json", get(metrics_json_handler))
             .route("/metrics/errors", get(metrics_errors_handler))
+            .route("/metrics/paths", get(metrics_paths_handler))
             .route("/reload", post(reload_handler))
             .route("/shutdown", post(shutdown_handler))
             .route("/config", get(config_handler))
@@ -452,7 +453,12 @@ struct AdminCredentials {
 
 /// The routes `[admin] metrics_token` reads: the metrics, and nothing that
 /// changes anything.
-const METRICS_PATHS: [&str; 3] = ["/metrics", "/metrics/json", "/metrics/errors"];
+const METRICS_PATHS: [&str; 4] = [
+    "/metrics",
+    "/metrics/json",
+    "/metrics/errors",
+    "/metrics/paths",
+];
 
 /// Whether `request` reads the metrics alone (`GET` or `HEAD` of one of
 /// [`METRICS_PATHS`]), the one thing the metrics token authorises.
@@ -949,6 +955,14 @@ struct ErrorsQuery {
 }
 
 /// Error details endpoint — per-endpoint error counts and recent failures
+/// `GET /metrics/paths`: multipath QUIC path events since the process
+/// started, and the most recent of them (crate::metrics::PathMetrics)
+async fn metrics_paths_handler(
+    State(state): State<Arc<AdminState>>,
+) -> Json<crate::metrics::PathSnapshot> {
+    Json(state.metrics.paths.snapshot())
+}
+
 async fn metrics_errors_handler(
     State(state): State<Arc<AdminState>>,
     axum::extract::Query(query): axum::extract::Query<ErrorsQuery>,

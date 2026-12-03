@@ -341,9 +341,10 @@ pub fn address_assign(entries: &[(u64, IpAddr, u8)]) -> Bytes {
     capsule(CAPSULE_ADDRESS_ASSIGN, &value)
 }
 
-/// A ROUTE_ADVERTISEMENT capsule (section 4.7.3) of the session's
-/// destinations, each a single-address UDP range, in the order the section
-/// requires: IP version, then IP protocol, then address, none overlapping
+/// A ROUTE_ADVERTISEMENT capsule (section 4.7.3) of the session's destinations.
+///
+/// Each is a single-address UDP range, in the order the section requires: IP
+/// version, then IP protocol, then address, none overlapping.
 pub fn route_advertisement(destinations: &[Destination]) -> Bytes {
     let mut ips: Vec<IpAddr> = destinations.iter().map(|d| d.ip).collect();
     ips.sort_by_key(|ip| (u8::from(ip.is_ipv6()), *ip));
@@ -361,6 +362,18 @@ pub fn route_advertisement(destinations: &[Destination]) -> Bytes {
     capsule(CAPSULE_ROUTE_ADVERTISEMENT, &value)
 }
 
+/// A capsule longer than a session holds, or whose header cannot be read
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapsuleTooLong;
+
+impl std::fmt::Display for CapsuleTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a capsule longer than {MAX_CAPSULE} bytes")
+    }
+}
+
+impl std::error::Error for CapsuleTooLong {}
+
 /// Capsules read from a request stream's data, as it arrives
 #[derive(Default)]
 pub struct CapsuleReader {
@@ -374,19 +387,19 @@ impl CapsuleReader {
 
     /// The next whole capsule, `Ok(None)` until one has arrived, or `Err`
     /// for a capsule longer than a session holds
-    pub fn next_capsule(&mut self) -> Result<Option<(u64, Bytes)>, ()> {
+    pub fn next_capsule(&mut self) -> Result<Option<(u64, Bytes)>, CapsuleTooLong> {
         let mut view = &self.buf[..];
         let before = view.len();
         let (Ok(kind), Ok(len)) = (VarInt::decode(&mut view), VarInt::decode(&mut view)) else {
             return if self.buf.len() > 16 {
-                Err(())
+                Err(CapsuleTooLong)
             } else {
                 Ok(None)
             };
         };
-        let len = usize::try_from(len.into_inner()).map_err(|_| ())?;
+        let len = usize::try_from(len.into_inner()).map_err(|_| CapsuleTooLong)?;
         if len > MAX_CAPSULE {
-            return Err(());
+            return Err(CapsuleTooLong);
         }
         let header = before - view.len();
         if self.buf.len() < header + len {
@@ -454,10 +467,13 @@ fn checksum(parts: &[&[u8]]) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    !(sum as u16)
+    // Folded above: the sum fits 16 bits
+    !u16::try_from(sum).unwrap_or(u16::MAX)
 }
 
-fn pseudo_header(src: IpAddr, dst: IpAddr, proto: u8, len: usize) -> Vec<u8> {
+/// The pseudo-header a UDP or ICMPv6 checksum covers (RFC 768, RFC 8200
+/// section 8.1); `None` for a length the header cannot state
+fn pseudo_header(src: IpAddr, dst: IpAddr, proto: u8, len: usize) -> Option<Vec<u8>> {
     let mut p = Vec::with_capacity(40);
     match (src, dst) {
         (IpAddr::V4(s), IpAddr::V4(d)) => {
@@ -465,79 +481,70 @@ fn pseudo_header(src: IpAddr, dst: IpAddr, proto: u8, len: usize) -> Vec<u8> {
             p.extend_from_slice(&d.octets());
             p.push(0);
             p.push(proto);
-            p.extend_from_slice(&(len as u16).to_be_bytes());
+            p.extend_from_slice(&u16::try_from(len).ok()?.to_be_bytes());
         }
         (s, d) => {
-            let s6 = match s {
-                IpAddr::V6(v) => v,
-                IpAddr::V4(v) => v.to_ipv6_mapped(),
-            };
-            let d6 = match d {
-                IpAddr::V6(v) => v,
-                IpAddr::V4(v) => v.to_ipv6_mapped(),
-            };
-            p.extend_from_slice(&s6.octets());
-            p.extend_from_slice(&d6.octets());
-            p.extend_from_slice(&(len as u32).to_be_bytes());
+            p.extend_from_slice(&as_v6(s).octets());
+            p.extend_from_slice(&as_v6(d).octets());
+            p.extend_from_slice(&u32::try_from(len).ok()?.to_be_bytes());
             p.extend_from_slice(&[0, 0, 0, proto]);
         }
     }
-    p
+    Some(p)
 }
 
-/// An IP packet from `src` to `dst` carrying `payload` of protocol `proto`
-/// (a UDP or ICMP message whose checksum is already set): IPv4 with its
-/// header checksum and Don't Fragment, or IPv6; TTL or hop limit 64
-fn ip_packet(src: IpAddr, dst: IpAddr, proto: u8, payload: &[u8]) -> Bytes {
-    match (src, dst) {
-        (IpAddr::V4(s), IpAddr::V4(d)) => {
-            let mut h = [0u8; 20];
-            h[0] = 0x45;
-            h[2..4].copy_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
-            h[6] = 0x40; // Don't Fragment
-            h[8] = 64;
-            h[9] = proto;
-            h[12..16].copy_from_slice(&s.octets());
-            h[16..20].copy_from_slice(&d.octets());
-            let c = checksum(&[&h]);
-            h[10..12].copy_from_slice(&c.to_be_bytes());
-            let mut out = BytesMut::with_capacity(20 + payload.len());
-            out.put_slice(&h);
-            out.put_slice(payload);
-            out.freeze()
-        }
-        (s, d) => {
-            let s6 = match s {
-                IpAddr::V6(v) => v,
-                IpAddr::V4(v) => v.to_ipv6_mapped(),
-            };
-            let d6 = match d {
-                IpAddr::V6(v) => v,
-                IpAddr::V4(v) => v.to_ipv6_mapped(),
-            };
-            let mut out = BytesMut::with_capacity(40 + payload.len());
-            out.put_u32(0x6000_0000);
-            out.put_u16(payload.len() as u16);
-            out.put_u8(proto);
-            out.put_u8(64);
-            out.put_slice(&s6.octets());
-            out.put_slice(&d6.octets());
-            out.put_slice(payload);
-            out.freeze()
-        }
+fn as_v6(ip: IpAddr) -> Ipv6Addr {
+    match ip {
+        IpAddr::V6(v) => v,
+        IpAddr::V4(v) => v.to_ipv6_mapped(),
     }
 }
 
-/// A UDP datagram from `src` to `dst` as an IP packet, its UDP checksum set
-pub fn udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Bytes {
+/// An IP packet from `src` to `dst` carrying `payload` of protocol `proto`.
+///
+/// The payload is a UDP or ICMP message whose checksum is already set: IPv4
+/// with its header checksum and Don't Fragment, or IPv6; TTL or hop limit
+/// 64. `None` for a payload too long for one packet.
+fn ip_packet(src: IpAddr, dst: IpAddr, proto: u8, payload: &[u8]) -> Option<Bytes> {
+    if let (IpAddr::V4(s), IpAddr::V4(d)) = (src, dst) {
+        let mut h = [0u8; 20];
+        h[0] = 0x45;
+        h[2..4].copy_from_slice(&u16::try_from(20 + payload.len()).ok()?.to_be_bytes());
+        h[6] = 0x40; // Don't Fragment
+        h[8] = 64;
+        h[9] = proto;
+        h[12..16].copy_from_slice(&s.octets());
+        h[16..20].copy_from_slice(&d.octets());
+        let c = checksum(&[&h]);
+        h[10..12].copy_from_slice(&c.to_be_bytes());
+        let mut out = BytesMut::with_capacity(20 + payload.len());
+        out.put_slice(&h);
+        out.put_slice(payload);
+        return Some(out.freeze());
+    }
+    let len = u16::try_from(payload.len()).ok()?;
+    let mut out = BytesMut::with_capacity(40 + payload.len());
+    out.put_u32(0x6000_0000);
+    out.put_u16(len);
+    out.put_u8(proto);
+    out.put_u8(64);
+    out.put_slice(&as_v6(src).octets());
+    out.put_slice(&as_v6(dst).octets());
+    out.put_slice(payload);
+    Some(out.freeze())
+}
+
+/// A UDP datagram from `src` to `dst` as an IP packet, its UDP checksum set;
+/// `None` for a payload too long for one
+pub fn udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Bytes> {
     let len = 8 + payload.len();
     let mut udp = Vec::with_capacity(len);
     udp.extend_from_slice(&src.port().to_be_bytes());
     udp.extend_from_slice(&dst.port().to_be_bytes());
-    udp.extend_from_slice(&(len as u16).to_be_bytes());
+    udp.extend_from_slice(&u16::try_from(len).ok()?.to_be_bytes());
     udp.extend_from_slice(&[0, 0]);
     udp.extend_from_slice(payload);
-    let mut c = checksum(&[&pseudo_header(src.ip(), dst.ip(), UDP, len), &udp]);
+    let mut c = checksum(&[&pseudo_header(src.ip(), dst.ip(), UDP, len)?, &udp]);
     // A computed zero is sent as all ones (RFC 768; mandatory in IPv6)
     if c == 0 {
         c = 0xffff;
@@ -546,10 +553,12 @@ pub fn udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Bytes {
     ip_packet(src.ip(), dst.ip(), UDP, &udp)
 }
 
-/// An ICMP or ICMPv6 error about `original` (a packet the client sent),
-/// from the address it was sent to, back to its source: as much of the
-/// original as the error may quote (RFC 1812 4.3.2.3, RFC 4443 2.4)
-fn icmp_error(original: &[u8], src: IpAddr, dst: IpAddr, kind: u8, code: u8) -> Bytes {
+/// An ICMP or ICMPv6 error about `original`, a packet the client sent.
+///
+/// It goes from the address the packet was sent to back to its source,
+/// quoting as much of the original as the error may (RFC 1812 4.3.2.3, RFC
+/// 4443 2.4).
+fn icmp_error(original: &[u8], src: IpAddr, dst: IpAddr, kind: u8, code: u8) -> Option<Bytes> {
     let v6 = dst.is_ipv6();
     let quote = original.len().min(if v6 { IPV6_MIN_MTU - 48 } else { 548 });
     let mut msg = Vec::with_capacity(8 + quote);
@@ -558,7 +567,7 @@ fn icmp_error(original: &[u8], src: IpAddr, dst: IpAddr, kind: u8, code: u8) -> 
     msg.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
     msg.extend_from_slice(&original[..quote]);
     let c = if v6 {
-        checksum(&[&pseudo_header(src, dst, ICMPV6, msg.len()), &msg])
+        checksum(&[&pseudo_header(src, dst, ICMPV6, msg.len())?, &msg])
     } else {
         checksum(&[&msg])
     };
@@ -566,9 +575,11 @@ fn icmp_error(original: &[u8], src: IpAddr, dst: IpAddr, kind: u8, code: u8) -> 
     ip_packet(src, dst, if v6 { ICMPV6 } else { ICMP }, &msg)
 }
 
-/// Judge a packet the client sent: its source must be the session's
-/// address, its protocol UDP, its destination address and port allowed, and
-/// it must not be a fragment; a TTL or hop limit of 1 or less has expired
+/// Judge a packet the client sent.
+///
+/// Its source must be the session's address, its protocol UDP, its
+/// destination address and port allowed, and it must not be a fragment; a
+/// TTL or hop limit of 1 or less has expired.
 pub fn judge<'a>(
     packet: &'a [u8],
     assigned: &Assigned,
@@ -641,14 +652,16 @@ pub fn judge<'a>(
     }
     // Destination Unreachable, administratively prohibited: ICMP 3/13,
     // ICMPv6 1/1. Time Exceeded in transit: ICMP 11/0, ICMPv6 3/0.
+    let answer =
+        |error: Option<Bytes>| error.map_or(Verdict::Drop("ICMP error too long"), Verdict::Icmp);
     let prohibited = || match dst {
-        IpAddr::V4(_) => Verdict::Icmp(icmp_error(packet, dst, src, 3, 13)),
-        IpAddr::V6(_) => Verdict::Icmp(icmp_error(packet, dst, src, 1, 1)),
+        IpAddr::V4(_) => answer(icmp_error(packet, dst, src, 3, 13)),
+        IpAddr::V6(_) => answer(icmp_error(packet, dst, src, 1, 1)),
     };
     if ttl <= 1 {
         return match dst {
-            IpAddr::V4(_) => Verdict::Icmp(icmp_error(packet, dst, src, 11, 0)),
-            IpAddr::V6(_) => Verdict::Icmp(icmp_error(packet, dst, src, 3, 0)),
+            IpAddr::V4(_) => answer(icmp_error(packet, dst, src, 11, 0)),
+            IpAddr::V6(_) => answer(icmp_error(packet, dst, src, 3, 0)),
         };
     }
     if proto != UDP {
@@ -819,7 +832,7 @@ pub async fn run_session<D: DatagramSink>(
                             );
                         }
                         Ok(None) => break,
-                        Err(()) => {
+                        Err(CapsuleTooLong) => {
                             debug!("CONNECT-IP qsid={}: oversized capsule", quarter_id);
                             return;
                         }
@@ -959,7 +972,9 @@ async fn replies<D: DatagramSink>(
     let mut buf = vec![0u8; 65535];
     while let Ok(n) = socket.recv(&mut buf).await {
         last_active.store(since_born(), Ordering::Relaxed);
-        let packet = udp_packet(from, to, &buf[..n]);
+        let Some(packet) = udp_packet(from, to, &buf[..n]) else {
+            continue;
+        };
         if datagrams
             .max_datagram_size()
             .is_none_or(|max| prefix.len() + packet.len() > max)
@@ -1110,7 +1125,7 @@ mod tests {
         let a = assigned();
         let dests = [dest("9.9.9.9", &[53])];
         let me: SocketAddr = (a.v4, 40000).into();
-        let ok = udp_packet(me, "9.9.9.9:53".parse().unwrap(), b"query");
+        let ok = udp_packet(me, "9.9.9.9:53".parse().unwrap(), b"query").unwrap();
         assert_eq!(
             judge(&ok, &a, &dests),
             Verdict::Forward {
@@ -1120,14 +1135,14 @@ mod tests {
             }
         );
         // Another port, another address: ICMP administratively prohibited
-        let port = udp_packet(me, "9.9.9.9:443".parse().unwrap(), b"x");
+        let port = udp_packet(me, "9.9.9.9:443".parse().unwrap(), b"x").unwrap();
         let Verdict::Icmp(e) = judge(&port, &a, &dests) else {
             panic!("icmp")
         };
         assert_eq!((e[9], e[20], e[21]), (ICMP, 3, 13));
         assert!(matches!(
             judge(
-                &udp_packet(me, "8.8.8.8:53".parse().unwrap(), b"x"),
+                &udp_packet(me, "8.8.8.8:53".parse().unwrap(), b"x").unwrap(),
                 &a,
                 &dests
             ),
@@ -1138,7 +1153,8 @@ mod tests {
             "100.64.0.10:40000".parse().unwrap(),
             "9.9.9.9:53".parse().unwrap(),
             b"x",
-        );
+        )
+        .unwrap();
         assert_eq!(
             judge(&spoof, &a, &dests),
             Verdict::Drop("source not assigned")
@@ -1171,13 +1187,13 @@ mod tests {
         let a = assigned();
         let dests = [dest("2001:db8::53", &[53])];
         let me: SocketAddr = (a.v6.unwrap(), 50000).into();
-        let p = udp_packet(me, "[2001:db8::53]:53".parse().unwrap(), b"q");
+        let p = udp_packet(me, "[2001:db8::53]:53".parse().unwrap(), b"q").unwrap();
         assert_eq!(p[0] >> 4, 6);
         // The UDP checksum over the pseudo-header verifies to zero
         let udp = &p[40..];
         assert_eq!(
             checksum(&[
-                &pseudo_header(me.ip(), "2001:db8::53".parse().unwrap(), UDP, udp.len()),
+                &pseudo_header(me.ip(), "2001:db8::53".parse().unwrap(), UDP, udp.len()).unwrap(),
                 udp
             ]),
             0
@@ -1186,7 +1202,7 @@ mod tests {
             judge(&p, &a, &dests),
             Verdict::Forward { payload: b"q", .. }
         ));
-        let other = udp_packet(me, "[2001:db8::54]:53".parse().unwrap(), b"q");
+        let other = udp_packet(me, "[2001:db8::54]:53".parse().unwrap(), b"q").unwrap();
         let Verdict::Icmp(e) = judge(&other, &a, &dests) else {
             panic!("icmp")
         };
@@ -1194,7 +1210,8 @@ mod tests {
         let icmp = &e[40..];
         assert_eq!(
             checksum(&[
-                &pseudo_header("2001:db8::54".parse().unwrap(), me.ip(), ICMPV6, icmp.len()),
+                &pseudo_header("2001:db8::54".parse().unwrap(), me.ip(), ICMPV6, icmp.len())
+                    .unwrap(),
                 icmp
             ]),
             0
@@ -1331,7 +1348,7 @@ mod tests {
         let me: SocketAddr = (a.v4, 41000).into();
         let mut dg = BytesMut::new();
         put_varint(&mut dg, 0);
-        dg.put_slice(&udp_packet(me, echo_addr, b"dns-sized query"));
+        dg.put_slice(&udp_packet(me, echo_addr, b"dns-sized query").unwrap());
         client_tx.send(dg.freeze()).await.unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(5), dg_rx.recv())
             .await
@@ -1349,7 +1366,7 @@ mod tests {
         assert_eq!(&udp[8..], b"dns-sized query");
         assert_eq!(
             checksum(&[
-                &pseudo_header(echo_addr.ip(), a.v4.into(), UDP, udp.len()),
+                &pseudo_header(echo_addr.ip(), a.v4.into(), UDP, udp.len()).unwrap(),
                 udp
             ]),
             0

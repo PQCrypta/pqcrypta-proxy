@@ -2240,6 +2240,7 @@ the client certificate; with `hmac_secret`, a signed request; `GET` of the three
 | `/metrics` | GET | Prometheus metrics (comprehensive) |
 | `/metrics/json` | GET | JSON metrics snapshot |
 | `/metrics/errors` | GET | Per-endpoint error counts and recent failure log. Filter with `?type=client` (4xx) or `?type=server` (5xx) |
+| `/metrics/paths` | GET | Multipath QUIC (RFC 10069) path events since the process started: paths established, abandoned and discarded beyond each connection's first, and the 32 most recent, each with that path's RTT, congestion window and MTU, or its final loss or reason; a peer is named as `this host` or by its address family, never by its address |
 | `/reload` | POST | Reload configuration — audit logged |
 | `/shutdown` | POST | Graceful shutdown — audit logged |
 | `/config` | GET | Read-only config view |
@@ -2899,7 +2900,7 @@ port = 8081
 auth_token = "your-strong-secret-token-at-least-32-chars"
 allowed_ips = ["127.0.0.1", "::1"]
 # hmac_secret = "…"            # optional: per-request signatures
-# metrics_token = "…"          # optional: reads /metrics, /metrics/json, /metrics/errors alone, unsigned
+# metrics_token = "…"          # optional: reads /metrics, /metrics/json, /metrics/errors, /metrics/paths alone, unsigned
 # require_mtls = true          # optional: client certificates (tls_cert_path, tls_key_path, client_ca_path)
 ```
 
