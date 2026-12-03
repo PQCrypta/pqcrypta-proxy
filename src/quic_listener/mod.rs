@@ -3008,9 +3008,10 @@ fn watch_paths(
     let peer = remote_addr;
     // The peer as the path metrics name it: this host (a client on the
     // address the connection reached), else its family, never its address
-    let peer_kind = if conn_for_paths
-        .local_ip()
-        .is_some_and(|local| local.to_canonical() == peer.ip().to_canonical())
+    let reached = conn_for_paths
+        .path(quinn::PathId::ZERO)
+        .and_then(|path| path.local_ip().ok().flatten());
+    let peer_kind = if reached.is_some_and(|local| local.to_canonical() == peer.ip().to_canonical())
     {
         "this host"
     } else if peer.ip().to_canonical().is_ipv4() {
