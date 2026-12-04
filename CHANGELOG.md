@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.31.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.31.0...v0.31.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **compression:** check dcb streams with brotli-decompressor 6.4.2, which reads a dictionary copy that runs on into the window ([dbd1d45](https://github.com/PQCrypta/pqcrypta-proxy/commit/dbd1d4515e6f3c484800b44c5b8817bd67d5c66a))
+* **quic:** a connection closed in the Initial space is not handshake-confirmed, and answers an Initial sent again before validation with another CONNECTION_CLOSE ([dbd1d45](https://github.com/PQCrypta/pqcrypta-proxy/commit/dbd1d4515e6f3c484800b44c5b8817bd67d5c66a))
+
 ## [0.31.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.30.2...v0.31.0) (2026-12-03)
 
 
