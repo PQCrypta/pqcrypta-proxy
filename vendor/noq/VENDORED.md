@@ -33,7 +33,13 @@ when the proxy builds noq as a dependency.
 - A server that rejects a ClientHello spanning two Initial packets (a hybrid
   post-quantum key share makes most ClientHellos this size) says so with
   CONNECTION_CLOSE too, on the path the connection began on, within the
-  anti-amplification limit; upstream n0-computer/noq#892.
+  anti-amplification limit, and again for each Initial the client sends
+  again there while the Initial keys exist (the first close was lost);
+  upstream n0-computer/noq#892.
+- A handshake is confirmed once both the Initial and the Handshake keys are
+  gone. A connection that closed in the Initial space never had Handshake
+  keys, so it no longer counts as confirmed, and does not take probing or
+  migrating packets; upstream n0-computer/noq#920.
 - RESET_STREAM_AT (draft-ietf-quic-reliable-stream-reset): the
   `reset_stream_at` transport parameter (on by default), the frame both ways,
   and `SendStream::reset_at`. This is a port of n0-computer/noq#843 onto this

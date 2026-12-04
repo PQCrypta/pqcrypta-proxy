@@ -4675,11 +4675,20 @@ impl Connection {
             // schedule such a packet. We should also fix this some day. This makes us
             // vulnerable to an attacker faking a migration at the right time and then we'd
             // be unable to send the CONNECTION_CLOSE to the real remote.
+            //
+            // Before the path is validated, an Initial the client sends again on the path
+            // the connection began on, while the Initial keys exist, is answered too: the
+            // client sends it again because the first CONNECTION_CLOSE did not arrive (a
+            // ClientHello refused after its second datagram, n0-computer/noq#892). What
+            // goes out on an unvalidated path stays within the 3x anti-amplification limit
+            // (path_congestion_check).
             if self
                 .paths
                 .get(&path_id)
                 .map(|p| {
-                    p.data.validated && p.data.network_path.is_probably_same_path(&network_path)
+                    p.data.network_path.is_probably_same_path(&network_path)
+                        && (p.data.validated
+                            || self.crypto_state.has_keys(EncryptionLevel::Initial))
                 })
                 .unwrap_or(false)
             {
@@ -7591,9 +7600,13 @@ impl Connection {
     /// your TLS Finished message.
     ///
     /// Implementation-wise this is the point at which the handshake crypto keys are
-    /// discarded. So we can use this to know if the handshake is confirmed.
+    /// discarded. The Initial keys must be gone too: a connection that closed in the
+    /// Initial space never had Handshake keys to discard, and was never confirmed. A
+    /// confirmed connection stays confirmed once it closes or drains.
     fn is_handshake_confirmed(&self) -> bool {
-        !self.is_handshaking() && !self.crypto_state.has_keys(EncryptionLevel::Handshake)
+        !self.is_handshaking()
+            && !self.crypto_state.has_keys(EncryptionLevel::Initial)
+            && !self.crypto_state.has_keys(EncryptionLevel::Handshake)
     }
 }
 
@@ -8202,5 +8215,371 @@ mod tests {
         assert!(t.contains(&PathId(2)));
         assert!(t.contains(&PathId(3)));
         assert_eq!(t.max(), Some(PathId(3)));
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    fn make_tls_configs(
+        server_alpns: Vec<Vec<u8>>,
+        client_alpns: Vec<Vec<u8>>,
+    ) -> (ServerConfig, crate::ClientConfig) {
+        use crate::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+        use alloc::{string::ToString, vec};
+
+        #[cfg(feature = "ring")]
+        let provider = Arc::new(crate::rustls::crypto::ring::default_provider());
+        #[cfg(all(not(feature = "ring"), feature = "aws-lc-rs"))]
+        let provider = Arc::new(crate::rustls::crypto::aws_lc_rs::default_provider());
+
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = crate::rustls::pki_types::PrivateKeyDer::Pkcs8(
+            crate::rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
+        );
+
+        let mut server_crypto =
+            crate::rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&crate::rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap();
+        server_crypto.alpn_protocols = server_alpns;
+        let mut server_config =
+            ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_crypto).unwrap()));
+        server_config.migration = true;
+
+        let mut roots = crate::rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let mut client_crypto = crate::rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&crate::rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_crypto.alpn_protocols = client_alpns;
+        let client_config =
+            crate::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto).unwrap()));
+
+        (server_config, client_config)
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn closed_in_initial_space_is_not_handshake_confirmed() {
+        use crate::{DatagramEvent, Endpoint};
+        use alloc::vec;
+        use core::net::{IpAddr, Ipv4Addr};
+
+        let mut client_alpns = vec![b"h3".to_vec()];
+        for i in 0..8u8 {
+            let mut proto = format!("pad-alpn-{i:02}-").into_bytes();
+            proto.resize(200, b'a');
+            client_alpns.push(proto);
+        }
+        let (server_config, client_config) =
+            make_tls_configs(vec![b"other-proto".to_vec()], client_alpns);
+        let mut server_ep = Endpoint::new(
+            Arc::new(EndpointConfig::default()),
+            Some(Arc::new(server_config)),
+            false,
+        );
+        let mut client_ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false);
+
+        let now = Instant::now();
+        let client_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 10002));
+        let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 20002));
+        let spoof_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 19998));
+
+        let (_client_ch, mut client_conn) = client_ep
+            .connect(now, client_config, server_addr, "localhost")
+            .unwrap();
+
+        let mut client_datagrams = Vec::new();
+        let mut tx_buf = Vec::new();
+        while let Some(t) = client_conn.poll_transmit(now, NonZeroUsize::MIN, &mut tx_buf) {
+            client_datagrams.push(BytesMut::from(&tx_buf[..t.size]));
+            tx_buf.clear();
+        }
+        assert!(client_datagrams.len() >= 2);
+
+        let mut response_buf = Vec::new();
+        let Some(DatagramEvent::NewConnection(incoming)) = server_ep.handle(
+            now,
+            FourTuple::from_remote(client_addr),
+            None,
+            client_datagrams[0].clone(),
+            &mut response_buf,
+        ) else {
+            panic!("expected NewConnection for first Initial datagram");
+        };
+        for dgram in &client_datagrams[1..] {
+            assert!(
+                server_ep
+                    .handle(
+                        now,
+                        FourTuple::from_remote(client_addr),
+                        None,
+                        dgram.clone(),
+                        &mut response_buf,
+                    )
+                    .is_none()
+            );
+        }
+
+        let (server_ch, mut server_conn) = server_ep
+            .accept(incoming, now, &mut response_buf, None)
+            .expect("accept should return closed connection after buffered datagram");
+
+        assert!(server_conn.is_closed());
+        assert!(
+            !server_conn
+                .crypto_state
+                .has_keys(EncryptionLevel::Handshake)
+        );
+        assert!(
+            !server_conn.is_handshake_confirmed(),
+            "connection closed during Initial space must not report handshake confirmed"
+        );
+        assert!(
+            !server_conn.peer_may_probe(),
+            "connection closed during Initial space must not allow off-path probing"
+        );
+        assert!(!server_conn.peer_may_migrate());
+
+        let mut close_buf = Vec::new();
+        assert!(
+            server_conn
+                .poll_transmit(now, NonZeroUsize::MIN, &mut close_buf)
+                .is_some()
+        );
+
+        let pto = client_conn
+            .poll_timeout()
+            .expect("client PTO must be armed");
+        client_conn.handle_timeout(pto);
+        let mut retransmit_buf1 = Vec::new();
+        let rt1 = client_conn
+            .poll_transmit(pto, NonZeroUsize::MIN, &mut retransmit_buf1)
+            .expect("client should emit first PTO probe");
+        let mut retransmit_buf2 = Vec::new();
+        let rt2 = client_conn
+            .poll_transmit(pto, NonZeroUsize::MIN, &mut retransmit_buf2)
+            .expect("client should emit second PTO probe");
+
+        let recvd_before = server_conn.total_recvd();
+        let rx_before = server_conn.stats().udp_rx;
+        let Some(DatagramEvent::ConnectionEvent(ch, ev)) = server_ep.handle(
+            pto,
+            FourTuple::from_remote(spoof_addr),
+            None,
+            BytesMut::from(&retransmit_buf1[..rt1.size]),
+            &mut response_buf,
+        ) else {
+            panic!("expected spoofed Initial to route to server connection");
+        };
+        assert_eq!(ch, server_ch);
+        server_conn.handle_event(ev);
+
+        assert_eq!(
+            server_conn.total_recvd(),
+            recvd_before,
+            "packet from unrecognized remote must be discarded before incrementing total_recvd"
+        );
+        assert_eq!(
+            server_conn.stats().udp_rx.datagrams,
+            rx_before.datagrams,
+            "packet from unrecognized remote must be discarded before udp_rx accounting"
+        );
+        assert_eq!(server_conn.stats().udp_rx.bytes, rx_before.bytes);
+        let mut spoof_tx_buf = Vec::new();
+        assert!(
+            server_conn
+                .poll_transmit(pto, NonZeroUsize::MIN, &mut spoof_tx_buf)
+                .is_none()
+        );
+
+        // Legitimate client retransmission on the original path still elicits CONNECTION_CLOSE.
+        let Some(DatagramEvent::ConnectionEvent(ch, ev)) = server_ep.handle(
+            pto,
+            FourTuple::from_remote(client_addr),
+            None,
+            BytesMut::from(&retransmit_buf2[..rt2.size]),
+            &mut response_buf,
+        ) else {
+            panic!("expected client Initial retransmission to route to server connection");
+        };
+        assert_eq!(ch, server_ch);
+        server_conn.handle_event(ev);
+        assert!(server_conn.total_recvd() > recvd_before);
+        let mut retry_close_buf = Vec::new();
+        assert!(
+            server_conn
+                .poll_transmit(pto, NonZeroUsize::MIN, &mut retry_close_buf)
+                .is_some()
+        );
+
+        // Client closed in Initial space must also not treat the handshake as confirmed
+        // or allow local IP migration in early_discard_packet.
+        client_conn
+            .path_data_mut(PathId::ZERO)
+            .network_path
+            .local_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        client_conn.close(pto, 0u32.into(), Bytes::new());
+        assert!(client_conn.is_closed());
+        assert!(
+            !client_conn
+                .crypto_state
+                .has_keys(EncryptionLevel::Handshake)
+        );
+        assert!(!client_conn.is_handshake_confirmed());
+        assert!(!client_conn.local_ip_may_migrate());
+        assert!(client_conn.early_discard_packet(
+            FourTuple::new(server_addr, Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)))),
+            PathId::ZERO,
+        ));
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn handshake_confirmed_requires_established_without_handshake_keys() {
+        use crate::{DatagramEvent, Endpoint};
+        use alloc::vec;
+        use core::net::Ipv4Addr;
+
+        let (server_config, client_config) =
+            make_tls_configs(vec![b"h3".to_vec()], vec![b"h3".to_vec()]);
+        let mut server_ep = Endpoint::new(
+            Arc::new(EndpointConfig::default()),
+            Some(Arc::new(server_config)),
+            false,
+        );
+        let mut client_ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false);
+
+        let now = Instant::now();
+        let client_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 10003));
+        let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 20003));
+
+        let (client_ch, mut client_conn) = client_ep
+            .connect(now, client_config, server_addr, "localhost")
+            .unwrap();
+        assert!(!client_conn.is_handshake_confirmed());
+
+        // Flight 1: Client Initial(s) -> Server.
+        let mut tx_buf = Vec::new();
+        let mut response_buf = Vec::new();
+        let mut incoming = None;
+        while let Some(t) = client_conn.poll_transmit(now, NonZeroUsize::MIN, &mut tx_buf) {
+            match server_ep.handle(
+                now,
+                FourTuple::from_remote(client_addr),
+                None,
+                BytesMut::from(&tx_buf[..t.size]),
+                &mut response_buf,
+            ) {
+                Some(DatagramEvent::NewConnection(inc)) => {
+                    assert!(incoming.is_none());
+                    incoming = Some(inc);
+                }
+                None => {
+                    assert!(incoming.is_some());
+                }
+                _ => panic!("unexpected event for client Initial flight"),
+            }
+            tx_buf.clear();
+        }
+        let incoming = incoming.expect("expected NewConnection for client Initial");
+        let (server_ch, mut server_conn) = server_ep
+            .accept(incoming, now, &mut response_buf, None)
+            .expect("server accept should succeed");
+        while let Some(ev) = server_conn.poll_endpoint_events() {
+            if let Some(cev) = server_ep.handle_event(server_ch, ev) {
+                server_conn.handle_event(cev);
+            }
+        }
+        assert!(server_conn.is_handshaking());
+        assert!(!server_conn.is_handshake_confirmed());
+
+        // Flight 2: Server Initial + Handshake -> Client.
+        let t1 = now + Duration::from_millis(1);
+        while let Some(t) = server_conn.poll_transmit(t1, NonZeroUsize::MIN, &mut tx_buf) {
+            let Some(DatagramEvent::ConnectionEvent(ch, ev)) = client_ep.handle(
+                t1,
+                FourTuple::from_remote(server_addr),
+                None,
+                BytesMut::from(&tx_buf[..t.size]),
+                &mut response_buf,
+            ) else {
+                panic!("expected server flight to route to client");
+            };
+            assert_eq!(ch, client_ch);
+            client_conn.handle_event(ev);
+            tx_buf.clear();
+        }
+        while let Some(ev) = client_conn.poll_endpoint_events() {
+            if let Some(cev) = client_ep.handle_event(client_ch, ev) {
+                client_conn.handle_event(cev);
+            }
+        }
+        assert!(client_conn.state.is_established());
+        assert!(
+            client_conn
+                .crypto_state
+                .has_keys(EncryptionLevel::Handshake)
+        );
+        assert!(
+            !client_conn.is_handshake_confirmed(),
+            "client handshake must not be confirmed before HANDSHAKE_DONE"
+        );
+
+        // Flight 3: Client Handshake Finished -> Server.
+        let t2 = t1 + Duration::from_millis(1);
+        while let Some(t) = client_conn.poll_transmit(t2, NonZeroUsize::MIN, &mut tx_buf) {
+            let Some(DatagramEvent::ConnectionEvent(ch, ev)) = server_ep.handle(
+                t2,
+                FourTuple::from_remote(client_addr),
+                None,
+                BytesMut::from(&tx_buf[..t.size]),
+                &mut response_buf,
+            ) else {
+                panic!("expected client Finished to route to server");
+            };
+            assert_eq!(ch, server_ch);
+            server_conn.handle_event(ev);
+            tx_buf.clear();
+        }
+        assert!(server_conn.state.is_established());
+        assert!(server_conn.is_handshake_confirmed());
+        assert!(server_conn.peer_may_probe());
+        assert!(server_conn.peer_may_migrate());
+
+        // Flight 4: Server HANDSHAKE_DONE -> Client.
+        let t3 = t2 + Duration::from_millis(1);
+        while let Some(t) = server_conn.poll_transmit(t3, NonZeroUsize::MIN, &mut tx_buf) {
+            let Some(DatagramEvent::ConnectionEvent(ch, ev)) = client_ep.handle(
+                t3,
+                FourTuple::from_remote(server_addr),
+                None,
+                BytesMut::from(&tx_buf[..t.size]),
+                &mut response_buf,
+            ) else {
+                panic!("expected server HANDSHAKE_DONE to route to client");
+            };
+            assert_eq!(ch, client_ch);
+            client_conn.handle_event(ev);
+            tx_buf.clear();
+        }
+        assert!(client_conn.state.is_established());
+        assert!(client_conn.is_handshake_confirmed());
+        assert!(client_conn.local_ip_may_migrate());
+
+        // Closing after confirmation leaves the established state, not the confirmed one:
+        // the handshake still happened.
+        let t4 = t3 + Duration::from_millis(1);
+        server_conn.close(t4, 0u32.into(), Bytes::new());
+        client_conn.close(t4, 0u32.into(), Bytes::new());
+        assert!(!server_conn.state.is_established());
+        assert!(server_conn.is_handshake_confirmed());
+        assert!(client_conn.is_handshake_confirmed());
     }
 }

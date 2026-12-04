@@ -914,9 +914,7 @@ pub fn encode_dcb(data: &[u8], dict: &StoredDictionary, quality: u32) -> std::io
         ));
     };
 
-    // mbrotli, whose output is the reference encoder's: the brotli crate's
-    // encoder wrote streams with a custom dictionary at some qualities that
-    // no decoder (the reference one included) could read. The reference
+    // mbrotli, whose output is the reference encoder's. The reference
     // searches a dictionary only from quality 5 (below it the dictionary is
     // ignored), so a lower configured quality is raised to 5 for dcb.
     let quality = mbrotli::Quality::try_from(u8::try_from(quality.clamp(5, 11)).unwrap_or(11))
@@ -2096,9 +2094,7 @@ mod tests {
         );
     }
 
-    /// Every quality, small to large dictionaries: the brotli crate's encoder
-    /// wrote streams no decoder could read at quality 2 always and at quality
-    /// 5 from about 70 KB of dictionary; each must now decode to the body
+    /// Every quality, small to large dictionaries: each must decode to the body
     #[test]
     fn dcb_round_trips_at_every_quality_and_dictionary_size() {
         let mut base = String::new();
@@ -2128,6 +2124,85 @@ mod tests {
                 assert!(encoded.len() < body.len() / 20, "the dictionary is used");
             }
         }
+    }
+
+    /// A copy that starts in the dictionary and runs on into the stream's own
+    /// window: what the brotli crate's encoder writes at quality 2 against a
+    /// 64 KiB dictionary. Decoders before brotli-decompressor 6.4.2 refused
+    /// it as invalid (dropbox/rust-brotli-decompressor#104), which made
+    /// `decode_dcb` turn away valid streams.
+    #[test]
+    fn decode_dcb_reads_a_dictionary_copy_that_runs_into_the_window() {
+        use brotli::enc::encode::{
+            BrotliEncoderOperation, BrotliEncoderParameter, BrotliEncoderStateStruct,
+        };
+        use brotli::enc::StandardAlloc;
+
+        // Word-like text from an xorshift: the body begins as the dictionary does
+        fn text(mut seed: u64, len: usize) -> Vec<u8> {
+            let words = [
+                "fn ",
+                "let ",
+                "const ",
+                "return ",
+                "match ",
+                "impl ",
+                "pub ",
+                "struct ",
+                "async ",
+                "await ",
+                "self",
+                ".map(",
+                "?;\n",
+                " => ",
+                "{\n",
+                "}\n",
+                "value",
+                "quic",
+                "brotli",
+                "dictionary",
+            ];
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let word = usize::try_from(seed % u64::try_from(words.len()).unwrap()).unwrap();
+                out.extend_from_slice(words[word].as_bytes());
+            }
+            out.truncate(len);
+            out
+        }
+        let dict = text(7, 64 << 10);
+        let mut body = text(7, 64 << 10);
+        body.extend_from_slice(&text(99, 25 << 10));
+
+        let mut encoder = BrotliEncoderStateStruct::new(StandardAlloc::default());
+        encoder.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_QUALITY, 2);
+        encoder.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, DCB_LGWIN);
+        encoder.set_custom_dictionary(dict.len(), &dict);
+        let mut stream = vec![0u8; body.len() * 2 + 1024];
+        let (mut avail_in, mut next_in, mut avail_out, mut next_out) =
+            (body.len(), 0usize, stream.len(), 0usize);
+        while !encoder.is_finished() {
+            assert!(encoder.compress_stream(
+                BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+                &mut avail_in,
+                &body,
+                &mut next_in,
+                &mut avail_out,
+                &mut stream,
+                &mut next_out,
+                &mut None,
+                &mut |_, _, _, _| (),
+            ));
+        }
+        stream.truncate(next_out);
+
+        let mut encoded = DCB_MAGIC.to_vec();
+        encoded.extend_from_slice(&Sha256::digest(&dict));
+        encoded.extend_from_slice(&stream);
+        assert_eq!(decode_dcb(&encoded, &dict).unwrap(), body);
     }
 
     #[test]
