@@ -8582,4 +8582,69 @@ mod tests {
         assert!(server_conn.is_handshake_confirmed());
         assert!(client_conn.is_handshake_confirmed());
     }
+
+    /// A server that closes while its first flight is still queued sends only CONNECTION_CLOSE
+    /// in the Initial space, unpadded (RFC 9000 section 14.1 pads ack-eliciting Initials): a
+    /// close sent again for a retransmitted ClientHello stays well within the
+    /// anti-amplification limit.
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn server_close_only_initial_is_not_padded() {
+        use crate::{DatagramEvent, Endpoint};
+        use alloc::vec;
+        use core::net::Ipv4Addr;
+
+        let (server_config, client_config) =
+            make_tls_configs(vec![b"h3".to_vec()], vec![b"h3".to_vec()]);
+        let mut server_ep = Endpoint::new(
+            Arc::new(EndpointConfig::default()),
+            Some(Arc::new(server_config)),
+            false,
+        );
+        let mut client_ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false);
+        let now = Instant::now();
+        let client_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 10004));
+        let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 20004));
+
+        let (_, mut client_conn) = client_ep
+            .connect(now, client_config, server_addr, "localhost")
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut response_buf = Vec::new();
+        let mut incoming = None;
+        while let Some(t) = client_conn.poll_transmit(now, NonZeroUsize::MIN, &mut buf) {
+            match server_ep.handle(
+                now,
+                FourTuple::from_remote(client_addr),
+                None,
+                BytesMut::from(&buf[..t.size]),
+                &mut response_buf,
+            ) {
+                Some(DatagramEvent::NewConnection(i)) => incoming = Some(i),
+                None => assert!(incoming.is_some()),
+                _ => panic!("unexpected event for the client's first flight"),
+            }
+            buf.clear();
+        }
+        let (_, mut server_conn) = server_ep
+            .accept(
+                incoming.expect("a new connection"),
+                now,
+                &mut response_buf,
+                None,
+            )
+            .expect("the ClientHello is accepted");
+
+        // The ServerHello is queued, not sent: the server closes instead
+        server_conn.close(now, 0u32.into(), Bytes::new());
+        let mut close_buf = Vec::new();
+        let close = server_conn
+            .poll_transmit(now, NonZeroUsize::MIN, &mut close_buf)
+            .expect("CONNECTION_CLOSE");
+        assert!(
+            close.size < 1200,
+            "close-only Initial of {} bytes",
+            close.size
+        );
+    }
 }
