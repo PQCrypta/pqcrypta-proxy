@@ -190,7 +190,8 @@ redis = { version = "1.7", default-features = false, features = ["tokio-comp", "
 async-compression = { version = "0.4", features = ["tokio", "brotli", "zstd", "gzip", "zlib"] }
 brotli = "9"
 # RFC 9842 dcb: Brotli against a raw LZ77 dictionary, output identical to the
-# reference encoder (the brotli crate's custom-dictionary encoder wrote corrupt streams)
+# reference encoder; brotli's decoder checks each stream (brotli-decompressor
+# 6.4.2 and later read a dictionary copy that runs on into the window)
 mbrotli = { version = "0.5", default-features = false, features = ["std", "compression"] }
 zstd = "0.14"
 flate2 = "1.0"

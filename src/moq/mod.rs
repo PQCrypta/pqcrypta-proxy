@@ -88,18 +88,35 @@ pub mod check {
                     || !p.removed_filters.is_empty()
                     || p.fill.as_deref().is_some_and(unencodable)
             }
-            let skip = match &m {
+            // Every message that carries parameters: FILL_PARAMETERS "MAY
+            // appear in a SUBSCRIBE, SUBSCRIBE_TRACKS, PUBLISH, or
+            // REQUEST_UPDATE", and a Range Filter of Length 0 is a removal
+            // only in a REQUEST_UPDATE, no filter anywhere else, so it is
+            // never re-encoded
+            let params = match &m {
                 Message::Subscribe(r) | Message::Fetch(r) | Message::TrackStatus(r) => {
-                    unencodable(&r.params)
+                    Some(&r.params)
                 }
-                Message::SubscribeTracks(r) => unencodable(&r.params),
-                Message::RequestUpdate { params, .. } => unencodable(params),
-                // A Reason Phrase that was not UTF-8 is kept as text with
-                // replacement characters, which can outgrow its 1024 bytes
-                Message::PublishDone { reason, .. } => reason.contains('\u{FFFD}'),
-                Message::RequestError(e) => e.reason.contains('\u{FFFD}'),
-                _ => false,
+                Message::PublishNamespace(r)
+                | Message::SubscribeNamespace(r)
+                | Message::SubscribeTracks(r) => Some(&r.params),
+                Message::Publish(p) => Some(&p.params),
+                Message::SubscribeOk { params, .. }
+                | Message::FetchOk22 { params, .. }
+                | Message::Namespace { params, .. }
+                | Message::RequestUpdate { params, .. }
+                | Message::RequestOk { params, .. }
+                | Message::PublishStateNotify(params) => Some(params),
+                _ => None,
             };
+            let skip = params.is_some_and(unencodable)
+                || match &m {
+                    // A Reason Phrase that was not UTF-8 is kept as text with
+                    // replacement characters, which can outgrow its 1024 bytes
+                    Message::PublishDone { reason, .. } => reason.contains('\u{FFFD}'),
+                    Message::RequestError(e) => e.reason.contains('\u{FFFD}'),
+                    _ => false,
+                };
             if skip {
                 return;
             }

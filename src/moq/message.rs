@@ -1542,6 +1542,16 @@ mod tests {
         }
     }
 
+    /// A PUBLISH whose FILL_PARAMETERS hold a Range Filter of Length 0, which
+    /// outside a REQUEST_UPDATE is no filter and is not encoded again: the
+    /// input ClusterFuzzLite found on 2026-12-04
+    #[test]
+    fn control_check_takes_a_publish_with_an_empty_fill_filter() {
+        crate::moq::check::control(include_bytes!(
+            "../../fuzz/seeds/moq_control/publish-fill-empty-filter"
+        ));
+    }
+
     #[test]
     fn the_pause_parameter_differs_by_draft() {
         let p = Params {
