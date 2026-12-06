@@ -58,6 +58,20 @@ async fn backend() -> (SocketAddr, Arc<AtomicUsize>) {
                             if req.uri().path().ends_with("/slow") {
                                 tokio::time::sleep(Duration::from_secs(3)).await;
                             }
+                            // A body, counted
+                            if req.uri().path().ends_with("/upload") {
+                                let n = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map_or(0, |b| b.to_bytes().len());
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .header("content-type", "text/plain")
+                                        .body(Full::new(Bytes::from(format!("got {n} bytes"))))
+                                        .unwrap(),
+                                );
+                            }
                             // A WebSocket, asked for with Upgrade: accepted, then
                             // every message echoed
                             let upgrade_asked = req
@@ -579,6 +593,17 @@ impl Proxy {
         path: &str,
         headers: &[(&str, &str)],
     ) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+        self.h3_send(method, path, headers, Bytes::new()).await
+    }
+
+    /// Any request over HTTP/3, `body` sent with it
+    async fn h3_send(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Bytes,
+    ) -> (StatusCode, http::HeaderMap, Vec<u8>) {
         let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
         endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
             quic_client_config(self.client_tls(b"h3")).unwrap(),
@@ -602,7 +627,11 @@ impl Proxy {
             request = request.header(*k, *v);
         }
         let mut stream = send.send_request(request.body(()).unwrap()).await.unwrap();
-        stream.finish().await.unwrap();
+        if !body.is_empty() {
+            // A refusal may come before the whole body is taken
+            let _ = stream.send_data(body).await;
+        }
+        let _ = stream.finish().await;
         let response = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
             .await
             .unwrap()
@@ -2597,4 +2626,132 @@ async fn the_admin_api_refreshes_purges_and_explains() {
         .admin_post_json("/waf/explain".to_string(), "{not json")
         .await;
     assert!(status.is_client_error());
+}
+
+/// What [`http3_carries_bodies_limits_and_hints`] adds: a request size
+/// limit, a route held to one request a second, and Early Hints for the
+/// home page
+const LIMITS: &str = r#"
+[http3]
+preconnect_origins = ["https://cdn.example"]
+
+[[http3.preload_resources]]
+path = "/"
+exact = true
+href = "/css/site.css"
+as_type = "style"
+
+[[routes]]
+name = "tight"
+host = "localhost"
+path_prefix = "/r/tight/"
+backend = "app"
+allow_http11 = true
+priority = 5
+
+[advanced_rate_limiting.route_limits.tight]
+pattern = "/r/tight/"
+
+[advanced_rate_limiting.route_limits.tight.limits]
+requests_per_second = 1
+burst_size = 1
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http3_carries_bodies_limits_and_hints() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start_with(backend, |config, _| {
+        config.replacen(
+            "[security]\n",
+            "[security]\ntrust_loopback = false\nmax_request_size = 65536\n",
+            1,
+        ) + LIMITS
+    })
+    .await;
+    let browser = [
+        ("user-agent", "Mozilla/5.0 (e2e)"),
+        ("accept", "text/html"),
+        ("sec-fetch-dest", "document"),
+        ("sec-fetch-mode", "navigate"),
+    ];
+    let client = [("user-agent", "Mozilla/5.0 (e2e)"), ("accept", "*/*")];
+
+    // A page load, its hints sent first
+    let (status, _, body) = proxy.h3("/", &browser).await;
+    assert_eq!(status, StatusCode::OK, "{}", proxy.log());
+    assert_eq!(&body[..], b"<p>hello from the backend</p>");
+
+    // A body reaches the backend whole, over HTTP/3 and HTTP/2
+    let payload = Bytes::from(vec![b'a'; 20_000]);
+    let (status, _, body) = proxy
+        .h3_send("POST", "/r/body/upload", &client, payload.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", proxy.log());
+    assert_eq!(&body[..], b"got 20000 bytes");
+    let (status, _, body) = proxy
+        .tcp_request(
+            Ipv4Addr::LOCALHOST,
+            true,
+            "POST",
+            "localhost",
+            "/r/body/upload",
+            &client,
+            payload,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"got 20000 bytes");
+
+    // One past the limit is refused on both
+    let big = Bytes::from(vec![b'a'; 100_000]);
+    let (status, _, _) = proxy
+        .h3_send("POST", "/r/body/upload", &client, big.clone())
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "over HTTP/3");
+    let (status, _, _) = proxy
+        .tcp_request(
+            Ipv4Addr::LOCALHOST,
+            true,
+            "POST",
+            "localhost",
+            "/r/body/upload",
+            &client,
+            big,
+        )
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "over HTTP/2");
+
+    // The route's own rate limit
+    let mut limited = false;
+    for _ in 0..6 {
+        let (status, headers, _) = proxy.h3("/r/tight/", &client).await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            assert!(headers.get("retry-after").is_some(), "when to come back");
+            limited = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert!(
+        limited,
+        "a route held to one request a second\n{}",
+        proxy.log()
+    );
+
+    // The speed test over HTTP/3: a download, and an upload metered by its test
+    let (status, _, body) = proxy
+        .h3("/speedtest/tcp-download.php?size=70000", &client)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.len(), 70_000);
+    let test = "0f1e2d3c4b5a69780f1e2d3c4b5a6978";
+    let (status, _, body) = proxy
+        .h3_send(
+            "POST",
+            &format!("/speedtest/tcp-upload-stream?test={test}"),
+            &client,
+            Bytes::from(vec![b'u'; 40_000]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 }
