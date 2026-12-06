@@ -1978,3 +1978,238 @@ async fn datagrams_reach_a_subscriber() {
     assert_eq!(d.track_alias, track_alias);
     assert_eq!(d.payload, Bytes::from_static(b"opus"));
 }
+
+/// What the relay cannot serve is refused with REQUEST_ERROR, the session
+/// going on: the reserved namespace for every request, and a FETCH that is
+/// relative, of a track with nothing yet, or past its Largest Object
+#[tokio::test]
+async fn requests_the_relay_cannot_serve_are_refused() {
+    let (server, _moq, _accept, cert) = relay().await;
+    let v = Version::Draft23;
+    let reserved = TrackName {
+        namespace: ns(&[b".session", b"x"]),
+        name: Bytes::from_static(b"audio"),
+    };
+    let mut c = Client::connect(&server, &cert, v, Setup::default()).await;
+    let with_token = Params {
+        auth_tokens: vec![token_for(&reserved.namespace)],
+        ..Params::default()
+    };
+    let requests: Vec<Box<dyn Fn(u64) -> Message>> = vec![
+        Box::new(|id| {
+            Message::Subscribe(TrackRequest {
+                request_id: id,
+                track: reserved.clone(),
+                params: Params::default(),
+            })
+        }),
+        Box::new(|id| {
+            Message::Fetch(TrackRequest {
+                request_id: id,
+                track: reserved.clone(),
+                params: Params {
+                    location_filter: Some(LocationFilter::AbsoluteStart {
+                        start: Location::new(0, 0),
+                    }),
+                    ..Params::default()
+                },
+            })
+        }),
+        Box::new(|id| {
+            Message::SubscribeNamespace(PrefixRequest {
+                request_id: id,
+                prefix: reserved.namespace.clone(),
+                params: Params::default(),
+            })
+        }),
+        Box::new(|id| {
+            Message::PublishNamespace(PrefixRequest {
+                request_id: id,
+                prefix: reserved.namespace.clone(),
+                params: with_token.clone(),
+            })
+        }),
+        Box::new(|id| {
+            Message::Publish(Publish {
+                request_id: id,
+                track: reserved.clone(),
+                track_alias: 77,
+                params: with_token.clone(),
+                properties: Bytes::new(),
+            })
+        }),
+    ];
+    for (i, request) in requests.iter().enumerate() {
+        let id = c.id();
+        let (_s, _r, kind, _) = c.request(request(id)).await;
+        assert_eq!(kind, message::REQUEST_ERROR, "request {i}");
+    }
+
+    let t = track();
+    let (_publisher, _publishing) = publisher_of(&server, &cert, v, &t, 8).await;
+    for (filter, why) in [
+        (LocationFilter::RelativeStart { start_group: 0 }, "relative"),
+        (
+            LocationFilter::AbsoluteRange {
+                start: Location::new(0, 0),
+                end: Location::new(0, 1),
+            },
+            "nothing published yet",
+        ),
+    ] {
+        let id = c.id();
+        let (_s, _r, kind, _) = c
+            .request(Message::Fetch(TrackRequest {
+                request_id: id,
+                track: t.clone(),
+                params: Params {
+                    location_filter: Some(filter),
+                    ..Params::default()
+                },
+            }))
+            .await;
+        assert_eq!(kind, message::REQUEST_ERROR, "{why}");
+    }
+    assert!(c.conn.close_reason().is_none(), "the session goes on");
+}
+
+/// A publisher's PUBLISH_STATE_NOTIFY moves the track's Largest Object; its
+/// PUBLISH_DONE ends the track for its subscribers with PUBLISH_DONE
+#[tokio::test]
+async fn a_publisher_s_notify_and_done_reach_the_relay_s_subscribers() {
+    let (server, _moq, _accept, cert) = relay().await;
+    let v = Version::Draft23;
+    let t = track();
+    let (_publisher, mut publishing) = publisher_of(&server, &cert, v, &t, 9).await;
+    publishing
+        .write_all(
+            &Message::PublishStateNotify(Params {
+                largest_object: Some(Location::new(5, 3)),
+                ..Params::default()
+            })
+            .encode(v),
+        )
+        .await
+        .unwrap();
+    let mut subscriber = Client::connect(&server, &cert, v, Setup::default()).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let id = subscriber.id();
+        let (_s, _r, _, ok) = subscriber
+            .request(Message::TrackStatus(TrackRequest {
+                request_id: id,
+                track: t.clone(),
+                params: Params::default(),
+            }))
+            .await;
+        if let Message::RequestOk { params, .. } = ok {
+            if params.largest_object == Some(Location::new(5, 3)) {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the notified Largest Object"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let id = subscriber.id();
+    let (_s, mut recv, kind, _) = subscriber
+        .request(Message::Subscribe(TrackRequest {
+            request_id: id,
+            track: t.clone(),
+            params: Params::default(),
+        }))
+        .await;
+    assert_eq!(kind, message::SUBSCRIBE_OK);
+    publishing
+        .write_all(
+            &Message::PublishDone {
+                status: 0x2,
+                stream_count: 0,
+                reason: "the track ended".into(),
+            }
+            .encode(v),
+        )
+        .await
+        .unwrap();
+    let (kind, _) = next_message(&mut recv, v).await;
+    assert_eq!(kind, message::PUBLISH_DONE, "the subscriber hears the end");
+}
+
+/// A SUBSCRIBE with FILL_PARAMETERS gets what the relay already holds on a
+/// fill fetch stream beside the live subscription (sections 3.4, 3.4.1)
+#[tokio::test]
+async fn a_subscription_with_a_fill_gets_what_is_cached() {
+    let (server, _moq, _accept, cert) = relay().await;
+    let v = Version::Draft23;
+    let t = track();
+    let (publisher, _publishing) = publisher_of(&server, &cert, v, &t, 10).await;
+    let objects = [object(0, 0, b"zero"), object(0, 1, b"one")];
+    send_subgroup(&publisher.conn, 10, 0, &objects).await;
+    let mut subscriber = Client::connect(&server, &cert, v, Setup::default()).await;
+    // Until the relay holds both, a TRACK_STATUS says how far it has
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let id = subscriber.id();
+        let (_s, _r, _, ok) = subscriber
+            .request(Message::TrackStatus(TrackRequest {
+                request_id: id,
+                track: t.clone(),
+                params: Params::default(),
+            }))
+            .await;
+        if matches!(ok, Message::RequestOk { ref params, .. } if params.largest_object == Some(Location::new(0, 1)))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "cached");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let id = subscriber.id();
+    let (_s, _r, kind, _) = subscriber
+        .request(Message::Subscribe(TrackRequest {
+            request_id: id,
+            track: t.clone(),
+            params: Params {
+                fill: Some(Box::new(Params {
+                    location_filter: Some(LocationFilter::AbsoluteStart {
+                        start: Location::new(0, 0),
+                    }),
+                    ..Params::default()
+                })),
+                ..Params::default()
+            },
+        }))
+        .await;
+    assert_eq!(kind, message::SUBSCRIBE_OK);
+    let recv = tokio::time::timeout(WAIT, subscriber.conn.accept_uni())
+        .await
+        .expect("a fill stream")
+        .unwrap();
+    let mut r = BufReader::new(recv);
+    assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
+    assert_eq!(
+        read_vi64(&mut r).await.unwrap(),
+        Some(id),
+        "the subscription's own"
+    );
+    let mut state = FetchState::default();
+    let mut filled = Vec::new();
+    while let Some(e) = state
+        .read(&mut r, GroupOrder::Ascending, v, 1 << 20)
+        .await
+        .unwrap()
+    {
+        if let FetchEntry::Object(o) = e {
+            filled.push(o.payload);
+        }
+    }
+    assert_eq!(
+        filled,
+        objects
+            .iter()
+            .map(|o| o.payload.clone())
+            .collect::<Vec<_>>()
+    );
+}
