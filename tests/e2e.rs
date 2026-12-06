@@ -855,18 +855,3 @@ async fn the_command_line_validates_and_reports() {
         .unwrap()
         .contains(&proxy.https.port().to_string()));
 }
-
-#[tokio::test(flavor = "multi_thread")]
-async fn zz_debug_layers() {
-    let (backend, _) = backend().await;
-    let proxy = Proxy::start(backend).await;
-    let (status, headers, _) = proxy.tcp(true, "/big", &[("accept-encoding", "br")]).await;
-    eprintln!("== h2 /big {status}");
-    for (k, v) in &headers { eprintln!("   {k}: {}", v.to_str().unwrap_or("?")); }
-    let (status, headers, body) = proxy.h3("/big", &[("accept-encoding", "br")]).await;
-    eprintln!("== h3 /big {status} {}", body.len());
-    for (k, v) in &headers { eprintln!("   {k}: {}", v.to_str().unwrap_or("?")); }
-    for line in proxy.log().lines().filter(|l| l.contains("ayer") || l.contains("off") || l.contains("ompression") || l.contains("eaders") || l.contains("Alt-Svc") || l.contains("alt_svc")) {
-        eprintln!("LOG {line}");
-    }
-}
