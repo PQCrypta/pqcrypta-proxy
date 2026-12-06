@@ -798,6 +798,15 @@ A page load (a navigation, or a GET that accepts HTML) from an address a heurist
 | `max_number` | u64 | `100000` | The challenge's range; a browser computes on average half this many SHA-256 digests |
 | `pass_ttl_secs` | u64 | `3600` | How long a pass lets its browser through |
 | `secret` | string? | `null` | The key challenges and passes are signed with, shared by nodes that honour each other's passes (at least 32 characters). Unset: the process's own, so passes lapse on restart |
+| `translations` | table | `{}` | The interstitial in other languages, one table per BCP 47 language tag; each message it leaves out is English's. The browser's `Accept-Language` chooses by weight and order (a region takes its language, a language its region's), English when it asks for none of them; the page carries the language in `lang` and `dir`, and the response `Vary: Accept-Language`. Keys: `dir` (`ltr` or `rtl`), `title`, `explanation`, `working`, `progress` (`{percent}`), `done` (`{seconds}`), `no_script`, `could_not_start`, `did_not_finish`, `could_not_run`; each at most 1000 bytes |
+
+```toml
+[security.challenge.translations.de]
+title = "Ihr Browser wird geprüft"
+explanation = "Der Datenverkehr aus Ihrem Netz wirkte automatisiert, daher bittet diese Seite Ihren Browser um etwa eine Sekunde Rechenarbeit, bevor es weitergeht. Nichts wird installiert oder gespeichert."
+progress = "Wird geprüft… {percent} %"
+done = "Fertig nach {seconds} s. Weiter…"
+```
 
 ---
 

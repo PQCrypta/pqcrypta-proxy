@@ -3291,6 +3291,11 @@ pub struct ChallengeConfig {
     /// `secret_source`); at least [`MIN_SECRET_CHARS`] characters.
     #[serde(deserialize_with = "crate::secret_source::optional")]
     pub secret: Option<String>,
+    /// The interstitial in other languages, each table under its BCP 47
+    /// language tag (`de`, `pt-BR`); a message one leaves out is English's.
+    /// The browser's `Accept-Language` chooses, English when it asks for
+    /// none of them (`challenge::negotiate`).
+    pub translations: std::collections::BTreeMap<String, crate::challenge::Messages>,
 }
 
 impl Default for ChallengeConfig {
@@ -3300,6 +3305,7 @@ impl Default for ChallengeConfig {
             max_number: 100_000,
             pass_ttl_secs: 3600,
             secret: None,
+            translations: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -5588,6 +5594,7 @@ impl ProxyConfig {
                 ));
             }
         }
+        crate::challenge::validate_translations(&self.security.challenge.translations)?;
         if self.security.challenge.enabled && self.security.challenge.pass_ttl_secs == 0 {
             return Err(anyhow::anyhow!(
                 "security.challenge.pass_ttl_secs is 0: a pass would lapse as it is issued"

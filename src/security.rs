@@ -2368,7 +2368,15 @@ impl SecurityState {
             return None;
         }
         let issued = self.challenger.issue(&config, view.ip, now);
-        Some(ChallengeVerdict::Ask(crate::challenge::page(&issued)))
+        let language = view
+            .headers
+            .get(http::header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok());
+        let translation = crate::challenge::negotiate(language, &config.translations);
+        Some(ChallengeVerdict::Ask(crate::challenge::page(
+            &issued,
+            translation,
+        )))
     }
 
     /// Every rule of [`Self::evaluate`] but the WAF: `Err` with the decision
@@ -3839,6 +3847,8 @@ pub fn decision_rendering(
                 ),
                 ("x-robots-tag", "noindex".to_string()),
                 ("referrer-policy", "same-origin".to_string()),
+                // Its language is the browser's Accept-Language's choice
+                ("vary", "accept-language".to_string()),
             ],
             body: page.clone(),
         }),
