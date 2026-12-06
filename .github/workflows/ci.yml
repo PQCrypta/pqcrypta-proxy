@@ -22,6 +22,12 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Every feature a build can ship with, for the tests and coverage: not
+  # count-allocs (a diagnostic allocator) nor bench-no-middleware and
+  # bench-null-middleware (measurement builds that take the middleware chain
+  # out, under which the chain the release runs is not even compiled).
+  # Clippy still checks --all-features, so those compile too.
+  SHIPPING_FEATURES: pqc pqc-signatures metrics admin-api geoip acme legacy-pqc fips
 
 jobs:
   # =============================================================================
@@ -121,6 +127,7 @@ jobs:
       # Install OpenSSL on Windows using vcpkg for reliable paths
       - name: Install OpenSSL (Windows)
         if: matrix.os == 'windows-latest'
+        shell: pwsh
         run: |
           vcpkg install openssl:x64-windows-static-md
           echo "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md" >> $env:GITHUB_ENV
@@ -132,9 +139,11 @@ jobs:
         run: |
           brew install openssl@3
           OPENSSL_PREFIX=$(brew --prefix openssl@3)
-          echo "OPENSSL_DIR=$OPENSSL_PREFIX" >> $GITHUB_ENV
-          echo "OPENSSL_LIB_DIR=$OPENSSL_PREFIX/lib" >> $GITHUB_ENV
-          echo "OPENSSL_INCLUDE_DIR=$OPENSSL_PREFIX/include" >> $GITHUB_ENV
+          {
+            echo "OPENSSL_DIR=$OPENSSL_PREFIX"
+            echo "OPENSSL_LIB_DIR=$OPENSSL_PREFIX/lib"
+            echo "OPENSSL_INCLUDE_DIR=$OPENSSL_PREFIX/include"
+          } >> "$GITHUB_ENV"
 
       - name: Build
         shell: bash
@@ -177,9 +186,11 @@ jobs:
         run: |
           brew install openssl@3
           OPENSSL_PREFIX=$(brew --prefix openssl@3)
-          echo "OPENSSL_DIR=$OPENSSL_PREFIX" >> $GITHUB_ENV
-          echo "OPENSSL_LIB_DIR=$OPENSSL_PREFIX/lib" >> $GITHUB_ENV
-          echo "OPENSSL_INCLUDE_DIR=$OPENSSL_PREFIX/include" >> $GITHUB_ENV
+          {
+            echo "OPENSSL_DIR=$OPENSSL_PREFIX"
+            echo "OPENSSL_LIB_DIR=$OPENSSL_PREFIX/lib"
+            echo "OPENSSL_INCLUDE_DIR=$OPENSSL_PREFIX/include"
+          } >> "$GITHUB_ENV"
 
       - name: Setup OpenSSL (Linux)
         if: matrix.os == 'ubuntu-latest'
@@ -198,7 +209,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         env:
           PQCRYPTA_REQUIRE_REDIS: "1"
-        run: cargo test --all-features -- --nocapture
+        run: cargo test --features "$SHIPPING_FEATURES" -- --nocapture
 
       - name: Run unit tests (macOS)
         if: matrix.os == 'macos-latest'
@@ -501,9 +512,11 @@ jobs:
   # Each commit a pull request brings is signed off by its author: the
   # Developer Certificate of Origin (CONTRIBUTING.md#sign-off). Bots' commits
   # (Release Please, Dependabot) are the project's own tooling.
+  # On a pull request, its commits; on a branch the release PR checks start
+  # (release-pr-checks.yml), the commits it adds to main.
   dco:
     name: Sign-off (DCO)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -513,8 +526,9 @@ jobs:
       - name: Every commit signed off by its author
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          [ -n "$BASE" ] || BASE=$(git merge-base origin/main "$HEAD")
           status=0
           while read -r sha; do
             email=$(git log -1 --format=%ae "$sha")
@@ -526,6 +540,40 @@ jobs:
             fi
           done < <(git rev-list "$BASE..$HEAD")
           exit $status
+
+  # =============================================================================
+  # Shell
+  # =============================================================================
+  # Every shell script against ShellCheck, the release pinned here and checked
+  # against its published digest, following what each one sources
+  # (.shellcheckrc). The pentest configuration template, config.demo.sh, is
+  # only ever sourced, so it is read through the scripts that source it, where
+  # its settings are used.
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    env:
+      SHELLCHECK_VERSION: v0.12.0
+      SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ShellCheck, the pinned release
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/shellcheck.tar.xz" \
+            "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
+          echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >> "$GITHUB_PATH"
+      - name: Every script
+        run: |
+          shellcheck --version
+          git ls-files -z | while IFS= read -r -d '' f; do
+            case "$f" in vendor/*|pentests/config.demo.sh) continue ;; esac
+            case "$f" in *.sh) echo "$f"; continue ;; esac
+            head -1 "$f" | grep -qE '^#!(/bin/(ba)?sh|/usr/bin/env (ba)?sh)' && echo "$f"
+          done | xargs -r shellcheck
 
   # =============================================================================
   # Workflow security
@@ -601,7 +649,7 @@ jobs:
       - name: Tests under coverage
         env:
           PQCRYPTA_REQUIRE_REDIS: "1"
-        run: cargo "+$NIGHTLY" llvm-cov --branch --all-features --ignore-filename-regex '(^|/)vendor/' --lcov --output-path lcov.info
+        run: cargo "+$NIGHTLY" llvm-cov --branch --features "$SHIPPING_FEATURES" --ignore-filename-regex '(^|/)vendor/' --lcov --output-path lcov.info
 
       - name: Summary
         run: |

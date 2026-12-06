@@ -30,7 +30,7 @@
 //! [`PREFIX`], each with a Content-Security-Policy that admits nothing else:
 //! no inline script or style, no third party.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -414,9 +414,238 @@ pub fn is_navigation(method: &str, headers: &HeaderMap) -> bool {
         .any(|v| v.to_str().is_ok_and(|v| v.contains("text/html")))
 }
 
-/// The interstitial for `issued`. It is served at the address the browser
-/// asked for, so once solved the script returns it there.
-pub fn page(issued: &Issued) -> String {
+/// The interstitial's text in one language,
+/// `[security.challenge.translations.<tag>]`. A message left out is the
+/// English one, so a translation can be partial.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Messages {
+    /// The writing direction, `ltr` (left out) or `rtl`
+    pub dir: Option<String>,
+    /// The page's title and heading
+    pub title: Option<String>,
+    /// Why the browser is asked for work
+    pub explanation: Option<String>,
+    /// The status before the work reports progress
+    pub working: Option<String>,
+    /// The status as the work progresses; `{percent}` is the share done
+    pub progress: Option<String>,
+    /// The status once solved; `{seconds}` is how long it took
+    pub done: Option<String>,
+    /// Shown when JavaScript is off
+    pub no_script: Option<String>,
+    /// The challenge could not be read
+    pub could_not_start: Option<String>,
+    /// The work ended without a solution
+    pub did_not_finish: Option<String>,
+    /// The browser could not run the work
+    pub could_not_run: Option<String>,
+}
+
+/// The page's text, resolved: a translation's messages, English's where it
+/// has none
+struct Text<'a> {
+    lang: &'a str,
+    dir: &'a str,
+    title: &'a str,
+    explanation: &'a str,
+    working: &'a str,
+    progress: &'a str,
+    done: &'a str,
+    no_script: &'a str,
+    could_not_start: &'a str,
+    did_not_finish: &'a str,
+    could_not_run: &'a str,
+}
+
+impl<'a> Text<'a> {
+    fn of(translation: Option<(&'a str, &'a Messages)>) -> Self {
+        let m = translation.map(|(_, m)| m);
+        let or = |field: Option<&'a String>, english: &'static str| {
+            field.map_or(english, String::as_str)
+        };
+        Self {
+            lang: translation.map_or("en", |(tag, _)| tag),
+            dir: or(m.and_then(|m| m.dir.as_ref()), "ltr"),
+            title: or(m.and_then(|m| m.title.as_ref()), "Checking your browser"),
+            explanation: or(
+                m.and_then(|m| m.explanation.as_ref()),
+                "Traffic from your network looked automated, so this site asks your browser for \
+                 about a second of work before it continues. Nothing is installed or kept.",
+            ),
+            working: or(m.and_then(|m| m.working.as_ref()), "Working\u{2026}"),
+            progress: or(
+                m.and_then(|m| m.progress.as_ref()),
+                "Working\u{2026} {percent}%",
+            ),
+            done: or(
+                m.and_then(|m| m.done.as_ref()),
+                "Done in {seconds} s. Continuing\u{2026}",
+            ),
+            no_script: or(
+                m.and_then(|m| m.no_script.as_ref()),
+                "This check needs JavaScript. Turn it on and reload the page.",
+            ),
+            could_not_start: or(
+                m.and_then(|m| m.could_not_start.as_ref()),
+                "The check could not start. Reload the page to try again.",
+            ),
+            did_not_finish: or(
+                m.and_then(|m| m.did_not_finish.as_ref()),
+                "The check did not finish. Reload the page to try again.",
+            ),
+            could_not_run: or(
+                m.and_then(|m| m.could_not_run.as_ref()),
+                "The check could not run in this browser. Reload the page to try again.",
+            ),
+        }
+    }
+}
+
+/// The most language ranges an `Accept-Language` header is read for; a
+/// longer one is read that far
+const MAX_LANGUAGE_RANGES: usize = 32;
+
+/// The longest translated message, in bytes
+pub const MAX_MESSAGE_BYTES: usize = 1000;
+
+/// The translation the browser's `Accept-Language` ranks highest.
+///
+/// Ranges are taken by weight, then in the order the header lists them
+/// (RFC 9110 §12.5.4). A range takes a translation of the same tag first,
+/// then English when it asks for English, then a translation of the same
+/// language (`de-AT` takes `de`, `pt` takes `pt-BR`). `None`, English, when
+/// nothing configured is asked for, for `*`, and without the header.
+pub fn negotiate<'a>(
+    accept_language: Option<&str>,
+    translations: &'a BTreeMap<String, Messages>,
+) -> Option<(&'a str, &'a Messages)> {
+    let header = accept_language?;
+    if translations.is_empty() {
+        return None;
+    }
+    let mut ranges: Vec<(u16, usize, &str)> = header
+        .split(',')
+        .take(MAX_LANGUAGE_RANGES)
+        .enumerate()
+        .filter_map(|(order, item)| {
+            let mut parts = item.split(';');
+            let range = parts.next()?.trim();
+            let weight = match parts.find_map(|p| p.trim().strip_prefix("q=")) {
+                Some(q) => qvalue(q)?,
+                None => 1000,
+            };
+            (!range.is_empty() && weight > 0).then_some((weight, order, range))
+        })
+        .collect();
+    ranges.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    for (_, _, range) in ranges {
+        if range == "*" {
+            return None;
+        }
+        if let Some((tag, m)) = translations
+            .iter()
+            .find(|(tag, _)| tag.eq_ignore_ascii_case(range))
+        {
+            return Some((tag.as_str(), m));
+        }
+        if same_language(range, "en") {
+            return None;
+        }
+        if let Some((tag, m)) = translations
+            .iter()
+            .find(|(tag, _)| same_language(range, tag))
+        {
+            return Some((tag.as_str(), m));
+        }
+    }
+    None
+}
+
+/// Whether a language range and a tag name the same language: equal, or one
+/// the other with subtags after it, ignoring case
+fn same_language(range: &str, tag: &str) -> bool {
+    let extends = |short: &str, long: &str| {
+        long.len() > short.len()
+            && long.as_bytes()[short.len()] == b'-'
+            && long.as_bytes()[..short.len()].eq_ignore_ascii_case(short.as_bytes())
+    };
+    range.eq_ignore_ascii_case(tag) || extends(tag, range) || extends(range, tag)
+}
+
+/// A qvalue (`0` to `1`, up to three decimals) in thousandths
+fn qvalue(text: &str) -> Option<u16> {
+    let text = text.trim();
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let thousandths: u16 = format!("{fraction:0<3}").parse().ok()?;
+    match whole {
+        "0" => Some(thousandths),
+        "1" if thousandths == 0 => Some(1000),
+        _ => None,
+    }
+}
+
+/// Whether `tag` is a BCP 47 language tag the page can carry in its `lang`:
+/// a language subtag of 2 to 8 letters, then subtags of 1 to 8 letters or
+/// digits
+fn is_language_tag(tag: &str) -> bool {
+    let mut subtags = tag.split('-');
+    subtags.next().is_some_and(|language| {
+        (2..=8).contains(&language.len()) && language.bytes().all(|b| b.is_ascii_alphabetic())
+    }) && subtags
+        .all(|s| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// The configured translations, refused when one could not be served: a tag
+/// that is not a language tag, a direction other than `ltr` or `rtl`, or a
+/// message longer than [`MAX_MESSAGE_BYTES`].
+///
+/// # Errors
+///
+/// The first translation that could not be served, and why.
+pub fn validate_translations(translations: &BTreeMap<String, Messages>) -> anyhow::Result<()> {
+    for (tag, m) in translations {
+        if !is_language_tag(tag) {
+            anyhow::bail!("security.challenge.translations: {tag:?} is not a BCP 47 language tag");
+        }
+        if let Some(dir) = m.dir.as_deref().filter(|d| !matches!(*d, "ltr" | "rtl")) {
+            anyhow::bail!(
+                "security.challenge.translations.{tag}.dir is {dir:?}: it is \"ltr\" or \"rtl\""
+            );
+        }
+        for text in [
+            &m.title,
+            &m.explanation,
+            &m.working,
+            &m.progress,
+            &m.done,
+            &m.no_script,
+            &m.could_not_start,
+            &m.did_not_finish,
+            &m.could_not_run,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if text.len() > MAX_MESSAGE_BYTES {
+                anyhow::bail!(
+                    "security.challenge.translations.{tag}: a message is {} bytes, past {MAX_MESSAGE_BYTES}",
+                    text.len()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The interstitial for `issued`, in `translation`'s language or English's.
+/// It is served at the address the browser asked for, so once solved the
+/// script returns it there.
+pub fn page(issued: &Issued, translation: Option<(&str, &Messages)>) -> String {
+    let text = Text::of(translation);
     let challenge = serde_json::json!({
         "algorithm": "SHA-256",
         "challenge": issued.challenge,
@@ -425,21 +654,36 @@ pub fn page(issued: &Issued) -> String {
         "signature": issued.signature,
     })
     .to_string();
+    // What the script shows as the work runs, in the page's language
+    let messages = serde_json::json!({
+        "progress": text.progress,
+        "done": text.done,
+        "couldNotStart": text.could_not_start,
+        "didNotFinish": text.did_not_finish,
+        "couldNotRun": text.could_not_run,
+    })
+    .to_string();
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+        "<!doctype html>\n<html lang=\"{lang}\" dir=\"{dir}\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <meta name=\"robots\" content=\"noindex\">\n<title>Checking your browser</title>\n\
+         <meta name=\"robots\" content=\"noindex\">\n<title>{title}</title>\n\
          <link rel=\"icon\" href=\"{PREFIX}icon.svg\" type=\"image/svg+xml\">\n\
          <link rel=\"stylesheet\" href=\"{PREFIX}challenge.css\">\n\
          <script src=\"{PREFIX}challenge.js\" defer></script>\n</head>\n<body>\n\
-         <main id=\"pqc-challenge\" data-challenge=\"{}\">\n\
-         <h1>Checking your browser</h1>\n\
-         <p>Traffic from your network looked automated, so this site asks your browser for \
-         about a second of work before it continues. Nothing is installed or kept.</p>\n\
-         <p id=\"pqc-status\" role=\"status\" aria-live=\"polite\">Working&hellip;</p>\n\
-         <noscript><p>This check needs JavaScript. Turn it on and reload the page.</p></noscript>\n\
+         <main id=\"pqc-challenge\" data-challenge=\"{challenge}\" data-messages=\"{messages}\">\n\
+         <h1>{title}</h1>\n\
+         <p>{explanation}</p>\n\
+         <p id=\"pqc-status\" role=\"status\" aria-live=\"polite\">{working}</p>\n\
+         <noscript><p>{no_script}</p></noscript>\n\
          </main>\n</body>\n</html>\n",
-        escape_attribute(&challenge)
+        lang = escape_attribute(text.lang),
+        dir = escape_attribute(text.dir),
+        title = escape_attribute(text.title),
+        challenge = escape_attribute(&challenge),
+        messages = escape_attribute(&messages),
+        explanation = escape_attribute(text.explanation),
+        working = escape_attribute(text.working),
+        no_script = escape_attribute(text.no_script),
     )
 }
 
@@ -701,6 +945,179 @@ mod tests {
         assert!(!is_navigation("GET", &HeaderMap::new()));
     }
 
+    fn translations() -> BTreeMap<String, Messages> {
+        let mut t = BTreeMap::new();
+        t.insert(
+            "de".to_string(),
+            Messages {
+                title: Some("Ihr Browser wird geprüft".into()),
+                done: Some("Fertig in {seconds} s. Weiter\u{2026}".into()),
+                ..Messages::default()
+            },
+        );
+        t.insert(
+            "pt-BR".to_string(),
+            Messages {
+                title: Some("Verificando seu navegador".into()),
+                ..Messages::default()
+            },
+        );
+        t.insert(
+            "ar".to_string(),
+            Messages {
+                dir: Some("rtl".into()),
+                title: Some("<b>&".into()),
+                ..Messages::default()
+            },
+        );
+        t
+    }
+
+    #[test]
+    fn the_browser_chooses_the_language_by_weight_and_order() {
+        let t = translations();
+        let lang = |header: Option<&str>| negotiate(header, &t).map(|(tag, _)| tag);
+        assert_eq!(lang(None), None, "no header, English");
+        assert_eq!(lang(Some("de")), Some("de"));
+        assert_eq!(
+            lang(Some("DE-at, en;q=0.5")),
+            Some("de"),
+            "a region takes its language"
+        );
+        assert_eq!(
+            lang(Some("pt")),
+            Some("pt-BR"),
+            "a language takes its region's"
+        );
+        assert_eq!(lang(Some("en, de")), None, "English asked for first");
+        assert_eq!(
+            lang(Some("fr;q=0.9, de;q=0.4, en;q=0.2")),
+            Some("de"),
+            "by weight"
+        );
+        assert_eq!(
+            lang(Some("de;q=0.5, pt;q=0.5")),
+            Some("de"),
+            "equal weights, the browser's order"
+        );
+        assert_eq!(
+            lang(Some("de;q=0, fr")),
+            None,
+            "q=0 is not acceptable; nothing else is configured"
+        );
+        assert_eq!(lang(Some("*")), None);
+        assert_eq!(
+            lang(Some("de;q=2, pt")),
+            Some("pt-BR"),
+            "an invalid weight drops its range"
+        );
+        assert_eq!(lang(Some("ja, ar")), Some("ar"));
+        assert_eq!(negotiate(Some("de"), &BTreeMap::new()), None);
+        // A header of many ranges is read for its first few
+        let long = format!("{}de", "xx, ".repeat(MAX_LANGUAGE_RANGES));
+        assert_eq!(lang(Some(&long)), None);
+    }
+
+    #[test]
+    fn a_translated_page_carries_its_language_direction_and_messages() {
+        let issued = Issued {
+            challenge: "c".into(),
+            max_number: 1,
+            salt: "s".into(),
+            signature: "x".into(),
+        };
+        let t = translations();
+        let de = page(&issued, negotiate(Some("de"), &t));
+        assert!(de.contains("<html lang=\"de\" dir=\"ltr\">"));
+        assert!(de.contains("<h1>Ihr Browser wird geprüft</h1>"));
+        // What the translation leaves out is English
+        assert!(de.contains("This check needs JavaScript"));
+        assert!(
+            de.contains("Fertig in {seconds} s."),
+            "the script's messages ride in data-messages"
+        );
+        let ar = page(&issued, negotiate(Some("ar"), &t));
+        assert!(ar.contains("lang=\"ar\" dir=\"rtl\""));
+        assert!(
+            ar.contains("<h1>&lt;b&gt;&amp;</h1>"),
+            "an operator's text is escaped"
+        );
+        assert!(page(&issued, None).contains("<html lang=\"en\" dir=\"ltr\">"));
+    }
+
+    /// docs/challenge-translations/en.toml is the English the page shows, key
+    /// for key, and every translation beside it loads and could be served
+    #[test]
+    fn the_translation_template_is_the_english_text() {
+        let template: Messages =
+            toml::from_str(include_str!("../docs/challenge-translations/en.toml")).unwrap();
+        let english = Text::of(None);
+        for (key, ours, template) in [
+            ("dir", english.dir, &template.dir),
+            ("title", english.title, &template.title),
+            ("explanation", english.explanation, &template.explanation),
+            ("working", english.working, &template.working),
+            ("progress", english.progress, &template.progress),
+            ("done", english.done, &template.done),
+            ("no_script", english.no_script, &template.no_script),
+            (
+                "could_not_start",
+                english.could_not_start,
+                &template.could_not_start,
+            ),
+            (
+                "did_not_finish",
+                english.did_not_finish,
+                &template.did_not_finish,
+            ),
+            (
+                "could_not_run",
+                english.could_not_run,
+                &template.could_not_run,
+            ),
+        ] {
+            assert_eq!(template.as_deref(), Some(ours), "{key}");
+        }
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/challenge-translations");
+        let mut translations = BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                let tag = path.file_stem().unwrap().to_string_lossy().into_owned();
+                let messages: Messages = toml::from_str(&std::fs::read_to_string(&path).unwrap())
+                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                translations.insert(tag, messages);
+            }
+        }
+        validate_translations(&translations).unwrap();
+    }
+
+    #[test]
+    fn a_translation_that_could_not_be_served_is_refused() {
+        assert!(validate_translations(&translations()).is_ok());
+        let one = |tag: &str, m: Messages| BTreeMap::from([(tag.to_string(), m)]);
+        assert!(validate_translations(&one("de-\"x", Messages::default())).is_err());
+        assert!(validate_translations(&one("d", Messages::default())).is_err());
+        assert!(validate_translations(&one(
+            "de",
+            Messages {
+                dir: Some("up".into()),
+                ..Messages::default()
+            }
+        ))
+        .is_err());
+        let long = "x".repeat(MAX_MESSAGE_BYTES + 1);
+        assert!(validate_translations(&one(
+            "de",
+            Messages {
+                title: Some(long),
+                ..Messages::default()
+            }
+        ))
+        .is_err());
+        assert!(validate_translations(&one("zh-Hant-TW", Messages::default())).is_ok());
+    }
+
     #[test]
     fn the_page_escapes_what_it_carries() {
         let issued = Issued {
@@ -709,7 +1126,7 @@ mod tests {
             salt: "\"><script>".into(),
             signature: "x".into(),
         };
-        let html = page(&issued);
+        let html = page(&issued, None);
         assert!(!html.contains("\"><script>"));
         assert!(html.contains("&gt;&lt;script&gt;"));
         assert!(!html.contains(" style="), "no inline style");

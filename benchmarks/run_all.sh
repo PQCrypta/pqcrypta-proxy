@@ -9,7 +9,7 @@
 # Order matters: the backend ceiling is measured first, because every number
 # after it is only meaningful if the backend is not the thing being measured.
 set -uo pipefail
-cd /root/bench
+cd /root/bench || exit 1
 OUT=/root/bench/out
 STAMP=$(date +%Y%m%d_%H%M%S)
 RES="$OUT/res-$STAMP"

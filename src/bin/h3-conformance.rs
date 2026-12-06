@@ -22,6 +22,7 @@
 //! h3-conformance                                        # drive curl
 //! h3-conformance --client 'my-client --url {url}'       # drive your own
 //! h3-conformance --json                                 # raw report, for tooling
+//! h3-conformance --host localhost:8443 --ca ca.pem --jobs 8   # a suite of your own
 //! ```
 //!
 //! # Exit status
@@ -35,7 +36,7 @@
 //!   Deliberately distinct from a test failure, so "the service was down" never
 //!   looks like "your client regressed".
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use clap::Parser;
@@ -92,6 +93,19 @@ struct Args {
     /// listener never lets an inconclusive attempt overwrite a conclusive one.
     #[arg(long, default_value_t = 1)]
     retries: u32,
+
+    /// PEM certificates to trust for the suite's pages besides the system's:
+    /// for a suite served with a certificate from a private CA, or one that
+    /// signs its own. The client under test is given none of this; it trusts
+    /// what it trusts.
+    #[arg(long, env = "H3_CONFORMANCE_CA")]
+    ca: Option<std::path::PathBuf>,
+
+    /// Tests to drive at once. Each test has a port of its own, so runs at
+    /// once do not meet; a client that carries state from one run to the next
+    /// (a shared ticket store, a pool) wants the default, one at a time.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=64))]
+    jobs: u16,
 }
 
 /// How long to keep asking for a verdict that has not landed yet.
@@ -125,8 +139,33 @@ struct Target<'a> {
     /// The suite's own origin, for its reports and the driver's notes
     base: &'a str,
     session_id: &'a str,
-    /// The host name in every test's URL
+    /// The host name in every test's URL, without a port: each test has its own
     host: &'a str,
+}
+
+/// `--host` split into the name and the port the suite's pages are on:
+/// `name`, `name:port`, `[v6]:port` or a bare IPv6 address. The name comes
+/// back without brackets, for a lookup; [`url_host`] brackets it again.
+fn split_host(host: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((name, after)) = rest.split_once(']') {
+            return (name, after.strip_prefix(':').and_then(|p| p.parse().ok()));
+        }
+    }
+    match host.split_once(':') {
+        // One colon: a name and a port. More is an IPv6 address alone.
+        Some((name, port)) if !port.contains(':') => (name, port.parse().ok()),
+        _ => (host, None),
+    }
+}
+
+/// A host name as a URL writes it: an IPv6 address in brackets
+fn url_host(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.contains(':') {
+        std::borrow::Cow::Owned(format!("[{name}]"))
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
 }
 
 #[derive(Deserialize)]
@@ -288,12 +327,36 @@ async fn main() {
     std::process::exit(run(&args).await);
 }
 
+/// The certificates `--ca` names, read once for every client this builds
+fn extra_roots(args: &Args) -> anyhow::Result<Vec<reqwest::Certificate>> {
+    let Some(path) = &args.ca else {
+        return Ok(Vec::new());
+    };
+    let pem =
+        std::fs::read(path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+    let roots = reqwest::Certificate::from_pem_bundle(&pem)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    anyhow::ensure!(!roots.is_empty(), "{} holds no certificate", path.display());
+    Ok(roots)
+}
+
+/// A client for the suite's pages: the system's roots and `roots` beside them
+fn suite_client(roots: &[reqwest::Certificate]) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .tls_certs_merge(roots.iter().cloned())
+}
+
 async fn run(args: &Args) -> i32 {
     let base = format!("https://{}", args.host);
-    let http = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-    {
+    let roots = match extra_roots(args) {
+        Ok(roots) => roots,
+        Err(e) => {
+            eprintln!("could not read --ca: {e}");
+            return exit::UNREACHABLE;
+        }
+    };
+    let http = match suite_client(&roots).build() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("could not build an HTTP client: {e}");
@@ -311,7 +374,7 @@ async fn run(args: &Args) -> i32 {
         }
     };
 
-    add_addresses(&args.host, &base, &session.id).await;
+    add_addresses(&args.host, &base, &session.id, &roots).await;
     let host = test_host(&http, args, &session).await;
     let target = Target {
         base: &base,
@@ -350,9 +413,7 @@ async fn run(args: &Args) -> i32 {
     }
 
     // ── Drive the client, once per test ─────────────────────────────────
-    for (i, test) in selected.iter().enumerate() {
-        drive(args, &http, &target, test, i + 1, selected.len()).await;
-    }
+    drive_all(args, &http, &target, &selected).await;
 
     // ── Let the server finish deciding ──────────────────────────────────
     //
@@ -452,9 +513,7 @@ async fn retry_inconclusive(
                 again.len()
             );
         }
-        for (i, test) in again.iter().enumerate() {
-            drive(args, http, target, test, i + 1, again.len()).await;
-        }
+        drive_all(args, http, target, &again).await;
         let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
         body = collect_report(http, url, driven, deadline).await?;
     }
@@ -463,6 +522,21 @@ async fn retry_inconclusive(
 
 /// Drive the client at one test's port, and tell the server when and how the
 /// process ended.
+/// Every test in `tests`, `--jobs` of them at a time
+async fn drive_all(
+    args: &Args,
+    http: &reqwest::Client,
+    target: &Target<'_>,
+    tests: &[&CatalogEntry],
+) {
+    use futures::StreamExt as _;
+    futures::stream::iter(tests.iter().enumerate())
+        .for_each_concurrent(usize::from(args.jobs), |(i, test)| {
+            drive(args, http, target, test, i + 1, tests.len())
+        })
+        .await;
+}
+
 async fn drive(
     args: &Args,
     http: &reqwest::Client,
@@ -472,7 +546,7 @@ async fn drive(
     of: usize,
 ) {
     let port = test.port.expect("only tests with a port are driven");
-    let url = format!("https://{}:{}/", target.host, port);
+    let url = format!("https://{}:{}/", url_host(target.host), port);
     let (base, session_id) = (target.base, target.session_id);
     if !args.quiet && !args.json {
         println!("  [{:>2}/{}] {:<28} {}", n, of, test.id, test.title);
@@ -501,7 +575,7 @@ async fn drive(
     // Advisory: a failure to post leaves every verdict as it would have been,
     // with a less specific sentence explaining it.
     if let ClientEnd::Exited(ms, status) =
-        invoke_client(&args.client, &url, port, args.timeout, resume)
+        invoke_client(&args.client, &url, port, args.timeout, resume).await
     {
         // Reported rather than discarded. A diagnostic that quietly fails
         // is indistinguishable from one that was never wired up, which is
@@ -548,7 +622,7 @@ enum ClientEnd {
     NotRun,
 }
 
-fn invoke_client(
+async fn invoke_client(
     template: &str,
     url: &str,
     port: u16,
@@ -576,11 +650,12 @@ fn invoke_client(
         return ClientEnd::NotRun;
     };
 
-    let mut command = Command::new(program);
+    let mut command = tokio::process::Command::new(program);
     command
         .args(rest)
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     // Always set, never unset, so a wrapper reading it sees "0" rather than a
     // variable that is sometimes absent -- inherited environments have caused
     // enough confusion in this runner already.
@@ -596,28 +671,14 @@ fn invoke_client(
     // Bounded: a client that hangs on a test must not hang the whole run. The
     // server's own liveness timeout will have decided the verdict regardless.
     let started = std::time::Instant::now();
-    let deadline = started + Duration::from_secs(timeout_secs);
-    loop {
-        match child.try_wait() {
-            // Exited, or we cannot tell -- either way this invocation is done.
-            Ok(Some(status)) => {
-                return ClientEnd::Exited(
-                    started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-                    status.code(),
-                )
-            }
-            Err(_) => {
-                return ClientEnd::Exited(
-                    started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-                    None,
-                )
-            }
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return ClientEnd::Killed;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+    let elapsed = || started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
+        Ok(Ok(status)) => ClientEnd::Exited(elapsed(), status.code()),
+        // Exited, or we cannot tell -- either way this invocation is done.
+        Ok(Err(_)) => ClientEnd::Exited(elapsed(), None),
+        Err(_) => {
+            let _ = child.kill().await;
+            ClientEnd::Killed
         }
     }
 }
@@ -729,13 +790,9 @@ fn render(report: &Report, quiet: bool, base: &str, session: &str) {
 /// request here is pinned to one address of the suite's, so it leaves this
 /// host from the matching family. A family this host cannot reach the suite
 /// over is skipped: those tests then follow the family that started it.
-async fn add_addresses(host: &str, base: &str, session_id: &str) {
-    let (name, port) = match host.rsplit_once(':') {
-        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
-            (name, port.parse().unwrap_or(443))
-        }
-        _ => (host, 443),
-    };
+async fn add_addresses(host: &str, base: &str, session_id: &str, roots: &[reqwest::Certificate]) {
+    let (name, port) = split_host(host);
+    let port = port.unwrap_or(443);
     let Ok(addrs) = tokio::net::lookup_host((name, port)).await else {
         return;
     };
@@ -745,7 +802,7 @@ async fn add_addresses(host: &str, base: &str, session_id: &str) {
         if std::mem::replace(seen, true) {
             continue;
         }
-        let Ok(client) = reqwest::Client::builder()
+        let Ok(client) = suite_client(roots)
             .resolve(name, addr)
             .timeout(Duration::from_secs(10))
             .build()
@@ -781,17 +838,24 @@ async fn add_addresses(host: &str, base: &str, session_id: &str) {
 /// catalogue under that name proves. A client handed a name that does
 /// neither would fail every test before the test began.
 async fn test_host(http: &reqwest::Client, args: &Args, session: &Session) -> String {
+    // The pages' port, which the session's name is asked on too; each test's
+    // URL then carries the test's own
+    let (suite, port) = split_host(&args.host);
     let Some(name) = session.sni.as_deref() else {
-        return args.host.clone();
+        return suite.to_string();
     };
-    match get_json::<Catalog>(http, &format!("https://{name}/catalog.json")).await {
+    let authority = port.map_or_else(
+        || url_host(name).into_owned(),
+        |port| format!("{}:{port}", url_host(name)),
+    );
+    match get_json::<Catalog>(http, &format!("https://{authority}/catalog.json")).await {
         Ok(_) => name.to_string(),
         Err(e) => {
             eprintln!(
                 "the session's name {name} is not served ({e}); results are filed by this \
                  host's address, so run one session at a time from it"
             );
-            args.host.clone()
+            suite.to_string()
         }
     }
 }
@@ -815,6 +879,46 @@ async fn post_json<T: for<'de> Deserialize<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--ca` adds the certificates a file holds, and a file that holds none
+    /// is refused rather than trusted as nothing
+    #[test]
+    fn ca_reads_the_certificates_a_file_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = Args::parse_from(["h3-conformance"]);
+        assert!(extra_roots(&none).unwrap().is_empty());
+        let pem = dir.path().join("ca.pem");
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        std::fs::write(&pem, cert.cert.pem()).unwrap();
+        let args = Args::parse_from(["h3-conformance", "--ca", pem.to_str().unwrap()]);
+        assert_eq!(extra_roots(&args).unwrap().len(), 1);
+        assert!(suite_client(&extra_roots(&args).unwrap()).build().is_ok());
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "not a certificate\n").unwrap();
+        let args = Args::parse_from(["h3-conformance", "--ca", empty.to_str().unwrap()]);
+        assert!(extra_roots(&args).is_err());
+        let args = Args::parse_from(["h3-conformance", "--ca", "/nonexistent/ca.pem"]);
+        assert!(extra_roots(&args).is_err());
+    }
+
+    /// `--host` names the suite's pages, with their port where it is not 443;
+    /// a test's URL is the name with the test's own port
+    #[test]
+    fn a_host_is_split_from_its_port() {
+        assert_eq!(
+            split_host("conformance.pqcrypta.com"),
+            ("conformance.pqcrypta.com", None)
+        );
+        assert_eq!(split_host("localhost:8443"), ("localhost", Some(8443)));
+        assert_eq!(
+            split_host("[2001:db8::1]:8443"),
+            ("2001:db8::1", Some(8443))
+        );
+        assert_eq!(split_host("[2001:db8::1]"), ("2001:db8::1", None));
+        assert_eq!(split_host("2001:db8::1"), ("2001:db8::1", None));
+        assert_eq!(url_host("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(url_host("localhost"), "localhost");
+    }
 
     #[test]
     fn a_plain_command_splits_on_whitespace() {

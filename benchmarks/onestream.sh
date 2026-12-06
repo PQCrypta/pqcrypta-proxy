@@ -7,6 +7,7 @@
 # The single-in-flight-stream cell, both proxies, current build.
 # This is the cell that read 385 req/s before the ACK fix.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib
@@ -16,7 +17,8 @@ cell() {  # $1=label $2=port $3=alpn
   local pid c0 c1 t0 t1 out
   pid=$(ss -lntupH 2>/dev/null | grep ":$2" | grep -oP 'pid=\K[0-9]+' | head -1)
   c0=$(awk '{print $14+$15}' "/proc/$pid/stat"); t0=$(date +%s.%N)
-  out=$(taskset -c "$BENCH_GEN_CPUS" timeout 40 "$H2LOAD" $3 -c 10 -m 1 -t 6 \
+  local -a alpn; read -ra alpn <<<"$3"   # h2load's ALPN options, as words
+  out=$(taskset -c "$BENCH_GEN_CPUS" timeout 40 "$H2LOAD" "${alpn[@]}" -c 10 -m 1 -t 6 \
         --duration=10 --warm-up-time="${WU:-$BENCH_WARMUP}" "https://bench.local:$2/1k" 2>/dev/null)
   t1=$(date +%s.%N); c1=$(awk '{print $14+$15}' "/proc/$pid/stat")
   echo "$out" | awk -v l="$1" -v a="$c0" -v b="$c1" -v s="$t0" -v e="$t1" '

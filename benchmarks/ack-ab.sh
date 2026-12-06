@@ -21,6 +21,7 @@
 # Order flips on round parity: running A first every round confounds the binary
 # with the slot, and a null test on this rig put the slot effect at 3.7%.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib

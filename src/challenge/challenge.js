@@ -8,6 +8,24 @@
 
 const PREFIX = '/.well-known/pqcrypta-challenge/';
 
+// English, for a message the page does not carry in its own language
+const ENGLISH = {
+    progress: 'Working… {percent}%',
+    done: 'Done in {seconds} s. Continuing…',
+    couldNotStart: 'The check could not start. Reload the page to try again.',
+    didNotFinish: 'The check did not finish. Reload the page to try again.',
+    couldNotRun: 'The check could not run in this browser. Reload the page to try again.',
+};
+
+// The messages in the page's language (src/challenge.rs, data-messages)
+function messagesOf(root) {
+    try {
+        return { ...ENGLISH, ...JSON.parse(root.dataset.messages || '{}') };
+    } catch {
+        return ENGLISH;
+    }
+}
+
 function base64url(text) {
     const bytes = new TextEncoder().encode(text);
     let binary = '';
@@ -19,11 +37,16 @@ function start() {
     const root = document.getElementById('pqc-challenge');
     const status = document.getElementById('pqc-status');
     if (!root || !status) return;
+    const text = messagesOf(root);
+    // Numbers as the page's language writes them
+    const lang = document.documentElement.lang || 'en';
+    const tenths = new Intl.NumberFormat(lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    const whole = new Intl.NumberFormat(lang, { maximumFractionDigits: 0 });
     let challenge;
     try {
         challenge = JSON.parse(root.dataset.challenge);
     } catch {
-        status.textContent = 'The check could not start. Reload the page to try again.';
+        status.textContent = text.couldNotStart;
         return;
     }
     // The interstitial stands at the address asked for: return there
@@ -33,16 +56,16 @@ function start() {
     worker.addEventListener('message', (event) => {
         const { number, progress } = event.data;
         if (progress !== undefined) {
-            status.textContent = `Working… ${Math.min(99, Math.round(progress * 100))}%`;
+            status.textContent = text.progress.replace('{percent}', whole.format(Math.min(99, Math.round(progress * 100))));
             return;
         }
         worker.terminate();
         if (number === null) {
-            status.textContent = 'The check did not finish. Reload the page to try again.';
+            status.textContent = text.didNotFinish;
             return;
         }
-        const seconds = ((performance.now() - began) / 1000).toFixed(1);
-        status.textContent = `Done in ${seconds} s. Continuing…`;
+        const seconds = tenths.format((performance.now() - began) / 1000);
+        status.textContent = text.done.replace('{seconds}', seconds);
         const solution = {
             algorithm: challenge.algorithm,
             challenge: challenge.challenge,
@@ -54,7 +77,7 @@ function start() {
         location.replace(PREFIX + 'pass?' + query.toString());
     });
     worker.addEventListener('error', () => {
-        status.textContent = 'The check could not run in this browser. Reload the page to try again.';
+        status.textContent = text.couldNotRun;
     });
     worker.postMessage(challenge);
 }

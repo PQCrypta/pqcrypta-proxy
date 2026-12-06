@@ -22,7 +22,7 @@ use subtle::ConstantTimeEq;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Json};
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use parking_lot::RwLock;
@@ -1321,7 +1321,7 @@ struct OcspStatusResponse {
 async fn ocsp_refresh_handler_with_cooldown(
     State(state): State<Arc<AdminState>>,
     cooldowns: Arc<EndpointCooldowns>,
-) -> Result<Json<OcspRefreshResponse>, (StatusCode, String)> {
+) -> Response {
     // F-14: Enforce cooldown to prevent hammering the OCSP responder.
     {
         let last = cooldowns.ocsp_refresh_last.read();
@@ -1333,13 +1333,15 @@ async fn ocsp_refresh_handler_with_cooldown(
                     "Admin API: /ocsp/refresh rate-limited ({}s cooldown remaining)",
                     retry_after
                 );
-                return Err((
+                return (
                     StatusCode::TOO_MANY_REQUESTS,
+                    [(axum::http::header::RETRY_AFTER, retry_after.to_string())],
                     format!(
                         "Retry after {}s (F-14: OCSP refresh cooldown prevents CA flooding)",
                         retry_after
                     ),
-                ));
+                )
+                    .into_response();
             }
         }
     }
@@ -1348,21 +1350,24 @@ async fn ocsp_refresh_handler_with_cooldown(
 
     match &state.ocsp_service {
         Some(service) => match service.force_refresh().await {
-            Ok(()) => Ok(Json(OcspRefreshResponse {
+            Ok(()) => Json(OcspRefreshResponse {
                 success: true,
                 message: "OCSP response refreshed successfully".to_string(),
                 status: Some(service.get_status()),
-            })),
-            Err(e) => Ok(Json(OcspRefreshResponse {
+            })
+            .into_response(),
+            Err(e) => Json(OcspRefreshResponse {
                 success: false,
                 message: format!("OCSP refresh failed: {}", e),
                 status: Some(service.get_status()),
-            })),
+            })
+            .into_response(),
         },
-        None => Err((
+        None => (
             StatusCode::SERVICE_UNAVAILABLE,
             "OCSP service not configured".to_string(),
-        )),
+        )
+            .into_response(),
     }
 }
 
@@ -1406,7 +1411,7 @@ struct AcmeStatusResponse {
 async fn acme_renew_handler_with_cooldown(
     State(state): State<Arc<AdminState>>,
     cooldowns: Arc<EndpointCooldowns>,
-) -> Json<AcmeRenewResponse> {
+) -> Response {
     // F-14: Enforce per-call cooldown to protect Let's Encrypt rate limits.
     {
         let last = cooldowns.acme_renew_last.read();
@@ -1418,15 +1423,20 @@ async fn acme_renew_handler_with_cooldown(
                     "Admin API: /acme/renew rate-limited ({}s cooldown remaining, F-14)",
                     retry_after
                 );
-                return Json(AcmeRenewResponse {
-                    success: false,
-                    message: format!(
-                        "Rate limited: retry after {}s. \
-                         Prevents Let's Encrypt quota exhaustion (50 certs/domain/week).",
-                        retry_after
-                    ),
-                    status: None,
-                });
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(axum::http::header::RETRY_AFTER, retry_after.to_string())],
+                    Json(AcmeRenewResponse {
+                        success: false,
+                        message: format!(
+                            "Rate limited: retry after {}s. \
+                             Prevents Let's Encrypt quota exhaustion (50 certs/domain/week).",
+                            retry_after
+                        ),
+                        status: None,
+                    }),
+                )
+                    .into_response();
             }
         }
     }
@@ -1453,12 +1463,17 @@ async fn acme_renew_handler_with_cooldown(
                 message: "Certificate check and renewal started; the outcome is logged".to_string(),
                 status: Some(status),
             })
+            .into_response()
         }
-        None => Json(AcmeRenewResponse {
-            success: false,
-            message: "ACME service not configured".to_string(),
-            status: None,
-        }),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(AcmeRenewResponse {
+                success: false,
+                message: "ACME service not configured".to_string(),
+                status: None,
+            }),
+        )
+            .into_response(),
     }
 }
 

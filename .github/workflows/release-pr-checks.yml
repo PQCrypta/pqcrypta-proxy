@@ -1,0 +1,96 @@
+name: Release PR checks
+
+# The release pull request is opened and updated with Release Please's
+# GITHUB_TOKEN, and GitHub starts no workflow for a push made with that token.
+# A workflow_dispatch made with it does start one, so release-please.yml starts
+# this on the release branch; this starts the workflows behind main's required
+# checks there (CI, CodeQL, the dependency audit, the secret scan). Their runs
+# are on the release commit but are not linked to the pull request, whose merge
+# would wait for its required checks forever. So once they finish, each job's
+# own conclusion is reported on the commit as a status of the job's name, with
+# a link to the job: the pull request reads it, and it merges as any other
+# does, when every required check has passed.
+
+on:
+  workflow_dispatch:
+
+# Read only unless a job asks for more
+permissions:
+  contents: read
+
+# A newer release commit supersedes the one being checked
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  report:
+    name: Run the required checks and report them on the commit
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions:
+      actions: write  # start the checks' workflows on the release branch
+      statuses: write  # report each job's conclusion on the release commit
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ${{ github.ref_name }}
+      SHA: ${{ github.sha }}
+      WORKFLOWS: ci.yml codeql.yml cargo-deny.yml secret-scan.yml
+    steps:
+      - name: Start the workflows on the release commit
+        run: |
+          echo "STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+          for workflow in $WORKFLOWS; do
+            gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          done
+
+      - name: Find their runs
+        run: |
+          # Each workflow's run of this commit started by the dispatch above
+          for _ in $(seq 60); do
+            : > "$RUNNER_TEMP/runs"
+            for workflow in $WORKFLOWS; do
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=workflow_dispatch&head_sha=$SHA&per_page=100" \
+                --jq "[.workflow_runs[] | select(.path == \".github/workflows/$workflow\" and .created_at >= \"$STARTED\")] | max_by(.created_at) | .id // empty" \
+                >> "$RUNNER_TEMP/runs"
+            done
+            [ "$(wc -l < "$RUNNER_TEMP/runs")" -eq "$(wc -w <<< "$WORKFLOWS")" ] && break
+            sleep 10
+          done
+          [ "$(wc -l < "$RUNNER_TEMP/runs")" -eq "$(wc -w <<< "$WORKFLOWS")" ] || {
+            echo "::error::not every workflow started a run: $(tr '\n' ' ' < "$RUNNER_TEMP/runs")"
+            exit 1
+          }
+          {
+            echo "RUNS<<EOF"
+            cat "$RUNNER_TEMP/runs"
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+
+      - name: Wait for them to finish
+        run: |
+          for run in $RUNS; do
+            until [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .status)" = completed ]; do
+              sleep 60
+            done
+          done
+
+      - name: Report each job's conclusion on the commit
+        run: |
+          # GitHub's own reading of a check: a job skipped by its condition
+          # passes, and a run cancelled or not finished does not
+          for run in $RUNS; do
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" \
+              --jq '.jobs[] | [.name, (.conclusion // "unfinished"), .html_url] | @tsv'
+          done | while IFS=$'\t' read -r name conclusion url; do
+            case "$conclusion" in
+              success | skipped | neutral) state=success ;;
+              failure | timed_out | action_required | startup_failure) state=failure ;;
+              *) state=error ;;
+            esac
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+              -f state="$state" -f context="$name" -f target_url="$url" \
+              -f description="$conclusion in the run started for this release commit" > /dev/null
+            echo "$state  $name ($conclusion)"
+          done

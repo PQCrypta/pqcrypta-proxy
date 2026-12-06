@@ -6,6 +6,7 @@
 
 # The HTTP/1.1 64 KB request-time tail on both proxies: h2load min/max/mean/sd.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib
@@ -16,7 +17,7 @@ for arm in haproxy ours; do
   bench_stop_proxies
   if [ $arm = haproxy ]; then
     setsid taskset -c "$BENCH_PROXY_CPUS" haproxy -f /root/bench/conf/haproxy.cfg -db </dev/null >/dev/null 2>&1 9>&- &
-    until ss -lntupH | grep -q ":18443"; do sleep 1; done; port=18443
+    until grep -q ":18443" < <(ss -lntupH); do sleep 1; done; port=18443
   else
     bench_spawn_proxy "$BIN" "$CFG" 2>/dev/null; port=18444
   fi

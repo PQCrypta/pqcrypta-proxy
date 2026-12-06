@@ -3076,11 +3076,20 @@ pub struct SecurityConfig {
     pub error_rate_threshold: f64,
     /// Request window duration in seconds for error tracking
     pub error_window_secs: u64,
-    /// Additional trusted CIDR ranges beyond loopback and RFC1918.
-    /// Operators must explicitly add any non-private ranges here.
-    /// Default: empty (loopback 127.0.0.0/8 and RFC1918 are always trusted).
+    /// Address ranges trusted as loopback is (see `trust_loopback`): outside
+    /// the WAF, the rate limits, the blocklists and the per-address connection
+    /// limit. Private ranges (RFC 1918, ULA) are trusted only when listed here.
+    /// Deprecated in favour of client certificates (`tls.require_client_cert`);
+    /// a startup warning names it while it is set. Default: empty.
     #[serde(default)]
     pub trusted_internal_cidrs: Vec<IpNet>,
+    /// Whether a client on loopback (127.0.0.0/8, ::1) is trusted: outside the
+    /// WAF, the rate limits, the blocklists and the per-address connection
+    /// limit, as the host's own health checks and tools need. `false` holds it
+    /// to every rule a client from outside meets, for a host where processes
+    /// that are not the operator's can reach loopback; `zero_trust_mode`
+    /// requires it. Default: true.
+    pub trust_loopback: bool,
     /// Directory for database-synced blocklist JSON files.
     /// Must be outside the web root and mode 0700, owned by the service user.
     pub blocklist_dir: PathBuf,
@@ -3119,7 +3128,7 @@ pub struct SecurityConfig {
     pub geoip_block_duration_secs: Option<u64>,
     /// Enable zero-trust mode. At startup, enforces:
     /// - All backends must use tls_mode = "reencrypt" or "passthrough" (no plaintext)
-    /// - trusted_internal_cidrs must be empty
+    /// - trusted_internal_cidrs must be empty, and trust_loopback false
     /// - TLS require_client_cert must be true
     /// - admin.hmac_secret or admin.require_mtls must be set (bearer-only admin auth is insufficient)
     ///
@@ -3188,11 +3197,15 @@ pub struct SecurityConfig {
     pub tor_exit_refresh_secs: u64,
     /// Verify crawlers against the address ranges their operators publish
     /// (Google, Bing, DuckDuckGo, Apple, OpenAI, Perplexity, Common Crawl,
-    /// Ahrefs), fetched every six hours and cached in
-    /// `/var/lib/pqcrypta-proxy/state/crawler-ranges.json`. Off, crawlers are
+    /// Ahrefs), fetched every six hours and cached in `crawler_ranges_cache`.
+    /// Off, crawlers are
     /// verified by reverse DNS alone, which cannot verify DuckDuckBot.
     #[serde(default = "default_true")]
     pub crawler_published_ranges: bool,
+    /// Where the published crawler ranges are cached between refreshes and
+    /// restarts, in a directory the proxy's account writes.
+    /// scripts/detect_bots_from_logs.sh reads the default path.
+    pub crawler_ranges_cache: PathBuf,
     /// How many JA3s the classification cache holds for the request path,
     /// least recently seen evicted first.
     ///
@@ -3291,6 +3304,11 @@ pub struct ChallengeConfig {
     /// `secret_source`); at least [`MIN_SECRET_CHARS`] characters.
     #[serde(deserialize_with = "crate::secret_source::optional")]
     pub secret: Option<String>,
+    /// The interstitial in other languages, each table under its BCP 47
+    /// language tag (`de`, `pt-BR`); a message one leaves out is English's.
+    /// The browser's `Accept-Language` chooses, English when it asks for
+    /// none of them (`challenge::negotiate`).
+    pub translations: std::collections::BTreeMap<String, crate::challenge::Messages>,
 }
 
 impl Default for ChallengeConfig {
@@ -3300,6 +3318,7 @@ impl Default for ChallengeConfig {
             max_number: 100_000,
             pass_ttl_secs: 3600,
             secret: None,
+            translations: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -3412,6 +3431,7 @@ impl Default for SecurityConfig {
             allow_internal_backends: false,
             geoip_block_duration_secs: default_geoip_block_duration_secs(),
             zero_trust_mode: false,
+            trust_loopback: true,
             pentest_bypass_ips: Vec::new(),
             host_resolver: None,
             refusal_cors_origins: default_refusal_cors_origins(),
@@ -3427,6 +3447,7 @@ impl Default for SecurityConfig {
             tor_exit_list_url: default_tor_exit_list_url(),
             tor_exit_refresh_secs: default_tor_exit_refresh_secs(),
             crawler_published_ranges: true,
+            crawler_ranges_cache: PathBuf::from(crate::crawler_verify::RANGES_CACHE),
         }
     }
 }
@@ -5114,8 +5135,8 @@ impl ProxyConfig {
 
     /// `security.zero_trust_mode`'s constraints, every one that is not met:
     /// no backend reached in plaintext (a `[backends]` entry or a pool's
-    /// server with tls_mode = "terminate"), no `trusted_internal_cidrs`, a
-    /// client certificate from every client, and an admin API that needs
+    /// server with tls_mode = "terminate"), no `trusted_internal_cidrs` and
+    /// no trust in loopback, a client certificate from every client, and an admin API that needs
     /// proof of possession (a signature or a client certificate). Part of
     /// [`Self::validate`], so a reload is held to them as startup was: they
     /// were checked at startup alone, and over `[backends]` alone.
@@ -5149,6 +5170,13 @@ impl ProxyConfig {
             broken.push(
                 "security.trusted_internal_cidrs must be empty in zero_trust_mode; \
                  use mTLS client certificates for identity-based trust"
+                    .to_string(),
+            );
+        }
+        if self.security.trust_loopback {
+            broken.push(
+                "security.trust_loopback must be false in zero_trust_mode; \
+                 a client on loopback is held to the rules every client is"
                     .to_string(),
             );
         }
@@ -5588,6 +5616,7 @@ impl ProxyConfig {
                 ));
             }
         }
+        crate::challenge::validate_translations(&self.security.challenge.translations)?;
         if self.security.challenge.enabled && self.security.challenge.pass_ttl_secs == 0 {
             return Err(anyhow::anyhow!(
                 "security.challenge.pass_ttl_secs is 0: a pass would lapse as it is issued"
@@ -6812,7 +6841,8 @@ mod tests {
     #[test]
     fn zero_trust_holds_pools_to_it_too() {
         let mut c: ProxyConfig = toml::from_str(
-            "[security]\nzero_trust_mode = true\n\n[tls]\nrequire_client_cert = true\n\n\
+            "[security]\nzero_trust_mode = true\ntrust_loopback = false\n\n\
+             [tls]\nrequire_client_cert = true\n\n\
              [admin]\nrequire_mtls = true\n\n[backend_pools.p]\nname = \"p\"\n\
              [[backend_pools.p.servers]]\naddress = \"10.0.0.2:8080\"\ntls_mode = \"terminate\"\n",
         )
@@ -6820,6 +6850,25 @@ mod tests {
         let err = c.validate_zero_trust().unwrap_err().to_string();
         assert!(err.contains("pool 'p' server '10.0.0.2:8080'"), "{err}");
         c.backend_pools.get_mut("p").unwrap().servers[0].tls_mode = TlsMode::Reencrypt;
+        assert!(c.validate_zero_trust().is_ok());
+    }
+
+    /// Zero trust extends to loopback: a configuration that trusts it is
+    /// refused, and loopback is trusted unless it says otherwise
+    #[test]
+    fn zero_trust_refuses_a_trusted_loopback() {
+        assert!(ProxyConfig::default().security.trust_loopback);
+        let mut c: ProxyConfig = toml::from_str(
+            "[security]\nzero_trust_mode = true\n\n[tls]\nrequire_client_cert = true\n\n\
+             [admin]\nrequire_mtls = true\n",
+        )
+        .expect("a configuration");
+        let err = c.validate_zero_trust().unwrap_err().to_string();
+        assert!(
+            err.contains("security.trust_loopback must be false"),
+            "{err}"
+        );
+        c.security.trust_loopback = false;
         assert!(c.validate_zero_trust().is_ok());
     }
 

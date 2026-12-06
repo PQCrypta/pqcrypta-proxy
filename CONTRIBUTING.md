@@ -43,7 +43,8 @@ git clone https://github.com/PQCrypta/pqcrypta-proxy.git
 cd pqcrypta-proxy
 cargo build
 cargo test                       # unit, integration and documentation tests
-cargo test --all-features        # what CI runs on Linux
+cargo test --features "pqc pqc-signatures metrics admin-api geoip acme legacy-pqc fips"
+                                 # what CI runs on Linux: every feature a build ships with
 cargo run -- --config config/example-config.toml --validate
 ```
 
@@ -64,7 +65,7 @@ reaches, and each one for an hour a day.
    ```bash
    cargo fmt -p pqcrypta-proxy -- --check
    cargo clippy --all-targets --all-features -- -D warnings
-   cargo test --all-features
+   cargo test --features "pqc pqc-signatures metrics admin-api geoip acme legacy-pqc fips"
    ```
 4. Open a pull request against `main`. Describe what changes and why, and
    link the issue it addresses. A maintainer reviews it (below), and it
@@ -128,8 +129,8 @@ that touch the code it reaches, and for an hour each day.
 
 The style guides are the [Rust Style Guide](https://doc.rust-lang.org/style-guide/)
 as rustfmt applies it, the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/),
-and Clippy's lints; for GitHub Actions workflows, zizmor's. CI enforces
-each of them.
+and Clippy's lints; for shell, [ShellCheck](https://www.shellcheck.net/)'s;
+for GitHub Actions workflows, zizmor's. CI enforces each of them.
 
 - rustfmt, and clippy with `all`, `pedantic` and `nursery` at warning level,
   every warning an error in CI ([`Cargo.toml`](Cargo.toml) `[lints]`,

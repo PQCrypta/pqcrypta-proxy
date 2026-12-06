@@ -88,6 +88,9 @@ pub struct MultiDomainCertResolver {
     /// when no certificate names this host's addresses: `tls.cert_path`'s.
     /// See [`Self::for_primary`].
     default_domain: Option<String>,
+    /// `tls.cert_path` and `tls.key_path`, loaded on every reload when the
+    /// directory does not hold them as `{default_domain}.crt`/`.key`
+    primary_pair: Option<(PathBuf, PathBuf)>,
     /// When the delegated credentials are next minted afresh, in seconds
     /// since the Unix epoch; `u64::MAX` while no certificate allows them
     delegation_due: AtomicU64,
@@ -150,6 +153,26 @@ pub fn certificate_ip_addresses(der: &[u8]) -> Vec<std::net::IpAddr> {
                     .map(std::net::IpAddr::from),
                 _ => None,
             },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The DNS names a DER certificate names in its subjectAltName, lowercased
+/// (`*.example.com` as written).
+pub fn certificate_dns_names(der: &[u8]) -> Vec<String> {
+    use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
+    let Ok((_, cert)) = X509Certificate::from_der(der) else {
+        return Vec::new();
+    };
+    let Ok(Some(san)) = cert.subject_alternative_name() else {
+        return Vec::new();
+    };
+    san.value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::DNSName(dns) => Some(dns.to_ascii_lowercase()),
             _ => None,
         })
         .collect()
@@ -379,10 +402,19 @@ fn allows_delegation(certs: &DomainCerts) -> bool {
 impl MultiDomainCertResolver {
     /// Build a resolver from all cert/key pairs found in `certs_dir`.
     pub fn new(certs_dir: &Path) -> anyhow::Result<Self> {
+        Self::build(certs_dir, None, None)
+    }
+
+    fn build(
+        certs_dir: &Path,
+        default_domain: Option<String>,
+        primary_pair: Option<(PathBuf, PathBuf)>,
+    ) -> anyhow::Result<Self> {
         let resolver = Self {
             certs: RwLock::new(LoadedCerts::default()),
             certs_dir: certs_dir.to_path_buf(),
-            default_domain: None,
+            default_domain,
+            primary_pair,
             delegation_due: AtomicU64::new(u64::MAX),
             minting: AtomicBool::new(false),
         };
@@ -401,16 +433,25 @@ impl MultiDomainCertResolver {
     /// either, every rustls handshake by address failed, HTTP/3 to an IP
     /// among them. A name the resolver holds no certificate for still ends
     /// the handshake.
-    pub fn for_primary(cert_path: &Path) -> anyhow::Result<Self> {
+    ///
+    /// The primary pair itself is loaded whatever its files are called: one
+    /// not named `{domain}.crt`/`.key` (the default `cert.pem` among them) is
+    /// served under its file's name and every DNS name it carries that the
+    /// directory has no certificate for, so every transport serves what
+    /// `tls.cert_path` names.
+    pub fn for_primary(cert_path: &Path, key_path: &Path) -> anyhow::Result<Self> {
         let certs_dir = cert_path
             .parent()
             .unwrap_or_else(|| Path::new("/etc/pqcrypta/certs"));
-        let mut resolver = Self::new(certs_dir)?;
-        resolver.default_domain = cert_path
+        let default_domain = cert_path
             .file_stem()
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase);
-        Ok(resolver)
+        Self::build(
+            certs_dir,
+            default_domain,
+            Some((cert_path.to_path_buf(), key_path.to_path_buf())),
+        )
     }
 
     /// Re-read every `*.crt` + `*.key` pair from the certs directory.
@@ -517,6 +558,51 @@ impl MultiDomainCertResolver {
                     post_quantum,
                 },
             );
+        }
+
+        // The configured primary, where the directory does not hold it under
+        // its own name: under its file's name, the default for a ClientHello
+        // without a server name, and under each DNS name it carries that no
+        // certificate of the directory's already answers
+        if let (Some((cert_path, key_path)), Some(stem)) =
+            (&self.primary_pair, &self.default_domain)
+        {
+            if !new_certs.contains_key(stem) {
+                let loaded = match load_certified_key(cert_path, key_path) {
+                    Ok(ck) => Some(DomainCerts {
+                        primary: delegating(Arc::new(ck), stem, &failed),
+                        post_quantum: None,
+                    }),
+                    Err(e) => {
+                        warn!(
+                            "SNI resolver: primary {} not loaded{} — {}",
+                            cert_path.display(),
+                            if serving(stem).is_some() {
+                                ", the certificate in service stays"
+                            } else {
+                                ""
+                            },
+                            e
+                        );
+                        serving(stem)
+                    }
+                };
+                if let Some(certs) = loaded {
+                    let leaf = certs
+                        .primary
+                        .cert
+                        .first()
+                        .map(|c| c.as_ref().to_vec())
+                        .unwrap_or_default();
+                    if !certificate_ip_addresses(&leaf).is_empty() {
+                        naming_addresses.push(stem.clone());
+                    }
+                    for name in certificate_dns_names(&leaf) {
+                        new_certs.entry(name).or_insert_with(|| certs.clone());
+                    }
+                    new_certs.insert(stem.clone(), certs);
+                }
+            }
         }
 
         let by_address = address_domain(naming_addresses);
@@ -2661,6 +2747,99 @@ mod server_policy_tests {
         Ok(client.peer_certificates().unwrap()[0].clone().into_owned())
     }
 
+    /// A handshake naming `name`, and the certificate the client received
+    fn handshake_named(
+        resolver: super::MultiDomainCertResolver,
+        ders: &[rustls::pki_types::CertificateDer<'static>],
+        name: &str,
+    ) -> anyhow::Result<rustls::pki_types::CertificateDer<'static>> {
+        let server = super::TlsProvider::create_rustls_config_with_resolver(
+            &tls("1.3"),
+            &PqcConfig::default(),
+            true,
+            ClientAuth::None,
+            Arc::new(resolver),
+            &[b"h3".to_vec()],
+        )
+        .unwrap();
+        let mut roots = RootCertStore::empty();
+        for der in ders {
+            roots.add(der.clone()).unwrap();
+        }
+        let client = ClientConfig::builder_with_provider(Arc::new(rustls_post_quantum::provider()))
+            .with_protocol_versions(TLS13)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client = ClientConnection::new(
+            Arc::new(client),
+            ServerName::try_from(name.to_string()).unwrap(),
+        )
+        .unwrap();
+        let mut server = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+        pump_handshake(&mut client, &mut server)?;
+        Ok(client.peer_certificates().unwrap()[0].clone().into_owned())
+    }
+
+    /// A primary named as the configuration's default is (`cert.pem` and
+    /// `key.pem`, not `{domain}.crt`) is served on every transport under
+    /// every name it carries; a domain the directory holds keeps its own
+    #[test]
+    fn a_primary_named_anything_is_served_under_its_names() {
+        let (dir, mut ders) = certs_dir(&[("other.example", &["other.example"])]);
+        let primary = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_string(),
+            "*.example.test".to_string(),
+        ])
+        .unwrap();
+        std::fs::write(dir.path().join("cert.pem"), primary.cert.pem()).unwrap();
+        std::fs::write(
+            dir.path().join("key.pem"),
+            primary.signing_key.serialize_pem(),
+        )
+        .unwrap();
+        ders.push(rustls::pki_types::CertificateDer::from(
+            primary.cert.der().to_vec(),
+        ));
+        let resolver = || {
+            super::MultiDomainCertResolver::for_primary(
+                &dir.path().join("cert.pem"),
+                &dir.path().join("key.pem"),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            handshake_named(resolver(), &ders, "localhost").unwrap(),
+            ders[1]
+        );
+        assert_eq!(
+            handshake_named(resolver(), &ders, "a.example.test").unwrap(),
+            ders[1]
+        );
+        assert_eq!(
+            handshake_named(resolver(), &ders, "other.example").unwrap(),
+            ders[0]
+        );
+        assert!(handshake_named(resolver(), &ders, "unknown.example").is_err());
+        // Without a server name, the primary
+        assert_eq!(
+            handshake_without_server_name(
+                resolver(),
+                &ders,
+                ServerName::try_from("localhost").unwrap()
+            )
+            .unwrap(),
+            ders[1]
+        );
+        // The directory alone, as before, has no certificate for it
+        assert!(handshake_named(
+            super::MultiDomainCertResolver::new(dir.path()).unwrap(),
+            &ders,
+            "localhost"
+        )
+        .is_err());
+    }
+
     /// A client connecting by address sends no server name and verifies the
     /// certificate against the address (a DNS over HTTPS client given a name
     /// server's IP). It gets the certificate naming the address, though the
@@ -2671,15 +2850,18 @@ mod server_policy_tests {
             ("primary.example", &["primary.example"]),
             ("ns.example", &["ns.example", "127.0.0.1", "::1"]),
         ]);
-        let resolver =
-            super::MultiDomainCertResolver::for_primary(&dir.path().join("primary.example.crt"))
-                .unwrap();
+        let resolver = super::MultiDomainCertResolver::for_primary(
+            &dir.path().join("primary.example.crt"),
+            &dir.path().join("primary.example.key"),
+        )
+        .unwrap();
         for address in [
             std::net::IpAddr::from([127, 0, 0, 1]),
             std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
         ] {
             let resolver = super::MultiDomainCertResolver::for_primary(
                 &dir.path().join("primary.example.crt"),
+                &dir.path().join("primary.example.key"),
             )
             .unwrap();
             let got = handshake_without_server_name(resolver, &ders, ServerName::from(address))
@@ -2715,9 +2897,11 @@ mod server_policy_tests {
             ("primary.example", &["primary.example"]),
             ("other.example", &["other.example"]),
         ]);
-        let primary =
-            super::MultiDomainCertResolver::for_primary(&dir.path().join("primary.example.crt"))
-                .unwrap();
+        let primary = super::MultiDomainCertResolver::for_primary(
+            &dir.path().join("primary.example.crt"),
+            &dir.path().join("primary.example.key"),
+        )
+        .unwrap();
         let primary_name = ServerName::try_from("primary.example").unwrap();
         assert_eq!(
             handshake_without_server_name(primary, &ders, primary_name.clone()).unwrap(),
@@ -3487,7 +3671,10 @@ impl TlsProvider {
             .cert_path
             .parent()
             .unwrap_or_else(|| Path::new("/etc/pqcrypta/certs"));
-        let resolver = Arc::new(MultiDomainCertResolver::for_primary(&tls_config.cert_path)?);
+        let resolver = Arc::new(MultiDomainCertResolver::for_primary(
+            &tls_config.cert_path,
+            &tls_config.key_path,
+        )?);
 
         // Create initial QUIC server config using the resolver
         let rustls_config = Self::create_rustls_config_with_resolver(

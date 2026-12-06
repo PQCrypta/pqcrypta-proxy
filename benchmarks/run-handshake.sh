@@ -21,6 +21,7 @@
 # read off a connection with openssl s_client before each group is measured,
 # and the run refuses to continue if it is not the group asked for.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib
@@ -47,7 +48,7 @@ start() {
     setsid taskset -c "$BENCH_PROXY_CPUS" haproxy -f "$HAPROXY_CFG" -db \
       </dev/null >>"$OUT/haproxy.log" 2>&1 9>&- &
     local w=0
-    until ss -lntupH | grep -q ":18443"; do
+    until grep -q ":18443" < <(ss -lntupH); do
       w=$((w+1)); [ $w -gt 20 ] && { echo "FATAL: haproxy never bound" >&2; exit 1; }; sleep 1
     done
   else
@@ -73,7 +74,7 @@ for g in "${KX[@]}"; do
       p=$(port "$arm")
       start "$arm"
       grp=$(negotiated "$p" "$g")
-      if [ -z "$grp" ] || ! printf '%s' "$grp" | grep -qi "$(printf '%s' "$g" | sed 's/^secp384r1$/secp384r1/')"; then
+      if [ -z "$grp" ] || ! grep -qiF -- "$g" <<< "$grp"; then
         echo "FATAL: $arm negotiated '${grp:-nothing}' when offered only $g" >&2; exit 1
       fi
       raw="$OUT/raw-hs/${TAG}${arm}_${g}_r${rep}.txt"

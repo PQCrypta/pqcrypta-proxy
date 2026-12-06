@@ -20,7 +20,7 @@ set -uo pipefail
 
 # Shared guards — see benchlib.sh. Each exists because its absence produced a
 # confident wrong number that was believed for a while.
-# shellcheck source=/root/bench/benchlib.sh
+# shellcheck source=benchlib.sh
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib
@@ -39,7 +39,7 @@ REPS=${REPS:-3}
 stop_bench_proxies() {
   pkill -f "haproxy -f /root/bench/conf/haproxy" 2>/dev/null
   for p in $(ss -lntupH 2>/dev/null | grep -E ":1844[3-5]" | grep -oP 'pid=\K[0-9]+' | sort -u); do
-    tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qE "pqc-bench|bench/conf/haproxy" && kill "$p" 2>/dev/null
+    grep -qE "pqc-bench|bench/conf/haproxy" < <(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) && kill "$p" 2>/dev/null
   done
   sleep 2
 }

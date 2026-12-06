@@ -780,7 +780,12 @@ ML-inspired anomaly detection that learns normal traffic patterns.
 | `error_rate_threshold` | f64 | `0.7` | Error rate threshold (70%) to trigger suspicious |
 | `error_window_secs` | u64 | `60` | Error tracking sliding window (1 minute) |
 | `blocklist_dir` | path | `"/var/lib/pqcrypta-proxy/blocklists"` | Where a database sync writes `blocked_ips.json` (a JSON array of `{"ip", "expires_at"}`, an address or a CIDR, `expires_at` RFC 3339 or null); read every minute |
+| `crawler_published_ranges` | bool | `true` | Verify crawlers against the address ranges their operators publish (Google, Bing, DuckDuckGo, Apple, OpenAI, Perplexity, Common Crawl, Ahrefs), fetched every six hours; off, by reverse DNS alone, which cannot verify DuckDuckBot |
+| `crawler_ranges_cache` | path | `"/var/lib/pqcrypta-proxy/state/crawler-ranges.json"` | Where the published ranges are cached between refreshes and restarts, in a directory the proxy's account writes; `scripts/detect_bots_from_logs.sh` reads the default path |
 | `blocklist_files` | array[path] | `[]` | Further lists in the same format, read with `blocked_ips.json`: another source's, such as a fleet's shared bans. The proxy holds their union; an entry first named this round takes its list's expiry, one named by two lists the later; a ban no list names any more is released; a list that exists but does not read or parse releases nothing that round; a missing list names nothing |
+| `trust_loopback` | bool | `true` | A client on loopback (127.0.0.0/8, `::1`) is trusted: outside the WAF, the rate limits, the blocklists and the per-address connection limit, as the host's own health checks and tools need. `false` holds it to every rule a client from outside meets, for a host where processes that are not the operator's can reach loopback. Reloadable |
+| `trusted_internal_cidrs` | array[CIDR] | `[]` | Further ranges trusted as loopback is. Private ranges (RFC 1918, ULA) are trusted only when listed. Deprecated in favour of client certificates (`tls.require_client_cert`): a warning at startup names it while it is set |
+| `zero_trust_mode` | bool | `false` | Refuse a configuration that trusts anything by address or reaches a backend in plaintext: every backend and pool server `tls_mode = "reencrypt"` or `"passthrough"`, `trusted_internal_cidrs` empty, `trust_loopback = false`, `tls.require_client_cert = true`, and an admin API that needs `admin.hmac_secret` or `admin.require_mtls`. Checked at startup and on every reload |
 | `pentest_bypass_ips` | array[string] | `[]` | Authorised test sources: inspected by the WAF but never rate-limited or auto-banned. An entry is an address or a host name standing for the addresses it resolves to |
 | `host_resolver` | socket address? | `null` | A validating resolver, reached over TCP, for the host names in `pentest_bypass_ips`. Only an answer it authenticates (AD bit) counts, refreshed every minute; without one, a name matches nothing |
 
@@ -798,6 +803,15 @@ A page load (a navigation, or a GET that accepts HTML) from an address a heurist
 | `max_number` | u64 | `100000` | The challenge's range; a browser computes on average half this many SHA-256 digests |
 | `pass_ttl_secs` | u64 | `3600` | How long a pass lets its browser through |
 | `secret` | string? | `null` | The key challenges and passes are signed with, shared by nodes that honour each other's passes (at least 32 characters). Unset: the process's own, so passes lapse on restart |
+| `translations` | table | `{}` | The interstitial in other languages, one table per BCP 47 language tag; each message it leaves out is English's. The browser's `Accept-Language` chooses by weight and order (a region takes its language, a language its region's), English when it asks for none of them; the page carries the language in `lang` and `dir`, and the response `Vary: Accept-Language`. Keys: `dir` (`ltr` or `rtl`), `title`, `explanation`, `working`, `progress` (`{percent}`), `done` (`{seconds}`), `no_script`, `could_not_start`, `did_not_finish`, `could_not_run`; each at most 1000 bytes. Ready translations, and the English template, are in [challenge-translations/](challenge-translations/) |
+
+```toml
+[security.challenge.translations.de]
+title = "Ihr Browser wird geprüft"
+explanation = "Der Datenverkehr aus Ihrem Netz wirkte automatisiert, daher bittet diese Seite Ihren Browser um etwa eine Sekunde Rechenarbeit, bevor es weitergeht. Nichts wird installiert oder gespeichert."
+progress = "Wird geprüft… {percent} %"
+done = "Fertig nach {seconds} s. Weiter…"
+```
 
 ---
 
@@ -1126,7 +1140,7 @@ Route configuration for request matching and forwarding.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `add_headers` | map[string, string] | `{}` | Headers to add to backend request |
-| `remove_headers` | array[string] | `[]` | Headers to strip before sending to backend |
+| `remove_headers` | array[string] | `[]` | Backend response headers not forwarded to the client, on every transport, a cached or streamed response included (the response, not the backend request) |
 | `headers_override` | map[string, string] | `{}` | Override global security headers for this route |
 | `forward_client_identity` | bool | `false` | Forward client identity header |
 | `client_identity_header` | string? | `null` | Client identity header name |
@@ -1144,8 +1158,8 @@ Route configuration for request matching and forwarding.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `redirect` | string? | `null` | Redirect URL (for SEO redirects) |
-| `redirect_permanent` | bool | `false` | Use 301 (permanent) vs 302 (temporary) |
+| `redirect` | string? | `null` | Where the route redirects (for SEO redirects): a path on this host, starting with `/`; an absolute URL is refused at load, so a route cannot become an open redirect |
+| `redirect_permanent` | bool | `false` | 308 Permanent Redirect when true, 307 Temporary Redirect otherwise, on every transport; both keep the request's method and body |
 
 ### Special Modes
 

@@ -9,6 +9,7 @@
 # like-for-like arm, at 10 s / 2 s and at 60 s / 15 s. A short window that
 # flatters one proxy more than the other is a comparison of warm-up behaviour.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib
@@ -24,7 +25,7 @@ start() {
   bench_stop_proxies
   if [ "$1" = haproxy ]; then
     setsid taskset -c "$BENCH_PROXY_CPUS" haproxy -f /root/bench/conf/haproxy.cfg -db </dev/null >/dev/null 2>&1 9>&- &
-    local w=0; until ss -lntupH | grep -q ":18443"; do w=$((w+1)); [ $w -gt 20 ] && exit 1; sleep 1; done
+    local w=0; until grep -q ":18443" < <(ss -lntupH); do w=$((w+1)); [ $w -gt 20 ] && exit 1; sleep 1; done
   else
     bench_spawn_proxy "$BIN" /root/bench/conf/pqc-bench-lean.toml
   fi

@@ -601,6 +601,36 @@ impl<B> Origin<B> {
     }
 }
 
+/// A 101 Switching Protocols the request never asked for, as a failed
+/// exchange.
+///
+/// Every request this client sends goes without `Upgrade` and `Connection`
+/// (they are hop-by-hop: `copy_forwardable_headers`), and a server sends 101
+/// only to a request that asked to upgrade (RFC 9110 section 15.2.2). A
+/// backend that sends one anyway has left HTTP on that connection: relayed, a
+/// 101 tells an HTTP/1.1 client its connection now speaks something else
+/// while the proxy goes on reading it as HTTP, and HTTP/2 and HTTP/3 have no
+/// 101 at all. The exchange fails as one the backend broke (a 502), and its
+/// connection, which carries HTTP no longer, is closed rather than pooled.
+/// WebSockets are tunnelled on their own connections (`crate::ws_tunnel`).
+fn refuse_unasked_switch<B>(
+    backend: &BackendConfig,
+    resp: http::Response<BackendBody>,
+    lease: Lease<B>,
+) -> Result<(http::Response<BackendBody>, Lease<B>), Failed<B>> {
+    if resp.status() != http::StatusCode::SWITCHING_PROTOCOLS {
+        return Ok((resp, lease));
+    }
+    drop((resp, lease));
+    Err(Failed {
+        error: anyhow::anyhow!(
+            "backend {} switched protocols on a request that asked for no upgrade",
+            backend.name
+        ),
+        unsent: None,
+    })
+}
+
 impl<B> BackendClient<B>
 where
     B: Body + Replay + Send + Unpin + 'static,
@@ -731,7 +761,10 @@ where
         req: http::Request<B>,
     ) -> Result<(http::Response<BackendBody>, Lease<B>), Failed<B>> {
         let started = Instant::now();
-        let outcome = self.exchange(backend, req).await;
+        let outcome = self
+            .exchange(backend, req)
+            .await
+            .and_then(|(resp, lease)| refuse_unasked_switch(backend, resp, lease));
         if let Some(metrics) = METRICS.get() {
             match &outcome {
                 Ok(_) => metrics
@@ -1701,6 +1734,25 @@ mod tests {
             assert_eq!(got, b"ok");
         }
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    /// A backend that answers 101 to a request that asked for no upgrade has
+    /// failed the exchange, and its connection, no longer HTTP, is not used
+    /// again
+    #[tokio::test]
+    async fn a_switch_nobody_asked_for_fails_and_closes_the_connection() {
+        let (addr, accepted) = server_with(
+            usize::MAX,
+            b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n",
+        )
+        .await;
+        let client = BackendClient::new(Duration::from_secs(60), 8, Duration::from_secs(5));
+        let b = backend(&addr);
+        for _ in 0..2 {
+            let error = client.send(&b, get()).await.unwrap_err().to_string();
+            assert!(error.contains("switched protocols"), "{error}");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "a connection each");
     }
 
     /// The case hyper's server produces for an empty response: the body is

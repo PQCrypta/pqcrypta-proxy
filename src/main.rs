@@ -1808,6 +1808,7 @@ async fn run() -> anyhow::Result<()> {
             &probe_sni,
             Arc::new(pqcrypta_proxy::tls::build_pqc_provider()),
             config.tls.min_version == "1.3",
+            &config.server.proxy_protocol_trusted,
         );
         // Enforcement controls. These run the real rules against RFC 5737 TEST-NET
         // sources rather than over a socket: no exemption mechanism is introduced, so
@@ -1828,6 +1829,7 @@ async fn run() -> anyhow::Result<()> {
             &probe_sni,
             Arc::new(pqcrypta_proxy::tls::build_pqc_provider()),
             config.tls.min_version == "1.3",
+            &config.server.proxy_protocol_trusted,
         );
 
         startup_verify::render_banner(&[

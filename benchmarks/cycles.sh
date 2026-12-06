@@ -10,6 +10,7 @@
 #   cycles & instructions flat, IPC down     -> cache/memory contention
 set -uo pipefail
 while fuser /run/lock/pqc-bench.lock >/dev/null 2>&1; do sleep 30; done
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib

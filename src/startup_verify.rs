@@ -770,6 +770,7 @@ pub fn probe_bound_listener(
     sni: &str,
     provider: Arc<CryptoProvider>,
     tls13_only: bool,
+    proxy_trusted: &[ipnet::IpNet],
 ) -> VerifiedRuntime {
     let offered_groups = provider
         .kx_groups
@@ -777,7 +778,7 @@ pub fn probe_bound_listener(
         .map(|g| format!("{:?}", g.name()))
         .collect::<Vec<_>>();
 
-    match connect_and_read_params(addr, sni, provider, tls13_only) {
+    match connect_and_read_params(addr, sni, provider, tls13_only, proxy_trusted) {
         Ok((group, version, suite)) => VerifiedRuntime {
             is_post_quantum: is_post_quantum(&group),
             kx_group: Some(group),
@@ -798,11 +799,19 @@ pub fn probe_bound_listener(
 /// `sni`, its TLS not begun: retried while the listener comes up. A wildcard
 /// route host (`*.example.com`) is probed as one name it covers, which a
 /// client can ask for, where the wildcard itself is no server name at all.
+///
+/// Where the probe's own address is one the listener reads a PROXY header
+/// from (`server.proxy_protocol_trusted`), the connection opens with a PROXY
+/// v2 LOCAL header, the form a load balancer's own health check takes: the
+/// listener refuses a connection from a trusted address that brings no
+/// header, and LOCAL names no client, so the probe is the listener's peer as
+/// it is.
 fn probe_client(
     addr: std::net::SocketAddr,
     sni: &str,
     provider: Arc<CryptoProvider>,
     tls13_only: bool,
+    proxy_trusted: &[ipnet::IpNet],
 ) -> Result<(ClientConnection, std::net::TcpStream)> {
     use std::net::TcpStream;
     use std::time::Duration;
@@ -855,6 +864,13 @@ fn probe_client(
     };
     sock.set_read_timeout(Some(timeout))?;
     sock.set_write_timeout(Some(timeout))?;
+    let from = sock.local_addr()?.ip();
+    if proxy_trusted.iter().any(|net| net.contains(&from)) {
+        use std::io::Write as _;
+        (&sock)
+            .write_all(&crate::http_listener::proxy_protocol::V2_LOCAL)
+            .context("probe: the PROXY header")?;
+    }
     Ok((conn, sock))
 }
 
@@ -863,10 +879,11 @@ fn connect_and_read_params(
     sni: &str,
     provider: Arc<CryptoProvider>,
     tls13_only: bool,
+    proxy_trusted: &[ipnet::IpNet],
 ) -> Result<(String, String, String)> {
     use std::io::Write;
 
-    let (mut conn, mut sock) = probe_client(addr, sni, provider, tls13_only)?;
+    let (mut conn, mut sock) = probe_client(addr, sni, provider, tls13_only, proxy_trusted)?;
     while conn.is_handshaking() {
         if conn.wants_write() {
             conn.write_tls(&mut sock).context("probe: write")?;
@@ -1342,6 +1359,7 @@ pub fn probe_mtls(
     sni: &str,
     provider: Arc<CryptoProvider>,
     tls13_only: bool,
+    proxy_trusted: &[ipnet::IpNet],
 ) -> ProbeOutcome {
     if !require_client_cert {
         return ProbeOutcome::NotConfigured;
@@ -1351,7 +1369,7 @@ pub fn probe_mtls(
     // empty Certificate), which in TLS 1.3 follows the end of the client's
     // handshake. A probe that cannot reach or name the listener is
     // inconclusive.
-    let (mut conn, mut sock) = match probe_client(addr, sni, provider, tls13_only) {
+    let (mut conn, mut sock) = match probe_client(addr, sni, provider, tls13_only, proxy_trusted) {
         Ok(pair) => pair,
         Err(e) => {
             return ProbeOutcome::Inconclusive(format!(
@@ -1576,12 +1594,12 @@ mod mtls_probe_tests {
     #[test]
     fn the_mtls_probe_reads_the_listeners_verdict() {
         let provider = || Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let enforced = probe_mtls(true, listener(true), "localhost", provider(), true);
+        let enforced = probe_mtls(true, listener(true), "localhost", provider(), true, &[]);
         assert!(
             matches!(enforced, ProbeOutcome::Enforced(_)),
             "{enforced:?}"
         );
-        let open = probe_mtls(true, listener(false), "localhost", provider(), true);
+        let open = probe_mtls(true, listener(false), "localhost", provider(), true, &[]);
         assert!(matches!(open, ProbeOutcome::NotEnforced(_)), "{open:?}");
         let gone = {
             let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1589,7 +1607,7 @@ mod mtls_probe_tests {
             drop(free);
             addr
         };
-        let unreachable = probe_mtls(true, gone, "localhost", provider(), true);
+        let unreachable = probe_mtls(true, gone, "localhost", provider(), true, &[]);
         assert!(
             matches!(unreachable, ProbeOutcome::Inconclusive(_)),
             "{unreachable:?}"

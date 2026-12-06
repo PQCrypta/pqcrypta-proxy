@@ -21,17 +21,30 @@ pub(super) const PROXY_V2_SIGNATURE: [u8; 12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
 ];
 
+/// A whole PROXY v2 header with the LOCAL command: a connection the sender
+/// made for itself (a health check), relaying no client, so the receiver
+/// takes the connection's own endpoints
+pub(crate) const V2_LOCAL: [u8; 16] = {
+    let mut header = [0u8; 16];
+    let mut i = 0;
+    while i < 12 {
+        header[i] = PROXY_V2_SIGNATURE[i];
+        i += 1;
+    }
+    header[12] = proxy_v2::VERSION_LOCAL;
+    header[13] = proxy_v2::AF_UNSPEC;
+    header
+};
+
 /// PROXY protocol v2 version and command byte
 pub(super) mod proxy_v2 {
     /// Version 2, PROXY command (connection was proxied)
     pub(super) const VERSION_PROXY: u8 = 0x21;
 
     /// Version 2, LOCAL command (connection was not proxied, health check etc.)
-    #[cfg(test)]
     pub(super) const VERSION_LOCAL: u8 = 0x20;
 
     /// Address family and protocol
-    #[cfg(test)]
     pub(super) const AF_UNSPEC: u8 = 0x00; // Unspecified (used with LOCAL command)
     pub(super) const AF_INET_STREAM: u8 = 0x11; // IPv4 + TCP
     pub(super) const AF_INET6_STREAM: u8 = 0x21; // IPv6 + TCP
@@ -443,6 +456,7 @@ mod tests {
         let mut local = PROXY_V2_SIGNATURE.to_vec();
         local.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]);
         assert_eq!(parse(&local).await.0.unwrap().source, None);
+        assert_eq!(local, V2_LOCAL, "the header the startup probe sends");
     }
 
     #[tokio::test]

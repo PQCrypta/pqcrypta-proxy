@@ -80,10 +80,11 @@ const MAX_UA_PER_FINGERPRINT: usize = 3;
 /// Longest User-Agent stored. Anything longer is truncated rather than dropped.
 const MAX_UA_LEN: usize = 180;
 
-/// Check if an IP is within the unconditionally trusted loopback range.
+/// Check if an IP is within the loopback range, trusted unless
+/// `security.trust_loopback` is false.
 ///
-/// SEC-A05: Only loopback addresses (127.0.0.0/8 and ::1) are unconditionally
-/// trusted.  RFC1918 private ranges are NOT implicitly trusted because an attacker
+/// SEC-A05: Only loopback addresses (127.0.0.0/8 and ::1) are trusted
+/// without being listed.  RFC1918 private ranges are NOT implicitly trusted because an attacker
 /// with LAN access could spoof any private-range address and bypass rate limiting
 /// and IP blocking.  Operators who need to trust specific RFC1918 ranges (e.g. a
 /// known internal load-balancer) must enumerate those CIDRs explicitly in the
@@ -1061,6 +1062,7 @@ impl SecurityState {
             corpus: Arc::new(crate::fingerprint_corpus::Corpus::default()),
             crawler_verifier: Arc::new(arc_swap::ArcSwap::from_pointee(build_crawler_verifier(
                 config.security.crawler_published_ranges,
+                &config.security.crawler_ranges_cache,
             ))),
             circuit_breakers: Arc::new(DashMap::new()),
             config: security_config,
@@ -1158,11 +1160,6 @@ impl SecurityState {
         }
     }
 
-    /// Check whether an IP should bypass security checks.
-    ///
-    /// SEC-A05: Unconditionally trusts loopback only.  RFC1918 private ranges are
-    /// NOT implicitly trusted — they must be listed in `security.trusted_internal_cidrs`
-    /// to receive bypass treatment, making the trust decision explicit and auditable.
     /// Whether `ip` is outside the per-address connection limit: a trusted
     /// address, or one of `pentest_bypass_ips` (the operator's own hosts,
     /// which probe and test in bursts).
@@ -1171,11 +1168,18 @@ impl SecurityState {
             || crate::config::ip_list_contains(&self.config.read().pentest_bypass_ips, ip)
     }
 
+    /// Whether `ip` bypasses the security checks: loopback, unless
+    /// `security.trust_loopback` is false, and the ranges listed in
+    /// `security.trusted_internal_cidrs`.
+    ///
+    /// SEC-A05: RFC1918 private ranges are NOT implicitly trusted — they must
+    /// be listed to receive bypass treatment, making the trust decision
+    /// explicit and auditable.
     pub fn is_trusted(&self, ip: &IpAddr) -> bool {
-        if is_trusted_ip(ip) {
+        let config = self.config.read();
+        if config.trust_loopback && is_trusted_ip(ip) {
             return true;
         }
-        let config = self.config.read();
         // DEPRECATED: trusted_internal_cidrs is deprecated in favour of mTLS
         // client certificate verification (tls.require_client_cert = true).
         // A startup warning is emitted in main.rs when any CIDRs are configured.
@@ -1329,9 +1333,12 @@ impl SecurityState {
         }
         *loaded = now;
         drop(loaded);
-        if previous.security.crawler_published_ranges != config.security.crawler_published_ranges {
+        if previous.security.crawler_published_ranges != config.security.crawler_published_ranges
+            || previous.security.crawler_ranges_cache != config.security.crawler_ranges_cache
+        {
             self.crawler_verifier.store(Arc::new(build_crawler_verifier(
                 config.security.crawler_published_ranges,
+                &config.security.crawler_ranges_cache,
             )));
         }
     }
@@ -2368,7 +2375,15 @@ impl SecurityState {
             return None;
         }
         let issued = self.challenger.issue(&config, view.ip, now);
-        Some(ChallengeVerdict::Ask(crate::challenge::page(&issued)))
+        let language = view
+            .headers
+            .get(http::header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok());
+        let translation = crate::challenge::negotiate(language, &config.translations);
+        Some(ChallengeVerdict::Ask(crate::challenge::page(
+            &issued,
+            translation,
+        )))
     }
 
     /// Every rule of [`Self::evaluate`] but the WAF: `Err` with the decision
@@ -3839,6 +3854,8 @@ pub fn decision_rendering(
                 ),
                 ("x-robots-tag", "noindex".to_string()),
                 ("referrer-policy", "same-origin".to_string()),
+                // Its language is the browser's Accept-Language's choice
+                ("vary", "accept-language".to_string()),
             ],
             body: page.clone(),
         }),
@@ -4379,13 +4396,11 @@ fn compile_path_set(key: &str, paths: &[String]) -> regex::RegexSet {
     })
 }
 
-/// The crawler verifier: published ranges when switched on. Unit tests never
-/// fetch the feeds nor read the live cache.
-fn build_crawler_verifier(published_ranges: bool) -> CrawlerVerifier {
+/// The crawler verifier: published ranges, cached at `cache`, when switched
+/// on. Unit tests never fetch the feeds nor read the live cache.
+fn build_crawler_verifier(published_ranges: bool, cache: &std::path::Path) -> CrawlerVerifier {
     if published_ranges && !cfg!(test) {
-        CrawlerVerifier::with_published_ranges(std::path::Path::new(
-            crate::crawler_verify::RANGES_CACHE,
-        ))
+        CrawlerVerifier::with_published_ranges(cache)
     } else {
         CrawlerVerifier::new()
     }
@@ -5667,6 +5682,27 @@ mod tests {
             !is_trusted_ip(&private2),
             "RFC1918 must NOT be unconditionally trusted (SEC-A05)"
         );
+    }
+
+    /// Loopback is trusted as `security.trust_loopback` says, a reload
+    /// included, and a listed range is trusted either way
+    #[tokio::test]
+    async fn loopback_is_trusted_as_the_configuration_says() {
+        let mut config = ProxyConfig::default();
+        config.security.geoip_db_path = None;
+        config.security.geoip_asn_db_path = None;
+        config.security.trusted_internal_cidrs = vec!["10.1.0.0/16".parse().unwrap()];
+        let security = SecurityState::new(&config);
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let loopback6: IpAddr = "::1".parse().unwrap();
+        let listed: IpAddr = "10.1.2.3".parse().unwrap();
+        assert!(security.is_trusted(&loopback) && security.is_trusted(&loopback6));
+        assert!(security.is_limit_exempt(&loopback));
+        config.security.trust_loopback = false;
+        security.apply_reloaded_config(&config);
+        assert!(!security.is_trusted(&loopback) && !security.is_trusted(&loopback6));
+        assert!(!security.is_limit_exempt(&loopback));
+        assert!(security.is_trusted(&listed), "a listed range stays trusted");
     }
 }
 

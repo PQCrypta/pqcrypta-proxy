@@ -414,10 +414,12 @@
       "enabled": false,
       "max_number": 100000,
       "pass_ttl_secs": 3600,
-      "secret": null
+      "secret": null,
+      "translations": {}
     },
     "connection_timeout_secs": 30,
     "crawler_published_ranges": true,
+    "crawler_ranges_cache": "/var/lib/pqcrypta-proxy/state/crawler-ranges.json",
     "dos_protection": true,
     "error_4xx_threshold": 100,
     "error_pages_path_prefix": "",
@@ -438,6 +440,7 @@
     "refusal_cors_origins": [],
     "tor_exit_list_url": "https://check.torproject.org/torbulkexitlist",
     "tor_exit_refresh_secs": 3600,
+    "trust_loopback": true,
     "trusted_internal_cidrs": [],
     "validation": {
       "allowed_methods": [],

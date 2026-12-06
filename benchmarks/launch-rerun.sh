@@ -11,7 +11,7 @@
 # it finishes, into out/publish-$STAMP/<run>/, and out/publish-$STAMP.done
 # lists what finished.
 set -uo pipefail
-cd /root/bench
+cd /root/bench || exit 1
 export NOW_BIN=/root/bench/pqc-fa8556d2
 COMMIT=6d75ab9
 STAMP=$(date +%Y%m%d_%H%M%S)
@@ -39,20 +39,20 @@ publish() { echo "$1 $(date -Is)" >> "$PUB.done"; }
 
 if matrix cmp4 "haproxy lean-now pqc-full" 6 ceiling; then
   BINARY=$NOW_BIN FULL_ARM=pqc-full FULL_CONFIG=pqc-bench-full.toml \
-    python3 export-bench.py out/cmp4-$STAMP cmp4- "$PUB/cmp4-$STAMP" lean-now $COMMIT >/dev/null && publish cmp4-$STAMP
+    python3 export-bench.py "out/cmp4-$STAMP" cmp4- "$PUB/cmp4-$STAMP" lean-now "$COMMIT" >/dev/null && publish "cmp4-$STAMP"
 fi
 if matrix feat3 "plumb feat" 4; then
   BINARY=$NOW_BIN BASE=plumb CONFS=pqc-bench.toml,pqc-bench-features.toml,nginx.conf \
-    python3 export-bench.py out/feat3-$STAMP feat3- "$PUB/feat3-$STAMP" feat $COMMIT >/dev/null && publish feat3-$STAMP
+    python3 export-bench.py "out/feat3-$STAMP" feat3- "$PUB/feat3-$STAMP" feat "$COMMIT" >/dev/null && publish "feat3-$STAMP"
 fi
 if matrix sec3 "sec-off sec-on" 4; then
   BINARY=$NOW_BIN BASE=sec-off CONFS=pqc-sec-off.toml,pqc-sec-on.toml,nginx.conf \
-    python3 export-bench.py out/sec3-$STAMP sec3- "$PUB/sec3-$STAMP" sec-on $COMMIT >/dev/null && publish sec3-$STAMP
+    python3 export-bench.py "out/sec3-$STAMP" sec3- "$PUB/sec3-$STAMP" sec-on "$COMMIT" >/dev/null && publish "sec3-$STAMP"
 fi
-BIN=$NOW_BIN OUT=/root/bench/out/nd-ab-$STAMP.csv ./nd-ab.sh > /root/bench/out/nd-ab-$STAMP.log 2>&1
+BIN=$NOW_BIN OUT="/root/bench/out/nd-ab-$STAMP.csv" ./nd-ab.sh > "/root/bench/out/nd-ab-$STAMP.log" 2>&1
 BIN=$NOW_BIN OUT=/root/bench/out/nd-h1-dist-$STAMP.txt ./nd-h1-dist.sh >/dev/null 2>&1
-if grep -q "^########## done" /root/bench/out/nd-ab-$STAMP.log; then
+if grep -q "^########## done" "/root/bench/out/nd-ab-$STAMP.log"; then
   BINARY=$NOW_BIN DIST=/root/bench/out/nd-h1-dist-$STAMP.txt \
-    python3 export-study.py nagle out/nd-ab-$STAMP.csv "$PUB/nagle-$STAMP" $COMMIT >/dev/null && publish nagle-$STAMP
+    python3 export-study.py nagle "out/nd-ab-$STAMP.csv" "$PUB/nagle-$STAMP" "$COMMIT" >/dev/null && publish "nagle-$STAMP"
 fi
 echo "all $(date -Is)" >> "$PUB.done"

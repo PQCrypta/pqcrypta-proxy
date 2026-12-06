@@ -18,6 +18,7 @@
 # header delta is measured too and the result is an UPPER BOUND on what removing
 # the layering alone would buy.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib
