@@ -1895,8 +1895,9 @@ async fn the_conformance_suite_measures_a_client() {
             "0",
             "--jobs",
             "8",
+            "--ca",
+            cert.to_str().unwrap(),
         ])
-        .env("SSL_CERT_FILE", &cert)
         .env("E2E_CONFORMANCE_CA", &cert)
         .env(
             "E2E_CONFORMANCE_TRACE",

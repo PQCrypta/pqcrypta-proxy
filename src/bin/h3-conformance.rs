@@ -22,7 +22,7 @@
 //! h3-conformance                                        # drive curl
 //! h3-conformance --client 'my-client --url {url}'       # drive your own
 //! h3-conformance --json                                 # raw report, for tooling
-//! h3-conformance --host localhost:8443 --jobs 8         # a suite of your own
+//! h3-conformance --host localhost:8443 --ca ca.pem --jobs 8   # a suite of your own
 //! ```
 //!
 //! # Exit status
@@ -93,6 +93,13 @@ struct Args {
     /// listener never lets an inconclusive attempt overwrite a conclusive one.
     #[arg(long, default_value_t = 1)]
     retries: u32,
+
+    /// PEM certificates to trust for the suite's pages besides the system's:
+    /// for a suite served with a certificate from a private CA, or one that
+    /// signs its own. The client under test is given none of this; it trusts
+    /// what it trusts.
+    #[arg(long, env = "H3_CONFORMANCE_CA")]
+    ca: Option<std::path::PathBuf>,
 
     /// Tests to drive at once. Each test has a port of its own, so runs at
     /// once do not meet; a client that carries state from one run to the next
@@ -320,12 +327,36 @@ async fn main() {
     std::process::exit(run(&args).await);
 }
 
+/// The certificates `--ca` names, read once for every client this builds
+fn extra_roots(args: &Args) -> anyhow::Result<Vec<reqwest::Certificate>> {
+    let Some(path) = &args.ca else {
+        return Ok(Vec::new());
+    };
+    let pem =
+        std::fs::read(path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+    let roots = reqwest::Certificate::from_pem_bundle(&pem)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    anyhow::ensure!(!roots.is_empty(), "{} holds no certificate", path.display());
+    Ok(roots)
+}
+
+/// A client for the suite's pages: the system's roots and `roots` beside them
+fn suite_client(roots: &[reqwest::Certificate]) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .tls_certs_merge(roots.iter().cloned())
+}
+
 async fn run(args: &Args) -> i32 {
     let base = format!("https://{}", args.host);
-    let http = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-    {
+    let roots = match extra_roots(args) {
+        Ok(roots) => roots,
+        Err(e) => {
+            eprintln!("could not read --ca: {e}");
+            return exit::UNREACHABLE;
+        }
+    };
+    let http = match suite_client(&roots).build() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("could not build an HTTP client: {e}");
@@ -343,7 +374,7 @@ async fn run(args: &Args) -> i32 {
         }
     };
 
-    add_addresses(&args.host, &base, &session.id).await;
+    add_addresses(&args.host, &base, &session.id, &roots).await;
     let host = test_host(&http, args, &session).await;
     let target = Target {
         base: &base,
@@ -759,7 +790,7 @@ fn render(report: &Report, quiet: bool, base: &str, session: &str) {
 /// request here is pinned to one address of the suite's, so it leaves this
 /// host from the matching family. A family this host cannot reach the suite
 /// over is skipped: those tests then follow the family that started it.
-async fn add_addresses(host: &str, base: &str, session_id: &str) {
+async fn add_addresses(host: &str, base: &str, session_id: &str, roots: &[reqwest::Certificate]) {
     let (name, port) = split_host(host);
     let port = port.unwrap_or(443);
     let Ok(addrs) = tokio::net::lookup_host((name, port)).await else {
@@ -771,7 +802,7 @@ async fn add_addresses(host: &str, base: &str, session_id: &str) {
         if std::mem::replace(seen, true) {
             continue;
         }
-        let Ok(client) = reqwest::Client::builder()
+        let Ok(client) = suite_client(roots)
             .resolve(name, addr)
             .timeout(Duration::from_secs(10))
             .build()
@@ -848,6 +879,27 @@ async fn post_json<T: for<'de> Deserialize<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--ca` adds the certificates a file holds, and a file that holds none
+    /// is refused rather than trusted as nothing
+    #[test]
+    fn ca_reads_the_certificates_a_file_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = Args::parse_from(["h3-conformance"]);
+        assert!(extra_roots(&none).unwrap().is_empty());
+        let pem = dir.path().join("ca.pem");
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        std::fs::write(&pem, cert.cert.pem()).unwrap();
+        let args = Args::parse_from(["h3-conformance", "--ca", pem.to_str().unwrap()]);
+        assert_eq!(extra_roots(&args).unwrap().len(), 1);
+        assert!(suite_client(&extra_roots(&args).unwrap()).build().is_ok());
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "not a certificate\n").unwrap();
+        let args = Args::parse_from(["h3-conformance", "--ca", empty.to_str().unwrap()]);
+        assert!(extra_roots(&args).is_err());
+        let args = Args::parse_from(["h3-conformance", "--ca", "/nonexistent/ca.pem"]);
+        assert!(extra_roots(&args).is_err());
+    }
 
     /// `--host` names the suite's pages, with their port where it is not 443;
     /// a test's URL is the name with the test's own port
