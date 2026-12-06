@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.33.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.32.0...v0.33.0) (2026-12-06)
+
+
+### Features
+
+* **acme:** directory_ca trusts a private or internally hosted ACME CA ([19cf9d9](https://github.com/PQCrypta/pqcrypta-proxy/commit/19cf9d9ba5c789f40e2206f9a2c9693c99b65ee0))
+
+
+### Bug Fixes
+
+* **moq:** a relative Location Filter in FILL_PARAMETERS is served, as joining a track at its current group sends it ([#377](https://github.com/PQCrypta/pqcrypta-proxy/issues/377)) ([e083401](https://github.com/PQCrypta/pqcrypta-proxy/commit/e0834014b07ddef036b75c3403bc617633ef0fb7))
+* **ratelimit:** a route limit's pattern chooses the paths it holds, and a limit that would hold nothing is refused at load ([19cf9d9](https://github.com/PQCrypta/pqcrypta-proxy/commit/19cf9d9ba5c789f40e2206f9a2c9693c99b65ee0))
+* **release:** a release is published last, once its tag is signed and an independent rebuild has reproduced its binary ([19cf9d9](https://github.com/PQCrypta/pqcrypta-proxy/commit/19cf9d9ba5c789f40e2206f9a2c9693c99b65ee0))
+* **release:** reproducible builds, every embedded build date taken from SOURCE_DATE_EPOCH ([3d1d4b2](https://github.com/PQCrypta/pqcrypta-proxy/commit/3d1d4b2bbb5555fecc53772dfa25a2558fa5d275))
+* **tls:** an OCSP staple reaches a TCP client that offers certificate compression ([3d1d4b2](https://github.com/PQCrypta/pqcrypta-proxy/commit/3d1d4b2bbb5555fecc53772dfa25a2558fa5d275))
+
 ## [0.32.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.31.2...v0.32.0) (2026-12-06)
 
 
