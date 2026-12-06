@@ -2059,6 +2059,10 @@ name = "pool"
 algorithm = "round_robin"
 health_aware = false
 
+[backend_pools.pool.canary]
+enabled = true
+sticky = false
+
 [[backend_pools.pool.servers]]
 address = "127.0.0.1:@DEAD@"
 
@@ -2432,4 +2436,142 @@ async fn a_tcp_only_host_runs_the_speed_test_itself() {
     assert_eq!(status, StatusCode::OK);
     let meter: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(meter["bytes"].as_u64().unwrap() >= 200_000, "{meter}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_admin_api_runs_a_pool_and_its_canary() {
+    let (proxy, _) = routed_proxy().await;
+    let (status, body) = proxy.admin_get("/pools").await;
+    assert_eq!(status, StatusCode::OK);
+    let pools: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let pool = pools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "pool")
+        .unwrap_or_else(|| panic!("{pools}"));
+    let servers = pool["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 2, "{pool}");
+    let id = servers[1]["id"].as_str().unwrap().to_string();
+    let auth = format!("Bearer {}", proxy.token);
+    let post_json = |path: String, body: &'static str| {
+        let (proxy, auth) = (&proxy, auth.clone());
+        async move {
+            let headers = [
+                ("authorization", auth.as_str()),
+                ("content-type", "application/json"),
+            ];
+            let (status, _, body) = proxy
+                .plain_with_body(proxy.admin, &path, &headers, body)
+                .await;
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+    };
+
+    // A member drained and back, marked down and up
+    for action in ["drain", "undrain", "unhealthy", "healthy"] {
+        let (status, body) = proxy
+            .admin_post(&format!("/pools/pool/servers/{id}/{action}"))
+            .await;
+        assert!(
+            status.is_success(),
+            "{action}: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    assert!(proxy
+        .admin_post("/pools/pool/servers/no-such/drain")
+        .await
+        .0
+        .is_client_error());
+    assert!(proxy
+        .admin_post(&format!("/pools/pool/servers/{id}/dance"))
+        .await
+        .0
+        .is_client_error());
+    assert!(proxy
+        .admin_post(&format!("/pools/no-such/servers/{id}/drain"))
+        .await
+        .0
+        .is_client_error());
+
+    // Made the canary at a share, its share changed, suspended, resumed and
+    // promoted to a stable member
+    let (status, body) = post_json(
+        format!("/pools/pool/servers/{id}/canary"),
+        r#"{"weight": 10}"#,
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (status, canaries) = proxy.admin_get("/canary").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        String::from_utf8_lossy(&canaries).contains(&id),
+        "{}",
+        String::from_utf8_lossy(&canaries)
+    );
+    let (status, body) = post_json(format!("/canary/weight/{id}"), r#"{"percent": 20}"#).await;
+    assert!(status.is_success(), "{status} {body}");
+    let (status, body) = post_json(format!("/canary/weight/{id}"), r#"{"percent": 101}"#).await;
+    assert!(
+        status.is_client_error(),
+        "a share past 100: {status} {body}"
+    );
+    for step in ["suspend", "resume"] {
+        let (status, body) = proxy.admin_post(&format!("/canary/{step}/{id}")).await;
+        assert!(
+            status.is_success(),
+            "{step}: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    assert!(proxy
+        .admin_post("/canary/suspend/no-such")
+        .await
+        .0
+        .is_client_error());
+    let (status, body) = proxy
+        .admin_post(&format!("/pools/pool/servers/{id}/promote"))
+        .await;
+    assert!(
+        status.is_success(),
+        "promote: {status} {}",
+        String::from_utf8_lossy(&body)
+    );
+    // Requests are still served through it all
+    assert_eq!(proxy.tcp(true, "/r/pool/", &[]).await.0, StatusCode::OK);
+
+    // What is not configured says so, and asking again within the cooldown
+    // is refused before anything is tried
+    for path in ["/ocsp/refresh", "/acme/renew"] {
+        let (status, _) = proxy.admin_post(path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        let (status, _) = proxy.admin_post(path).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path} again");
+    }
+
+    // The cache purged whole, by host and prefix, and by one URL
+    for query in [
+        "",
+        "?host=localhost&prefix=/r/",
+        "?host=localhost&path=/r/pool/",
+    ] {
+        let (status, body) = proxy.admin_post(&format!("/cache/purge{query}")).await;
+        assert!(
+            status.is_success(),
+            "{query}: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    // The WAF explains a request with its headers and body, and refuses one
+    // it cannot read
+    let (status, body) = post_json(
+        "/waf/explain".to_string(),
+        r#"{"method": "POST", "path": "/login", "headers": {"user-agent": "sqlmap/1.7"}, "body": "user=admin'--"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = post_json("/waf/explain".to_string(), "{not json").await;
+    assert!(status.is_client_error());
 }
