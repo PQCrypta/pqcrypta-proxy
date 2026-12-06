@@ -750,10 +750,14 @@ public transparency log. Each release also attaches the binary's software
 bill of materials, `pqcrypta-proxy.cdx.json` (CycloneDX 1.5, every crate it
 was built from), attested against the binary's digest in the same way; its
 tag `v<version>` is signed by the same workflow with
-[gitsign](https://github.com/sigstore/gitsign); and a second runner rebuilds
-the binary from the tag and checks that it is the same bytes. Releases up to
-v0.14.1 carry the binary alone, and up to v0.31.2 the binary and its
-provenance.
+[gitsign](https://github.com/sigstore/gitsign) while the release is a draft;
+a second runner rebuilds the binary from the tag and checks that it is the
+same bytes; and only then is the release published. Releases up to v0.14.1
+carry the binary alone, and up to v0.31.2 the binary and its provenance.
+v0.32.0 carries its bill of materials too, but its tag is unsigned (the
+signed tag came after the release was published, and an immutable release's
+tag cannot change) and its rebuild did not match (the C code it compiles
+embedded the time of the build); both are fixed from the next release.
 
 ```bash
 gh release download --repo PQCrypta/pqcrypta-proxy --pattern 'pqcrypta-proxy*'
@@ -781,6 +785,26 @@ cosign verify-blob-attestation --new-bundle-format \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/PQCrypta/pqcrypta-proxy/\.github/workflows/release-please\.yml@refs/heads/main$' \
   pqcrypta-proxy
+```
+
+
+#### Reproducing a release
+
+The binary is the same bytes wherever it is built from the same inputs: the
+tag's sources and `Cargo.lock`, the toolchain `rust-toolchain.toml` pins,
+OpenSSL as `.github/actions/setup-openssl-linux` builds it (the version and
+digest it pins, `--prefix=$HOME/openssl-<version>`), on the Ubuntu release the
+workflow names, with every `__DATE__` and `__TIME__` taken from
+`SOURCE_DATE_EPOCH`: the commit's time for the proxy's own C dependencies
+(mimalloc's among them), the OpenSSL tarball's for OpenSSL.
+
+```bash
+git clone --branch v<version> https://github.com/PQCrypta/pqcrypta-proxy && cd pqcrypta-proxy
+# OpenSSL as the action builds it, then:
+SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" OPENSSL_STATIC=1 \
+  OPENSSL_LIBS=ssl:crypto:brotlienc:brotlidec:brotlicommon:zstd:z \
+  cargo build --release --locked
+sha256sum target/release/pqcrypta-proxy   # the release's binary's digest
 ```
 
 ### Docker

@@ -98,7 +98,13 @@ impl Default for OcspConfig {
 struct Staple {
     der: Arc<[u8]>,
     until: SystemTime,
+    /// The DNS names the certificate covers, for [`staples_for_name`]
+    names: Names,
 }
+
+/// A certificate's DNS names, lowercase, as [`crate::tls::names_cover`]
+/// reads them
+type Names = Arc<std::collections::HashSet<String>>;
 
 /// End-entity certificate (SHA-256 of its DER) → its staple
 static STAPLES: LazyLock<DashMap<[u8; 32], Staple>> = LazyLock::new(DashMap::new);
@@ -134,6 +140,22 @@ pub fn staple_for(der: &[u8]) -> Option<Arc<[u8]>> {
 /// one need not look further when none has).
 pub fn has_staples() -> bool {
     !STAPLES.is_empty()
+}
+
+/// Whether a current response is held for a certificate that covers
+/// `server_name` (for a client that names none, for any certificate).
+///
+/// What a listener would staple to that client: the OpenSSL listeners send
+/// such a client its chain uncompressed, as a precompressed chain has no
+/// room for the response (RFC 8879, `pqc_tls`'s ClientHello callback).
+pub fn staples_for_name(server_name: Option<&str>) -> bool {
+    if STAPLES.is_empty() {
+        return false;
+    }
+    let now = SystemTime::now();
+    STAPLES.iter().any(|s| {
+        now < s.until && server_name.is_none_or(|name| crate::tls::names_cover(&s.names, name))
+    })
 }
 
 /// `key` with its staple, when it has one (rustls sends it only to a client
@@ -178,6 +200,8 @@ pub type ChainSource = Arc<dyn Fn() -> Vec<Vec<CertificateDer<'static>>> + Send 
 struct Entry {
     /// The certificate's first DNS name, else its subject
     name: String,
+    /// Every DNS name it covers
+    names: Names,
     responder: Option<String>,
     must_staple: bool,
     status: OcspStatus,
@@ -427,6 +451,12 @@ impl OcspService {
             error: (responder.is_some() && !issuer)
                 .then(|| "no issuer certificate in the chain".to_string()),
             name,
+            names: Arc::new(
+                crate::tls::certificate_dns_names(&chain[0])
+                    .into_iter()
+                    .map(|n| n.to_ascii_lowercase())
+                    .collect(),
+            ),
             responder: responder.filter(|_| issuer),
             must_staple,
             fetched_at: None,
@@ -510,6 +540,7 @@ impl OcspService {
                     Staple {
                         der: Arc::from(der),
                         until,
+                        names: Arc::clone(&entry.names),
                     },
                 );
                 debug!("OCSP: {} good until {:?}", entry.name, until);
@@ -1081,6 +1112,7 @@ mod tests {
                 Staple {
                     der: Arc::from(vec![1u8, 2, 3]),
                     until: SystemTime::now() + Duration::from_hours(1),
+                    names: Arc::default(),
                 },
             );
             let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(

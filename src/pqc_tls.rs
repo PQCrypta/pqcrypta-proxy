@@ -962,7 +962,7 @@ pub mod openssl_pqc {
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Arc;
-    use tracing::{info, warn};
+    use tracing::{debug, info, warn};
 
     /// Live-reloadable OpenSSL SNI context map.
     ///
@@ -1298,6 +1298,48 @@ pub mod openssl_pqc {
     /// authentication -- to one context. Called for the default context and
     /// for every per-domain SNI context, because a handshake that switches
     /// context on SNI verifies against the context it switched to.
+    /// RFC 6066's server_name and status_request extension types
+    const EXT_SERVER_NAME: std::os::raw::c_uint = 0;
+    const EXT_STATUS_REQUEST: std::os::raw::c_uint = 5;
+
+    /// `SSL_OP_NO_TX_CERTIFICATE_COMPRESSION`, `SSL_OP_BIT(32)`, which the
+    /// `openssl` crate does not name: ignore the client's
+    /// compress_certificate extension and send the chain uncompressed
+    const SSL_OP_NO_TX_CERTIFICATE_COMPRESSION: u64 = 1 << 32;
+
+    /// The body of the ClientHello's extension `ext`, inside OpenSSL's
+    /// ClientHello callback
+    fn client_hello_extension(
+        ssl: &openssl::ssl::SslRef,
+        ext: std::os::raw::c_uint,
+    ) -> Option<&[u8]> {
+        let mut out: *const u8 = std::ptr::null();
+        let mut len = 0usize;
+        // SAFETY: called from the ClientHello callback, while OpenSSL holds the
+        // ClientHello; the out-pointers are locals
+        let found = unsafe {
+            openssl_sys::SSL_client_hello_get0_ext(ssl.as_ptr(), ext, &raw mut out, &raw mut len)
+        };
+        // SAFETY: on success `out` points at `len` bytes of the ClientHello,
+        // which outlive the callback this borrow is confined to
+        (found == 1 && !out.is_null()).then(|| unsafe { std::slice::from_raw_parts(out, len) })
+    }
+
+    /// The host name in a server_name extension's body (RFC 6066 section 3):
+    /// a list's length, then entries of a type, a length and a name
+    fn sni_host_name(body: &[u8]) -> Option<String> {
+        let mut rest = body.get(2..)?;
+        while let [kind, hi, lo, after @ ..] = rest {
+            let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+            let name = after.get(..len)?;
+            if *kind == 0 {
+                return std::str::from_utf8(name).ok().map(str::to_ascii_lowercase);
+            }
+            rest = &after[len..];
+        }
+        None
+    }
+
     fn apply_tls_settings(
         builder: &mut openssl::ssl::SslContextBuilder,
         pqc_provider: &PqcTlsProvider,
@@ -1308,12 +1350,20 @@ pub mod openssl_pqc {
         builder
             .set_status_callback(|ssl| {
                 if !crate::ocsp::has_staples() {
+                    debug!("OCSP: a client asked for status; nothing is stapled yet");
                     return Ok(false);
                 }
-                let staple = ssl
-                    .certificate()
-                    .and_then(|cert| cert.to_der().ok())
-                    .and_then(|der| crate::ocsp::staple_for(&der));
+                let der = ssl.certificate().and_then(|cert| cert.to_der().ok());
+                let staple = der.as_deref().and_then(crate::ocsp::staple_for);
+                debug!(
+                    "OCSP: a client asked for status of a {}-byte certificate: {}",
+                    der.as_ref().map_or(0, Vec::len),
+                    if staple.is_some() {
+                        "stapled"
+                    } else {
+                        "no response held for it"
+                    }
+                );
                 match staple {
                     Some(response) => {
                         ssl.set_ocsp_status(&response)?;
@@ -1323,6 +1373,35 @@ pub mod openssl_pqc {
                 }
             })
             .map_err(|e| format!("Failed to set the OCSP status callback: {}", e))?;
+        // A client that asks for its certificate's status, and will be
+        // served a certificate whose response is held, gets that connection's
+        // chain uncompressed. OpenSSL sends a chain compressed in advance
+        // (RFC 8879; `enable_cert_compression`) to any client that offers an
+        // algorithm it has, and that message cannot carry a response made per
+        // connection: the staple was dropped, without a word, for every client
+        // that compresses (the Chromium browsers, rustls), while one that does
+        // not got it. Decided here, before OpenSSL reads the client's
+        // compress_certificate extension, for this connection alone; every
+        // other connection keeps its compressed chain.
+        builder.set_client_hello_callback(|ssl, _alert| {
+            if client_hello_extension(ssl, EXT_STATUS_REQUEST).is_some()
+                && crate::ocsp::staples_for_name(
+                    client_hello_extension(ssl, EXT_SERVER_NAME)
+                        .and_then(sni_host_name)
+                        .as_deref(),
+                )
+            {
+                // uint64_t SSL_set_options(SSL *s, uint64_t op);
+                unsafe extern "C" {
+                    fn SSL_set_options(s: *mut openssl_sys::SSL, op: u64) -> u64;
+                }
+                // SAFETY: `ssl` is the connection OpenSSL is handing this
+                // callback, live for its duration; setting an option is a
+                // plain store into it
+                unsafe { SSL_set_options(ssl.as_ptr(), SSL_OP_NO_TX_CERTIFICATE_COMPRESSION) };
+            }
+            Ok(openssl::ssl::ClientHelloResponse::SUCCESS)
+        });
         let settings = pqc_provider.tls_settings();
         // The process's session ticket keys (`ticket_keys`), on every context:
         // a ticket is sealed with the keys of the context a connection began
@@ -1783,6 +1862,34 @@ pub mod openssl_pqc {
         use openssl::x509::X509;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio_openssl::SslStream;
+
+        /// A server_name extension's host name, lowercase; a list naming
+        /// none, or cut short, has none
+        #[test]
+        fn the_host_name_is_read_from_server_name() {
+            let ext = |entries: &[(u8, &[u8])]| {
+                let mut list = Vec::new();
+                for (kind, name) in entries {
+                    list.push(*kind);
+                    list.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes());
+                    list.extend_from_slice(name);
+                }
+                let mut body = u16::try_from(list.len()).unwrap().to_be_bytes().to_vec();
+                body.extend(list);
+                body
+            };
+            assert_eq!(
+                sni_host_name(&ext(&[(0, b"Example.COM")])).as_deref(),
+                Some("example.com")
+            );
+            assert_eq!(
+                sni_host_name(&ext(&[(7, b"x"), (0, b"b.test")])).as_deref(),
+                Some("b.test")
+            );
+            assert_eq!(sni_host_name(&ext(&[(7, b"x")])), None);
+            assert_eq!(sni_host_name(&[0, 5, 0, 0, 9, b'a']), None, "cut short");
+            assert_eq!(sni_host_name(&[]), None);
+        }
 
         /// The listeners' own settings with a client certificate requested (an
         /// mTLS route anywhere in the config): a TLS 1.3 session resumes. It

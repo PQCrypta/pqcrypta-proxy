@@ -2924,3 +2924,757 @@ async fn acme_obtains_a_certificate_and_serves_it() {
     assert_eq!(status, StatusCode::OK);
     assert!(String::from_utf8_lossy(&body).contains("e2e.test"));
 }
+
+/// A QUIC variable-length integer (RFC 9000 section 16)
+fn put_varint(out: &mut Vec<u8>, v: u64) {
+    if let Ok(b) = u8::try_from(v)
+        .map(|b| b & 0x3f)
+        .ok()
+        .filter(|_| v < 64)
+        .ok_or(())
+    {
+        out.push(b);
+    } else if let Ok(w) = u16::try_from(v).ok().filter(|_| v < 1 << 14).ok_or(()) {
+        out.extend_from_slice(&(w | 0x4000).to_be_bytes());
+    } else if let Ok(w) = u32::try_from(v).ok().filter(|_| v < 1 << 30).ok_or(()) {
+        out.extend_from_slice(&(w | 0x8000_0000).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes());
+    }
+}
+
+/// A QUIC variable-length integer at the start of `b`, and its length
+fn get_varint(b: &[u8]) -> Option<(u64, usize)> {
+    let len = 1usize << (b.first()? >> 6);
+    let bytes = b.get(..len)?;
+    let mut v = u64::from(bytes[0] & 0x3f);
+    for byte in &bytes[1..] {
+        v = (v << 8) | u64::from(*byte);
+    }
+    Some((v, len))
+}
+
+/// An Extended CONNECT session over HTTP/3, its connection held open: h3's
+/// client closes a connection once no handle that sends requests is left
+struct Session {
+    conn: quinn::Connection,
+    stream: h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    status: StatusCode,
+    _send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    _endpoint: quinn::Endpoint,
+}
+
+/// An HTTP/3 connection to the proxy with datagrams and extended CONNECT
+/// negotiated, and an Extended CONNECT of `protocol` to `path` on it
+async fn extended_connect(proxy: &Proxy, protocol: h3::ext::Protocol, path: &str) -> Session {
+    let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        quic_client_config(proxy.client_tls(b"h3")).unwrap(),
+    )));
+    let conn = endpoint
+        .connect(proxy.https, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut driver, mut send) = h3::client::builder()
+        .enable_datagram(true)
+        .enable_extended_connect(true)
+        .build::<_, _, Bytes>(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    let mut request = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("https://localhost{path}"))
+        .header("capsule-protocol", "?1")
+        .header("sec-websocket-version", "13")
+        .body(())
+        .unwrap();
+    request.extensions_mut().insert(protocol);
+    let mut stream = send.send_request(request).await.unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
+        .await
+        .expect("an answer in time")
+        .unwrap()
+        .status();
+    Session {
+        conn,
+        stream,
+        status,
+        _send: send,
+        _endpoint: endpoint,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_udp_relays_datagrams_to_an_allowed_target() {
+    // A UDP echo on loopback, the relay's target
+    let target = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = target.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        while let Ok((n, from)) = target.recv_from(&mut buf).await {
+            let _ = target.send_to(&buf[..n], from).await;
+        }
+    });
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start_with(backend, |config, _| {
+        config
+            + &format!(
+                "\n[masque]\nenabled = true\nallowed_targets = [\"127.0.0.1:{port}\"]\n\
+                 private_target_clients = [\"127.0.0.1\"]\n"
+            )
+    })
+    .await;
+    let session = extended_connect(
+        &proxy,
+        h3::ext::Protocol::CONNECT_UDP,
+        &format!("/.well-known/masque/udp/127.0.0.1/{port}/"),
+    )
+    .await;
+    assert_eq!(session.status, StatusCode::OK, "{}", proxy.log());
+    let conn = &session.conn;
+    let quarter = session.stream.id().into_inner() / 4;
+    let mut datagram = Vec::new();
+    put_varint(&mut datagram, quarter);
+    put_varint(&mut datagram, 0);
+    datagram.extend_from_slice(b"ping over CONNECT-UDP");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let echoed = loop {
+        conn.send_datagram(Bytes::from(datagram.clone())).unwrap();
+        if let Ok(Ok(d)) =
+            tokio::time::timeout(Duration::from_millis(300), conn.read_datagram()).await
+        {
+            let (q, a) = get_varint(&d).unwrap();
+            let (context, b) = get_varint(&d[a..]).unwrap();
+            if q == quarter && context == 0 {
+                break d[a + b..].to_vec();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the datagram came back\n{}",
+            proxy.log()
+        );
+    };
+    assert_eq!(echoed, b"ping over CONNECT-UDP");
+    drop(session);
+
+    // A target the allowlist does not name is refused before any datagram
+    let refused = extended_connect(
+        &proxy,
+        h3::ext::Protocol::CONNECT_UDP,
+        "/.well-known/masque/udp/127.0.0.1/9/",
+    )
+    .await;
+    assert!(refused.status.is_client_error(), "{}", refused.status);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websockets_are_tunnelled_over_http3_and_http2() {
+    let (proxy, _) = routed_proxy().await;
+    // HTTP/3: an Extended CONNECT with :protocol websocket (RFC 9220)
+    let mut session = extended_connect(&proxy, h3::ext::Protocol::WEBSOCKET, "/r/ws/").await;
+    assert_eq!(session.status, StatusCode::OK, "{}", proxy.log());
+    let stream = &mut session.stream;
+    stream
+        .send_data(Bytes::from_static(&WS_HELLO))
+        .await
+        .unwrap();
+    let mut echo = Vec::new();
+    while echo.len() < WS_HELLO_ECHOED.len() {
+        let mut chunk = tokio::time::timeout(Duration::from_secs(10), stream.recv_data())
+            .await
+            .expect("the echo in time")
+            .unwrap()
+            .expect("the tunnel stays open");
+        while chunk.has_remaining() {
+            let slice = chunk.chunk();
+            echo.extend_from_slice(slice);
+            chunk.advance(slice.len());
+        }
+    }
+    assert_eq!(echo, WS_HELLO_ECHOED);
+
+    // HTTP/2: an Extended CONNECT too (RFC 8441)
+    let stream = TokioIo::new(proxy.tls_stream_from(Ipv4Addr::LOCALHOST, b"h2").await);
+    let (mut send, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), stream)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let mut request = Request::builder()
+        .method("CONNECT")
+        .uri("https://localhost/r/ws/")
+        .header("sec-websocket-version", "13")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    let response = send.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{}", proxy.log());
+    let mut io = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        io.write_all(&WS_HELLO).await.unwrap();
+        let mut echo = vec![0u8; WS_HELLO_ECHOED.len()];
+        tokio::time::timeout(Duration::from_secs(10), io.read_exact(&mut echo))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echo, WS_HELLO_ECHOED);
+    }
+}
+
+/// OCSP stapling, which needs OpenSSL: the `pqc` feature's
+#[cfg(feature = "pqc")]
+mod ocsp_stapling {
+    use super::*;
+
+    /// A certificate verifier that accepts one certificate and keeps the OCSP
+    /// response the server stapled to it
+    #[derive(Debug)]
+    struct Stapled {
+        cert: rustls::pki_types::CertificateDer<'static>,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        ocsp: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl rustls::client::danger::ServerCertVerifier for Stapled {
+        fn verify_server_cert(
+            &self,
+            end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            *self.ocsp.lock().unwrap() = ocsp_response.to_vec();
+            if end_entity.as_ref() == self.cert.as_ref() {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer,
+                ))
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.provider
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    /// An EC key, a certificate for it and its PEM: a CA's (self-signed) or a
+    /// leaf's for localhost that names `ocsp` as its responder
+    fn openssl_cert(
+        serial: u32,
+        issuer: Option<(
+            &openssl::x509::X509,
+            &openssl::pkey::PKey<openssl::pkey::Private>,
+        )>,
+        ocsp: Option<&str>,
+    ) -> (
+        openssl::pkey::PKey<openssl::pkey::Private>,
+        openssl::x509::X509,
+    ) {
+        use openssl::x509::extension::{
+            AuthorityKeyIdentifier, BasicConstraints, KeyUsage, SubjectAlternativeName,
+            SubjectKeyIdentifier,
+        };
+        let group =
+            openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
+        let key = openssl::pkey::PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap())
+            .unwrap();
+        let mut name = openssl::x509::X509Name::builder().unwrap();
+        name.append_entry_by_text(
+            "CN",
+            if issuer.is_some() {
+                "localhost"
+            } else {
+                "e2e CA"
+            },
+        )
+        .unwrap();
+        let name = name.build();
+        let mut b = openssl::x509::X509::builder().unwrap();
+        b.set_version(2).unwrap();
+        b.set_serial_number(
+            &openssl::bn::BigNum::from_u32(serial)
+                .unwrap()
+                .to_asn1_integer()
+                .unwrap(),
+        )
+        .unwrap();
+        b.set_subject_name(&name).unwrap();
+        b.set_issuer_name(issuer.map_or(&name, |(c, _)| c.subject_name()))
+            .unwrap();
+        b.set_pubkey(&key).unwrap();
+        b.set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        b.set_not_after(&openssl::asn1::Asn1Time::days_from_now(30).unwrap())
+            .unwrap();
+        let ski = SubjectKeyIdentifier::new()
+            .build(&b.x509v3_context(None, None))
+            .unwrap();
+        b.append_extension(ski).unwrap();
+        match issuer {
+            None => {
+                b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+                    .unwrap();
+                b.append_extension(KeyUsage::new().key_cert_sign().crl_sign().build().unwrap())
+                    .unwrap();
+            }
+            Some((ca, _)) => {
+                let aki = AuthorityKeyIdentifier::new()
+                    .keyid(true)
+                    .build(&b.x509v3_context(Some(ca), None))
+                    .unwrap();
+                b.append_extension(aki).unwrap();
+                let san = SubjectAlternativeName::new()
+                    .dns("localhost")
+                    .build(&b.x509v3_context(Some(ca), None))
+                    .unwrap();
+                b.append_extension(san).unwrap();
+                if let Some(url) = ocsp {
+                    #[expect(
+                        deprecated,
+                        reason = "the one builder for Authority Information Access"
+                    )]
+                    let aia = openssl::x509::X509Extension::new_nid(
+                        None,
+                        Some(&b.x509v3_context(Some(ca), None)),
+                        openssl::nid::Nid::INFO_ACCESS,
+                        &format!("OCSP;URI:{url}"),
+                    )
+                    .unwrap();
+                    b.append_extension(aia).unwrap();
+                }
+            }
+        }
+        b.sign(
+            issuer.map_or(&key, |(_, k)| k),
+            openssl::hash::MessageDigest::sha256(),
+        )
+        .unwrap();
+        (key, b.build())
+    }
+
+    /// A proxy whose certificate names an OCSP responder, OpenSSL's own, which
+    /// answers for it: the proxy, its leaf and CA, and what keeps the responder
+    /// running and its files
+    struct Stapling {
+        proxy: Proxy,
+        leaf: openssl::x509::X509,
+        ca: openssl::x509::X509,
+        _responder: Running,
+        work: tempfile::TempDir,
+    }
+
+    async fn stapling_proxy() -> Stapling {
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        let port = free_port();
+        let (ca_key, ca) = openssl_cert(1, None, None);
+        let (leaf_key, leaf) = openssl_cert(
+            0x1001,
+            Some((&ca, &ca_key)),
+            Some(&format!("http://127.0.0.1:{port}")),
+        );
+        std::fs::write(w.join("ca.pem"), ca.to_pem().unwrap()).unwrap();
+        std::fs::write(w.join("ca.key"), ca_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        // The responder's database: one valid certificate, serial 1001
+        std::fs::write(
+            w.join("index.txt"),
+            "V\t301231235959Z\t\t1001\tunknown\t/CN=localhost\n",
+        )
+        .unwrap();
+        let log = std::fs::File::create(w.join("ocsp.log")).unwrap();
+        let responder = Running(
+            Command::new("openssl")
+                .current_dir(w)
+                .args(["ocsp", "-index", "index.txt", "-port"])
+                .arg(port.to_string())
+                .args([
+                    "-rsigner", "ca.pem", "-rkey", "ca.key", "-CA", "ca.pem", "-nmin", "60",
+                ])
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .expect("the openssl command, whose ocsp responder this test runs"),
+        );
+        let chain = [leaf.to_pem().unwrap(), ca.to_pem().unwrap()].concat();
+        let key_pem = leaf_key.private_key_to_pem_pkcs8().unwrap();
+        let (backend, _) = backend().await;
+        let proxy = Proxy::start_with(backend, |config, dir| {
+            std::fs::write(dir.join("cert.pem"), &chain).unwrap();
+            std::fs::write(dir.join("key.pem"), &key_pem).unwrap();
+            config
+                .replace("ocsp_stapling = false", "ocsp_stapling = true")
+                .replace("proxy_protocol_trusted = [\"127.0.0.1/32\"]\n", "")
+                + "\n[ocsp]\nenabled = true\ntimeout_secs = 5\nretry_delay_ms = 200\n"
+        })
+        .await;
+        Stapling {
+            proxy,
+            leaf,
+            ca,
+            _responder: responder,
+            work,
+        }
+    }
+
+    impl Stapling {
+        /// A TLS 1.3 client offering `alpn` that accepts the leaf alone and keeps
+        /// what is stapled to it in `ocsp`; it offers certificate compression, as
+        /// rustls and the Chromium browsers do
+        fn client(
+            &self,
+            ocsp: &Arc<std::sync::Mutex<Vec<u8>>>,
+            alpn: &[u8],
+        ) -> rustls::ClientConfig {
+            let provider = Arc::new(build_pqc_provider());
+            let mut tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(Stapled {
+                    cert: rustls::pki_types::CertificateDer::from(self.leaf.to_der().unwrap()),
+                    provider,
+                    ocsp: Arc::clone(ocsp),
+                }))
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![alpn.to_vec()];
+            tls
+        }
+
+        /// Whether `der` is a response saying the leaf is good
+        fn is_good(&self, der: &[u8]) -> bool {
+            let Some(basic) = openssl::ocsp::OcspResponse::from_der(der)
+                .ok()
+                .and_then(|r| r.basic().ok())
+            else {
+                return false;
+            };
+            let id = openssl::ocsp::OcspCertId::from_cert(
+                openssl::hash::MessageDigest::sha1(),
+                &self.leaf,
+                &self.ca,
+            )
+            .unwrap();
+            basic
+                .find_status(&id)
+                .is_some_and(|s| s.status == openssl::ocsp::OcspCertStatus::GOOD)
+        }
+    }
+
+    /// The proxy staples the response its certificate's responder gives, on TCP
+    /// (OpenSSL) and QUIC (rustls) alike, to a client that offers certificate
+    /// compression too: OpenSSL's own OCSP responder answers
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ocsp_responses_are_stapled_on_tcp_and_quic() {
+        let s = stapling_proxy().await;
+        let proxy = &s.proxy;
+
+        // Over TCP, once the service has its answer
+        let ocsp = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let tcp = tokio::net::TcpStream::connect(proxy.https).await.unwrap();
+            let handshake = tokio_rustls::TlsConnector::from(Arc::new(s.client(&ocsp, b"h2")))
+                .connect(
+                    rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    tcp,
+                )
+                .await
+                .map(|_| ());
+            if s.is_good(&ocsp.lock().unwrap()) {
+                break;
+            }
+            let stapled = ocsp.lock().unwrap().len();
+            assert!(
+                Instant::now() < deadline,
+                "nothing stapled over TCP ({stapled} bytes, handshake {handshake:?})\nproxy:\n{}\nresponder:\n{}",
+                proxy.log(),
+                std::fs::read_to_string(s.work.path().join("ocsp.log")).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        // Over QUIC
+        let ocsp = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            quic_client_config(s.client(&ocsp, b"h3")).unwrap(),
+        )));
+        let conn = endpoint
+            .connect(proxy.https, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(s.is_good(&ocsp.lock().unwrap()), "stapled over QUIC");
+        conn.close(quinn::VarInt::from_u32(0), b"");
+
+        // The admin API says so, and refreshes on request
+        let (status, body) = proxy.admin_get("/ocsp").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+        let (status, body) = proxy.admin_post("/ocsp/refresh").await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(String::from_utf8_lossy(&body).contains("\"success\":true"));
+    }
+}
+
+/// How an admin request is signed: the key, when, and under which nonce
+struct Signing<'a> {
+    key: &'a str,
+    timestamp: u64,
+    nonce: &'a str,
+}
+
+impl<'a> Signing<'a> {
+    const fn new(key: &'a str, timestamp: u64, nonce: &'a str) -> Self {
+        Self {
+            key,
+            timestamp,
+            nonce,
+        }
+    }
+}
+
+impl Proxy {
+    /// A request to the admin API with its bearer token and a signature over
+    /// `signed_body` (sent with `body`), at `timestamp`, under `nonce`
+    async fn admin_signed(
+        &self,
+        signing: &Signing<'_>,
+        method: &str,
+        path: &str,
+        signed_body: &'static str,
+        body: &'static str,
+    ) -> StatusCode {
+        let (key, nonce) = (signing.key, signing.nonce);
+        let ts = signing.timestamp.to_string();
+        let signature = pqcrypta_proxy::route_gate::admin_request_signature(
+            key,
+            method,
+            path,
+            &ts,
+            nonce,
+            signed_body.as_bytes(),
+        );
+        let auth = format!("Bearer {}", self.token);
+        let headers = [
+            ("authorization", auth.as_str()),
+            ("x-admin-signature", signature.as_str()),
+            ("x-admin-timestamp", ts.as_str()),
+            ("x-admin-nonce", nonce),
+        ];
+        if method == "POST" {
+            self.plain_with_body(self.admin, path, &headers, body)
+                .await
+                .0
+        } else {
+            self.plain(self.admin, method, path, &headers).await.0
+        }
+    }
+}
+
+/// With `admin.hmac_secret`, every admin request proves it holds the key: a
+/// signed request is served; one replayed, unsigned, stale or with its body
+/// changed is refused; and a client that keeps failing is held off
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_admin_requests_prove_possession() {
+    let (backend, _) = backend().await;
+    // A key and nonces of this run's own
+    let key = pqcrypta_proxy::secure_random::alphanumeric(40);
+    let nonce = pqcrypta_proxy::secure_random::hex::<16>;
+    let proxy = Proxy::start_with(backend, |config, _| {
+        config.replacen(
+            "[admin]\n",
+            &format!("[admin]\nhmac_secret = \"{key}\"\n"),
+            1,
+        )
+    })
+    .await;
+    let (first, purge, stale, body_nonce) = (nonce(), nonce(), nonce(), nonce());
+    let short = pqcrypta_proxy::secure_random::alphanumeric(5);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    assert_eq!(
+        proxy
+            .admin_signed(&Signing::new(&key, now, &first), "GET", "/pools", "", "")
+            .await,
+        StatusCode::OK,
+        "{}",
+        proxy.log()
+    );
+    assert_eq!(
+        proxy
+            .admin_signed(
+                &Signing::new(&key, now, &purge),
+                "POST",
+                "/cache/purge",
+                "",
+                ""
+            )
+            .await,
+        StatusCode::OK
+    );
+    // The same nonce again is a replay
+    assert_eq!(
+        proxy
+            .admin_signed(&Signing::new(&key, now, &first), "GET", "/pools", "", "")
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    // The token alone is not enough
+    assert_eq!(proxy.admin_get("/pools").await.0, StatusCode::UNAUTHORIZED);
+    // A signature from outside the five-minute window
+    assert_eq!(
+        proxy
+            .admin_signed(
+                &Signing::new(&key, now - 1000, &stale),
+                "GET",
+                "/pools",
+                "",
+                ""
+            )
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    // A body other than the one signed
+    assert_eq!(
+        proxy
+            .admin_signed(
+                &Signing::new(&key, now, &body_nonce),
+                "POST",
+                "/cache/purge",
+                "{}",
+                "{\"all\":true}"
+            )
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    // A nonce too short to be one
+    assert_eq!(
+        proxy
+            .admin_signed(&Signing::new(&key, now, &short), "GET", "/pools", "", "")
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    // Past ten failures in a minute, a failing client is answered 429
+    let mut held_off = false;
+    for _ in 0..12 {
+        let status = proxy
+            .admin_signed(
+                &Signing::new(&key, now - 1000, &nonce()),
+                "GET",
+                "/pools",
+                "",
+                "",
+            )
+            .await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            held_off = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    assert!(held_off, "a client that keeps failing is held off");
+}
+
+/// SIGHUP, as `systemctl reload` sends it under `Type=notify-reload`: a
+/// changed configuration is applied without a restart, and one that does not
+/// load is refused while the proxy goes on serving the last that did
+#[tokio::test(flavor = "multi_thread")]
+async fn sighup_reloads_the_configuration_and_keeps_the_last_good_one() {
+    let (backend, _) = backend().await;
+    let mut proxy = Proxy::start(backend).await;
+    let pid =
+        nix::unistd::Pid::from_raw(i32::try_from(proxy.child.as_ref().unwrap().id()).unwrap());
+    assert_eq!(
+        proxy.tcp(true, "/hot", &[]).await.0,
+        StatusCode::NOT_FOUND,
+        "the backend's 404"
+    );
+
+    // A route added on disk is served once the proxy is told
+    let original = std::fs::read_to_string(proxy.config_path()).unwrap();
+    let added = original.clone()
+        + "\n[[routes]]\nname = \"hot\"\nhost = \"localhost\"\npath_exact = \"/hot\"\n\
+           backend = \"app\"\nredirect = \"/hot-new\"\nallow_http11 = true\npriority = 1\n";
+    std::fs::write(proxy.config_path(), &added).unwrap();
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, headers, _) = proxy.tcp(true, "/hot", &[]).await;
+        if status == StatusCode::TEMPORARY_REDIRECT {
+            assert_eq!(headers.get("location").unwrap(), "/hot-new");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the reload applied\n{}",
+            proxy.log()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // A configuration that does not load is refused, and the one in force stays
+    std::fs::write(proxy.config_path(), "this is [not toml").unwrap();
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !proxy.log().contains("SIGHUP configuration reload failed") {
+        assert!(
+            Instant::now() < deadline,
+            "the refusal is logged\n{}",
+            proxy.log()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        proxy.tcp(true, "/hot", &[]).await.0,
+        StatusCode::TEMPORARY_REDIRECT,
+        "the last good configuration is still served"
+    );
+    // And the process stops as it should
+    std::fs::write(proxy.config_path(), &added).unwrap();
+    assert!(proxy.stop().success());
+}
