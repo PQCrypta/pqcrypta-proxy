@@ -27,7 +27,7 @@ OUT=/root/bench/out/routes
 mkdir -p "$OUT"
 
 for p in $(ss -lntupH 2>/dev/null | grep -E ":1844[3-5]" | grep -oP 'pid=\K[0-9]+' | sort -u); do
-  tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qE "pqc-bench|pqc-routes|bench/conf/haproxy" && kill "$p" 2>/dev/null
+  grep -qE "pqc-bench|pqc-routes|bench/conf/haproxy" < <(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) && kill "$p" 2>/dev/null
 done
 sleep 2
 
@@ -36,7 +36,7 @@ sleep 2
 # it forever, and every later run refuses to start.
 setsid taskset -c 2-5 "$BIN" --config "$CFG" </dev/null >/dev/null 2>&1 9>&- &
 sleep 6
-ss -lntupH 2>/dev/null | grep -q ":18444" || { echo "proxy did not start"; exit 1; }
+grep -q ":18444" < <(ss -lntupH 2>/dev/null) || { echo "proxy did not start"; exit 1; }
 
 for rep in 1 2 3; do
   printf "  %-28s rep%s  " "$(basename "$BIN")" "$rep"
@@ -46,5 +46,5 @@ for rep in 1 2 3; do
 done
 
 for p in $(ss -lntupH 2>/dev/null | grep -E ":1844[45]" | grep -oP 'pid=\K[0-9]+' | sort -u); do
-  tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "pqc-routes" && kill "$p" 2>/dev/null
+  grep -q "pqc-routes" < <(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) && kill "$p" 2>/dev/null
 done

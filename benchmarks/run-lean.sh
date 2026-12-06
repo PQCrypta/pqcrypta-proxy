@@ -75,7 +75,7 @@ start_arm() {
       setsid taskset -c "$BENCH_PROXY_CPUS" haproxy -f /root/bench/conf/haproxy.cfg -db \
         </dev/null >>"$OUT/haproxy.log" 2>&1 9>&- &
       local w=0
-      until ss -lntupH | grep -q ":18443"; do
+      until grep -q ":18443" < <(ss -lntupH); do
         w=$((w+1)); [ $w -gt 20 ] && { echo "FATAL: haproxy never bound" >&2; exit 1; }; sleep 1
       done ;;
     pqc-current) bench_spawn_proxy /root/bench/pqc-current /root/bench/conf/pqc-bench.toml ;;
@@ -142,7 +142,7 @@ for arm in "${ARMS[@]}"; do
   for v in --http1.1 --http2; do
     h=$(curl -sk "$v" -D- -o /dev/null "${ARM_HDR[@]}" --resolve "$ARM_HOST:$port:$(arm_ip "$arm")" "https://$ARM_HOST:$port/1k")
     { echo "=== $arm $v  ($(printf '%s' "$h" | wc -c) header bytes)"; echo "$h"; } >> "$HDRS"
-    printf '%s' "$h" | head -1 | grep -q " 200" || { echo "FATAL: $arm $v did not return 200" >&2; cat "$HDRS" >&2; exit 1; }
+    grep -q " 200" <<< "${h%%$'\n'*}" || { echo "FATAL: $arm $v did not return 200" >&2; cat "$HDRS" >&2; exit 1; }
   done
   # h3, one request, so a broken QUIC listener fails here and not in hour three.
   read -r _ _ _ _ _ h3ok _ < <(DUR=3 WU=1 one_run "$port" h3 /1k 1 1 | parse)
@@ -170,8 +170,8 @@ for arm in "${ARMS[@]}"; do
   fi
 done
 bench_stop_proxies
-if awk '/^=== (pqc-(lean|final)|lean-now)/{on=1;next} /^===/{on=0} on' "$HDRS" \
-     | grep -qiE '^(strict-transport-security|x-ratelimit|alt-svc|x-webtransport-port|x-quantum|content-security-policy|server: pqcrypta)'; then
+if grep -qiE '^(strict-transport-security|x-ratelimit|alt-svc|x-webtransport-port|x-quantum|content-security-policy|server: pqcrypta)' \
+     < <(awk '/^=== (pqc-(lean|final)|lean-now)/{on=1;next} /^===/{on=0} on' "$HDRS"); then
   echo "FATAL: a like-for-like arm still emits proxy-added headers; see $HDRS" >&2
   exit 1
 fi

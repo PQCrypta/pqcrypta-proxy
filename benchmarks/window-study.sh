@@ -25,7 +25,7 @@ start() {
   bench_stop_proxies
   if [ "$1" = haproxy ]; then
     setsid taskset -c "$BENCH_PROXY_CPUS" haproxy -f /root/bench/conf/haproxy.cfg -db </dev/null >/dev/null 2>&1 9>&- &
-    local w=0; until ss -lntupH | grep -q ":18443"; do w=$((w+1)); [ $w -gt 20 ] && exit 1; sleep 1; done
+    local w=0; until grep -q ":18443" < <(ss -lntupH); do w=$((w+1)); [ $w -gt 20 ] && exit 1; sleep 1; done
   else
     bench_spawn_proxy "$BIN" /root/bench/conf/pqc-bench-lean.toml
   fi

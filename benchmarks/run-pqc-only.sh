@@ -43,7 +43,7 @@ stop_bench_proxies() {
   local pids
   pids=$(ss -lntupH 2>/dev/null | grep -E ":1844[3-5]" | grep -oP 'pid=\K[0-9]+' | sort -u)
   for p in $pids; do
-    tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qE "pqc-bench.toml|bench/conf/haproxy.cfg" && kill "$p" 2>/dev/null
+    grep -qE "pqc-bench.toml|bench/conf/haproxy.cfg" < <(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) && kill "$p" 2>/dev/null
   done
   sleep 2
 }

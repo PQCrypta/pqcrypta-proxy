@@ -59,7 +59,7 @@ stop_proxies() {
   local pids p
   pids=$(ss -lntupH 2>/dev/null | grep -E ":1844[3-5]" | grep -oP 'pid=\K[0-9]+' | sort -u)
   for p in $pids; do
-    tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qE "bench/conf/pqc-bench|bench/conf/haproxy" && kill "$p" 2>/dev/null
+    grep -qE "bench/conf/pqc-bench|bench/conf/haproxy" < <(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) && kill "$p" 2>/dev/null
   done
   sleep 2
 }

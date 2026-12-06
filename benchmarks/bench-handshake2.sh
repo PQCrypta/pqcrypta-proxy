@@ -39,7 +39,7 @@ REPS=${REPS:-3}
 stop_bench_proxies() {
   pkill -f "haproxy -f /root/bench/conf/haproxy" 2>/dev/null
   for p in $(ss -lntupH 2>/dev/null | grep -E ":1844[3-5]" | grep -oP 'pid=\K[0-9]+' | sort -u); do
-    tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qE "pqc-bench|bench/conf/haproxy" && kill "$p" 2>/dev/null
+    grep -qE "pqc-bench|bench/conf/haproxy" < <(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) && kill "$p" 2>/dev/null
   done
   sleep 2
 }

@@ -1606,9 +1606,11 @@ tls_mode = "terminate"
 ```
 GET  /canary                     — every pool's canaries and its rollout
 POST /canary/suspend/:server_id  — suspend a canary immediately
+                                   body: {"pool": "api"}
 POST /canary/resume/:server_id   — re-enable a suspended canary (resets error window)
+                                   body: {"pool": "api"}
 POST /canary/weight/:server_id   — adjust weight at runtime
-                                   body: {"percent": 10}
+                                   body: {"pool": "api", "percent": 10}
 POST /pools/:pool/servers/:id/canary   — make a member the canary: {"weight": n}, or no body for the ramp
 POST /pools/:pool/servers/:id/promote  — promote the canary; the members it replaces drain
 ```
@@ -2310,9 +2312,9 @@ the client certificate; with `hmac_secret`, a signed request; `GET` of the three
 | `/health/quic` | GET | QUIC listener health — port, migration status, active connections |
 | `/health/webtransport` | GET | WebTransport health — active sessions, allowed origins, limits |
 | `/canary` | GET | Canary servers, their weights and state |
-| `/canary/suspend/{server_id}` | POST | Take a canary out of rotation |
-| `/canary/resume/{server_id}` | POST | Put a suspended canary back |
-| `/canary/weight/{server_id}` | POST | Set a canary's share of traffic |
+| `/canary/suspend/{server_id}` | POST | Take a canary out of rotation: `{"pool": "<pool>"}` |
+| `/canary/resume/{server_id}` | POST | Put a suspended canary back: `{"pool": "<pool>"}` |
+| `/canary/weight/{server_id}` | POST | Set a canary's share of traffic: `{"pool": "<pool>", "percent": n}` |
 | `/pools` | GET | Load-balancer pools: servers, load, circuit breakers, draining |
 | `/pools/{pool}/servers/{server_id}/canary` | POST | Make one server the pool's canary: `{"weight": n}` (as `application/json`) for a fixed share, or no body for the pool's ramp |
 | `/pools/{pool}/servers/{server_id}/{action}` | POST | `drain`, `undrain`, `healthy`, `unhealthy` or `promote` for one server |
