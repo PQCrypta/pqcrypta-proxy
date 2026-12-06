@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.31.2](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.31.1...v0.31.2) (2026-12-06)
+
+
+### Bug Fixes
+
+* **admin:** the canary action has a route of its own and reads its body with the JSON extractor, as application/json with known fields only ([41e762e](https://github.com/PQCrypta/pqcrypta-proxy/commit/41e762e40ce9e0d2298a88856622d4c6cecbae61))
+* **security:** every key, nonce and token is drawn from AWS-LC's DRBG (secure_random); rand is kept for choices that protect nothing ([41e762e](https://github.com/PQCrypta/pqcrypta-proxy/commit/41e762e40ce9e0d2298a88856622d4c6cecbae61))
+
 ## [0.31.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.31.0...v0.31.1) (2026-12-04)
 
 
