@@ -1353,6 +1353,18 @@ impl Proxy {
         wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>,
         wtransport::Connection,
     ) {
+        self.webtransport_with(path, &[]).await
+    }
+
+    /// [`Self::webtransport`], the CONNECT carrying `headers` too
+    async fn webtransport_with(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (
+        wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>,
+        wtransport::Connection,
+    ) {
         let config = wtransport::ClientConfig::builder()
             .with_bind_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .with_custom_tls(self.client_tls(b"h3"))
@@ -1360,7 +1372,11 @@ impl Proxy {
             .build();
         let endpoint = wtransport::Endpoint::client(config).unwrap();
         let url = format!("https://localhost:{}{path}", self.https.port());
-        let conn = tokio::time::timeout(Duration::from_secs(10), endpoint.connect(url))
+        let mut options = wtransport::endpoint::ConnectOptions::builder(url);
+        for (name, value) in headers {
+            options = options.add_header(*name, *value);
+        }
+        let conn = tokio::time::timeout(Duration::from_secs(10), endpoint.connect(options.build()))
             .await
             .expect("the session opens in time")
             .unwrap_or_else(|e| panic!("{path}: {e}\n{}", self.log()));
@@ -3831,4 +3847,296 @@ async fn the_proxy_serves_on_the_sockets_its_socket_unit_names() {
         StatusCode::OK,
         "over a passed UDP socket"
     );
+}
+
+/// Media over QUIC through the proxy's own entrance, as a browser and an
+/// origin reach it: WebTransport sessions to `/moq` on the HTTP/3 port
+mod media_over_quic {
+    use super::*;
+    use bytes::Bytes;
+    use pqcrypta_proxy::moq::auth::PublishAuth;
+    use pqcrypta_proxy::moq::codec::{read_vi64, Location, Namespace, TrackName};
+    use pqcrypta_proxy::moq::data::{
+        encode_subgroup_object, Delivery, FetchEntry, FetchState, Object, ObjectStatus,
+        SubgroupHeader, SubgroupIdMode, STREAM_FETCH_HEADER,
+    };
+    use pqcrypta_proxy::moq::message::{
+        self, allowed, read_frame, Context, GroupOrder, LocationFilter, Message, Params, Publish,
+        Setup, Token, TrackRequest,
+    };
+    use pqcrypta_proxy::moq::version::Version;
+    use tokio::io::BufReader;
+
+    const V: Version = Version::Draft23;
+    const ALIAS: u64 = 1;
+
+    /// One MOQT session over WebTransport, with both control streams
+    struct Session {
+        _endpoint: wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>,
+        conn: wtransport::Connection,
+        _control: wtransport::SendStream,
+        _server_control: BufReader<wtransport::RecvStream>,
+        next_id: u64,
+    }
+
+    impl Session {
+        /// A session offering draft 23, SETUP exchanged
+        async fn open(proxy: &Proxy) -> Self {
+            let offer = format!("\"{}\"", V.alpn());
+            let (endpoint, conn) = proxy
+                .webtransport_with("/moq", &[("wt-available-protocols", &offer)])
+                .await;
+            let mut control = conn.open_uni().await.unwrap().await.unwrap();
+            control
+                .write_all(&Message::Setup(Setup::default()).encode(V))
+                .await
+                .unwrap();
+            let mut server = BufReader::new(
+                tokio::time::timeout(WAIT, conn.accept_uni())
+                    .await
+                    .expect("the relay's control stream")
+                    .unwrap(),
+            );
+            let (kind, _) = read_frame(&mut server, V, 1 << 20)
+                .await
+                .unwrap()
+                .expect("SETUP");
+            assert_eq!(kind, message::SETUP);
+            Self {
+                _endpoint: endpoint,
+                conn,
+                _control: control,
+                _server_control: server,
+                next_id: 0,
+            }
+        }
+
+        /// A request on a stream of its own, and the first answer
+        async fn request(
+            &mut self,
+            make: impl FnOnce(u64) -> Message,
+        ) -> (u64, wtransport::SendStream, Message) {
+            let id = self.next_id;
+            self.next_id += 2;
+            let (mut send, recv) = self.conn.open_bi().await.unwrap().await.unwrap();
+            send.write_all(&make(id).encode(V)).await.unwrap();
+            let mut recv = BufReader::new(recv);
+            let (kind, body) = tokio::time::timeout(WAIT, read_frame(&mut recv, V, 1 << 20))
+                .await
+                .expect("an answer in time")
+                .unwrap()
+                .expect("an answer");
+            let ctx = Context {
+                ok_allows: allowed::ok_with_largest(),
+                ok_properties: true,
+                ..Context::default()
+            };
+            (
+                id,
+                send,
+                Message::decode(kind, &body, V, &ctx).expect("well formed"),
+            )
+        }
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    const fn object(group: u64, id: u64, payload: &'static [u8]) -> Object {
+        Object {
+            location: Location::new(group, id),
+            delivery: Delivery::Subgroup(0),
+            priority: 64,
+            status: ObjectStatus::Normal,
+            properties: Bytes::new(),
+            payload: Bytes::from_static(payload),
+        }
+    }
+
+    /// A publisher of `track`, its PUBLISH accepted with a token signed by
+    /// `key`, and the PUBLISH's request stream
+    async fn publisher(
+        proxy: &Proxy,
+        key: &str,
+        track: &TrackName,
+    ) -> (Session, wtransport::SendStream) {
+        let expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        let token = PublishAuth::new(key.as_bytes()).issue(&track.namespace, expiry);
+        let mut publisher = Session::open(proxy).await;
+        let (_, publishing, ok) = publisher
+            .request(|id| {
+                Message::Publish(Publish {
+                    request_id: id,
+                    track: track.clone(),
+                    track_alias: ALIAS,
+                    params: Params {
+                        auth_tokens: vec![Token::UseValue {
+                            kind: 0,
+                            value: Bytes::from(token),
+                        }],
+                        ..Params::default()
+                    },
+                    properties: Bytes::new(),
+                })
+            })
+            .await;
+        assert!(
+            matches!(ok, Message::RequestOk { .. }),
+            "PUBLISH_OK: {ok:?}"
+        );
+        (publisher, publishing)
+    }
+
+    /// Until `TRACK_STATUS` says the relay holds `track` up to `largest`
+    async fn wait_for(session: &mut Session, track: &TrackName, largest: Location) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let (_, _s, status) = session
+                .request(|id| {
+                    Message::TrackStatus(TrackRequest {
+                        request_id: id,
+                        track: track.clone(),
+                        params: Params::default(),
+                    })
+                })
+                .await;
+            if matches!(status, Message::RequestOk { ref params, .. } if params.largest_object == Some(largest))
+            {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the relay holds {largest:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A group's objects on a subgroup stream of their own
+    async fn publish_group(session: &Session, group: u64, objects: &[Object]) {
+        let mut stream = session.conn.open_uni().await.unwrap().await.unwrap();
+        let mut wire = Vec::new();
+        SubgroupHeader {
+            track_alias: ALIAS,
+            group,
+            subgroup: SubgroupIdMode::Zero,
+            priority: Some(64),
+            properties: false,
+            end_of_group: false,
+            first_object: true,
+        }
+        .encode(&mut wire);
+        let mut prior = None;
+        for o in objects {
+            encode_subgroup_object(&mut wire, prior, o, false);
+            prior = Some(o.location.object);
+        }
+        stream.write_all(&wire).await.unwrap();
+        stream.finish().await.unwrap();
+    }
+
+    /// The payloads a fill fetch stream for request `id` carries
+    async fn fill_of(session: &Session, id: u64) -> Vec<Bytes> {
+        let recv = tokio::time::timeout(WAIT, session.conn.accept_uni())
+            .await
+            .expect("a fill stream")
+            .unwrap();
+        let mut r = BufReader::new(recv);
+        assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
+        assert_eq!(
+            read_vi64(&mut r).await.unwrap(),
+            Some(id),
+            "the subscription's"
+        );
+        let mut state = FetchState::default();
+        let mut payloads = Vec::new();
+        while let Some(entry) = state
+            .read(&mut r, GroupOrder::Ascending, V, 1 << 20)
+            .await
+            .unwrap()
+        {
+            if let FetchEntry::Object(o) = entry {
+                payloads.push(o.payload);
+            }
+        }
+        payloads
+    }
+
+    /// A publisher's track joined by a subscriber at its current group, as
+    /// /music/ joins one: the subscription from the Next Object, the fill
+    /// from the current group's start (section 3.5); then the next group
+    /// arrives on the subscription
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_track_is_joined_at_its_current_group_over_webtransport() {
+        let (backend, _) = backend().await;
+        let key = pqcrypta_proxy::secure_random::alphanumeric(40);
+        let proxy = Proxy::start_with(backend, |config, _| {
+            format!("{config}\n[moq]\nenabled = true\npublish_key = \"{key}\"\n")
+        })
+        .await;
+        let track = TrackName {
+            namespace: Namespace(vec![
+                Bytes::from_static(b"e2e"),
+                Bytes::from_static(b"music"),
+            ]),
+            name: Bytes::from_static(b"catalog"),
+        };
+        let (publisher, _publishing) = publisher(&proxy, &key, &track).await;
+        publish_group(
+            &publisher,
+            0,
+            &[object(0, 0, b"zero"), object(0, 1, b"one")],
+        )
+        .await;
+        publish_group(
+            &publisher,
+            1,
+            &[object(1, 0, b"two"), object(1, 1, b"three")],
+        )
+        .await;
+
+        let mut subscriber = Session::open(&proxy).await;
+        wait_for(&mut subscriber, &track, Location::new(1, 1)).await;
+        let (id, _subscription, ok) = subscriber
+            .request(|id| {
+                Message::Subscribe(TrackRequest {
+                    request_id: id,
+                    track: track.clone(),
+                    params: Params {
+                        location_filter: Some(LocationFilter::NextObject),
+                        fill: Some(Box::new(Params {
+                            location_filter: Some(LocationFilter::RelativeStart { start_group: 1 }),
+                            ..Params::default()
+                        })),
+                        ..Params::default()
+                    },
+                })
+            })
+            .await;
+        assert!(
+            matches!(ok, Message::SubscribeOk { .. }),
+            "SUBSCRIBE_OK: {ok:?}"
+        );
+        assert_eq!(
+            fill_of(&subscriber, id).await,
+            [Bytes::from_static(b"two"), Bytes::from_static(b"three")],
+            "the current group, from its start"
+        );
+
+        // The next group comes on the subscription, from the Next Object
+        publish_group(&publisher, 2, &[object(2, 0, b"four")]).await;
+        let recv = tokio::time::timeout(WAIT, subscriber.conn.accept_uni())
+            .await
+            .expect("the next group's stream")
+            .unwrap();
+        let mut r = BufReader::new(recv);
+        let flags = read_vi64(&mut r).await.unwrap().unwrap();
+        let header = SubgroupHeader::read(flags, &mut r)
+            .await
+            .expect("a SUBGROUP_HEADER");
+        assert_eq!(header.group, 2, "the group after the fill");
+    }
 }
