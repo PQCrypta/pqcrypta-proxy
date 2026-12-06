@@ -1198,13 +1198,9 @@ async fn renewal_plan(
     )
 }
 
-/// Why the CA refused an order: the order's own problem and each failed
-/// challenge's, whose detail says what the validators saw (a timeout, a wrong
-/// response, a CAA record, a DNS failure). Without it every refusal read the
-/// same, whatever caused it.
-#[cfg(feature = "acme")]
 /// An ACME account client trusting what `acme.directory_ca` names for the
 /// server's TLS certificate, or the system's roots
+#[cfg(feature = "acme")]
 fn account_builder(config: &AcmeConfig) -> anyhow::Result<instant_acme::AccountBuilder> {
     Ok(match &config.directory_ca {
         Some(ca) => Account::builder_with_root(ca)
@@ -1213,6 +1209,11 @@ fn account_builder(config: &AcmeConfig) -> anyhow::Result<instant_acme::AccountB
     })
 }
 
+/// Why the CA refused an order: the order's own problem and each failed
+/// challenge's, whose detail says what the validators saw (a timeout, a wrong
+/// response, a CAA record, a DNS failure). Without it every refusal read the
+/// same, whatever caused it.
+#[cfg(feature = "acme")]
 async fn invalid_order_reasons(order: &mut instant_acme::Order) -> String {
     let mut reasons = Vec::new();
     if let Some(problem) = &order.state().error {
