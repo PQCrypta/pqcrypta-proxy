@@ -182,6 +182,11 @@ backend = "127.0.0.1:1"
 
 [advanced_rate_limiting.route_limits.route]
 
+[acme.dns_update]
+server = "127.0.0.1:53"
+key_name = "acme"
+secret_file = "/etc/pqcrypta/acme/dns-update.key"
+
 [[advanced_rate_limiting.composite_keys]]
 name = "composite"
 keys = ["source_ip"]

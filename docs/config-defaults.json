@@ -8,6 +8,7 @@
     "check_interval_hours": 12,
     "ct_log_list": "https://www.gstatic.com/ct/log_list/v3/log_list.json",
     "ct_logs": [],
+    "directory_ca": null,
     "directory_url": "https://acme-v02.api.letsencrypt.org/directory",
     "dns_update": null,
     "domains": [],
