@@ -3782,13 +3782,30 @@ async fn the_proxy_serves_on_the_sockets_its_socket_unit_names() {
                 }
             });
             // The datagram sockets from one activator, the stream sockets from
-            // a second it starts, which passes the first's through
+            // a second it starts, which passes the first's through. An
+            // activator starts its command with a clean environment, as a
+            // service manager does: each passes this test's on by name, so the
+            // proxy runs as it would started directly (the library path of the
+            // OpenSSL it links, the coverage profile it writes)
+            // (only the names it takes: one it refuses stops it starting
+            // anything, and a shell's exported functions are named BASH_FUNC_f%%)
+            let environment: Vec<std::ffi::OsString> = std::env::vars_os()
+                .filter(|(name, _)| {
+                    name.to_str().is_some_and(|n| {
+                        !n.starts_with(|c: char| c.is_ascii_digit())
+                            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                })
+                .flat_map(|(name, _)| ["-E".into(), name])
+                .collect();
             let mut command: Vec<std::ffi::OsString> =
                 vec![activate.clone().into(), "--datagram".into()];
+            command.extend(environment.iter().cloned());
             for address in &datagrams {
                 command.extend(["-l".into(), address.into()]);
             }
             command.push(activate.into());
+            command.extend(environment);
             for address in &streams {
                 command.extend(["-l".into(), address.into()]);
             }
