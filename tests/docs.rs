@@ -181,7 +181,6 @@ sni = "passthrough.example"
 backend = "127.0.0.1:1"
 
 [advanced_rate_limiting.route_limits.route]
-pattern = "/"
 
 [[advanced_rate_limiting.composite_keys]]
 name = "composite"

@@ -212,12 +212,47 @@ fn hmac_min_key_bytes(algorithm: &str) -> Option<usize> {
 }
 
 impl AdvancedRateLimitConfig {
+    /// The `route_limits` entry a request is held to, by its key: the one
+    /// whose pattern its path matches (the longest, where several do), or
+    /// else the one its route's name keys that has no pattern of its own.
+    #[must_use]
+    pub fn route_limit_for(&self, route: Option<&str>, path: &str) -> Option<&str> {
+        self.route_limits
+            .iter()
+            .filter(|(_, limits)| limits.matches(path))
+            .max_by(|(a, x), (b, y)| {
+                let len = |l: &RouteLimits| l.pattern.as_ref().map_or(0, String::len);
+                len(x).cmp(&len(y)).then_with(|| b.cmp(a))
+            })
+            .map(|(key, _)| key.as_str())
+            .or_else(|| {
+                let route = route?;
+                self.route_limits
+                    .get_key_value(route)
+                    .filter(|(_, limits)| limits.pattern.is_none())
+                    .map(|(key, _)| key.as_str())
+            })
+    }
+
     /// The JWT settings, as a start or a reload loads them: only HMAC
     /// algorithms, and a secret (when one is set) at least as long as each
     /// allowed algorithm's hash output (RFC 7518 section 3.2). A short key is
     /// a guessable one, and an empty key verifies tokens anyone can sign.
     pub fn validate(&self) -> anyhow::Result<()> {
         for (route, limits) in &self.route_limits {
+            if let Some(regex) = limits.pattern.as_deref().filter(|p| p.starts_with('^')) {
+                if regex.len() > MAX_ROUTE_PATTERN {
+                    return Err(anyhow::anyhow!(
+                        "advanced_rate_limiting.route_limits.{route}: a pattern of more than \
+                         {MAX_ROUTE_PATTERN} characters"
+                    ));
+                }
+                regex::Regex::new(regex).map_err(|e| {
+                    anyhow::anyhow!(
+                        "advanced_rate_limiting.route_limits.{route}: pattern {regex:?}: {e}"
+                    )
+                })?;
+            }
             if let Some(key) = limits
                 .key_override
                 .as_ref()
@@ -514,11 +549,41 @@ impl Default for PerKeyLimits {
     }
 }
 
+/// The longest `route_limits` pattern a configuration may give
+const MAX_ROUTE_PATTERN: usize = 1024;
+
+impl RouteLimits {
+    /// Whether `path` is one this limit's `pattern` names (a limit with no
+    /// pattern names none: it is chosen by its route)
+    fn matches(&self, path: &str) -> bool {
+        match self.pattern.as_deref() {
+            None => false,
+            Some(regex) if regex.starts_with('^') => self
+                .compiled
+                .get_or_init(|| regex::Regex::new(regex).ok())
+                .as_ref()
+                .is_some_and(|r| r.is_match(path)),
+            Some(prefix) => path.starts_with(prefix),
+        }
+    }
+}
+
 /// Per-route rate limits
+///
+/// Which requests one applies to ([`AdvancedRateLimitConfig::route_limit_for`]):
+/// with a `pattern`, every request whose path it matches, whatever route
+/// serves it; without one, every request of the route its key names.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteLimits {
-    /// Route pattern (path prefix or regex)
-    pub pattern: String,
+    /// The paths the limit applies to: a path prefix (`/api/login`), or a
+    /// regular expression when it starts with `^` (`^/api/v[0-9]+/login$`).
+    /// Absent, the limit's key names the route it applies to.
+    #[serde(default)]
+    pub pattern: Option<String>,
+
+    /// `pattern` as a regular expression, compiled once
+    #[serde(skip)]
+    compiled: std::sync::OnceLock<Option<regex::Regex>>,
 
     /// Per-key limits for this route
     #[serde(default)]
@@ -3707,7 +3772,8 @@ mod tests {
         config.route_limits.insert(
             "health".to_string(),
             RouteLimits {
-                pattern: "/health".to_string(),
+                pattern: Some("/health".to_string()),
+                compiled: std::sync::OnceLock::new(),
                 limits: PerKeyLimits {
                     requests_per_second: 1,
                     burst_size: 1,
@@ -3761,7 +3827,8 @@ mod tests {
         config.route_limits.insert(
             "login".to_string(),
             RouteLimits {
-                pattern: "/api/method/login".to_string(),
+                pattern: Some("/api/method/login".to_string()),
+                compiled: std::sync::OnceLock::new(),
                 limits: PerKeyLimits {
                     requests_per_second: 2,
                     burst_size: 2,
@@ -4847,12 +4914,71 @@ mod redis_limit_tests {
 }
 
 #[cfg(test)]
+mod route_limit_tests {
+    use super::*;
+
+    fn limits(pattern: Option<&str>) -> RouteLimits {
+        RouteLimits {
+            pattern: pattern.map(String::from),
+            compiled: std::sync::OnceLock::new(),
+            limits: PerKeyLimits::default(),
+            key_override: None,
+            exempt_keys: Vec::new(),
+        }
+    }
+
+    /// A pattern chooses by path, the longest where several match, a regex
+    /// when it starts with `^`; without one, the key names its route
+    #[test]
+    fn a_request_meets_the_limit_its_path_or_route_names() {
+        let mut config = AdvancedRateLimitConfig::default();
+        config
+            .route_limits
+            .insert("api".into(), limits(Some("/api/")));
+        config
+            .route_limits
+            .insert("login".into(), limits(Some("/api/login")));
+        config
+            .route_limits
+            .insert("versioned".into(), limits(Some("^/v[0-9]+/search$")));
+        config.route_limits.insert("admin".into(), limits(None));
+        config.validate().unwrap();
+        assert_eq!(
+            config.route_limit_for(Some("app"), "/api/login"),
+            Some("login")
+        );
+        assert_eq!(
+            config.route_limit_for(Some("app"), "/api/other"),
+            Some("api")
+        );
+        assert_eq!(
+            config.route_limit_for(None, "/v2/search"),
+            Some("versioned")
+        );
+        assert_eq!(config.route_limit_for(None, "/v2/search/x"), None);
+        assert_eq!(
+            config.route_limit_for(Some("admin"), "/anything"),
+            Some("admin")
+        );
+        assert_eq!(config.route_limit_for(Some("app"), "/anything"), None);
+        // A key that has a pattern is chosen by it, not by a route of that name
+        assert_eq!(config.route_limit_for(Some("login"), "/elsewhere"), None);
+
+        config
+            .route_limits
+            .insert("broken".into(), limits(Some("^/(unclosed")));
+        assert!(config.validate().is_err(), "a pattern that is no regex");
+    }
+}
+
+#[cfg(test)]
 mod trust_tests {
     use super::*;
 
     fn route(key_override: Option<RateLimitKeyType>, exempt: &str) -> RouteLimits {
         RouteLimits {
-            pattern: "/login".to_string(),
+            pattern: Some("/login".to_string()),
+            compiled: std::sync::OnceLock::new(),
             limits: PerKeyLimits {
                 requests_per_second: 1,
                 burst_size: 1,

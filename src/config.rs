@@ -5570,6 +5570,18 @@ impl ProxyConfig {
             self.doq.validate()?;
         }
         self.advanced_rate_limiting.validate()?;
+        // A route limit with no pattern is chosen by its route's name: one
+        // that names no route would apply to nothing, however strict
+        for (key, limits) in &self.advanced_rate_limiting.route_limits {
+            if limits.pattern.is_none()
+                && !self.routes.iter().any(|r| r.name.as_deref() == Some(key))
+            {
+                anyhow::bail!(
+                    "advanced_rate_limiting.route_limits.{key}: no pattern, and no route is \
+                     named {key:?}, so it would apply to nothing"
+                );
+            }
+        }
 
         // PQC passthrough conflict
         for route in &self.routes {

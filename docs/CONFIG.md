@@ -707,17 +707,23 @@ ML-inspired anomaly detection that learns normal traffic patterns.
 ### Per-Route Rate Limits
 
 ```toml
-[advanced_rate_limiting.route_limits.ROUTE_NAME]
+[advanced_rate_limiting.route_limits.NAME]
 ```
+
+A limit applies to every request whose path its `pattern` matches, whatever
+route serves it (where several patterns match, the longest); a limit with no
+`pattern` applies to every request of the route `NAME` names, and a
+configuration whose `NAME` is then no route's is refused. Each limit counts its
+requests apart from the global limits and from every other limit.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `pattern` | string | required | Route pattern (path prefix or regex) |
+| `pattern` | string? | `null` | The paths the limit applies to: a prefix (`/api/login`), or a regular expression when it starts with `^` (`^/api/v[0-9]+/login$`), compiled at load and refused there if it is not one |
 | `key_override` | string? | `null` | Override key resolution for this route |
 | `exempt_keys` | array[string] | `[]` | Addresses or verified JWT subjects exempt from rate limiting. A value a client writes or can imitate earns no exemption, and such a `key_override` with `exempt_keys` is refused at load |
 
 ```toml
-[advanced_rate_limiting.route_limits.ROUTE_NAME.limits]
+[advanced_rate_limiting.route_limits.NAME.limits]
 ```
 
 | Option | Type | Default | Description |

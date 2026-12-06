@@ -3749,62 +3749,59 @@ async fn proxy_handler(
         // The outer middleware checks rate limits before route resolution (route_name = None).
         // Routes listed in advanced_rate_limiting.route_limits get an additional targeted check
         // here, after route matching, using the route name as the limiter key.
-        if let Some(ref route_name) = route.name {
-            if state
-                .config
-                .advanced_rate_limiting
-                .route_limits
-                .contains_key(route_name.as_str())
-            {
-                // The connection's fingerprints, as the outer limiter has them:
-                // a route keyed on ja3 or ja4 (`key_override`) counted by IP
-                // without them
-                let fingerprint = |name: &str| {
-                    headers
-                        .get(name)
-                        .and_then(|v| v.to_str().ok())
-                        .map(String::from)
-                };
-                let route_ctx = build_context_from_request(
-                    client_addr.ip(),
-                    &headers,
-                    &path,
-                    method.as_str(),
-                    fingerprint("x-ja3-hash"),
-                    fingerprint("x-ja4-hash"),
-                    Some(route_name.clone()),
-                );
-                let verdict = state.rate_limiter.check(&route_ctx).await;
-                if let RateLimitResult::Blocked { reason } = &verdict {
-                    warn!(
-                        "route {:?} refused {}: {}",
-                        route_name,
-                        client_addr.ip(),
-                        reason
-                    );
-                    return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-                }
-                if let RateLimitResult::Limited {
-                    retry_after_ms,
+        if let Some(limit) = state
+            .config
+            .advanced_rate_limiting
+            .route_limit_for(route.name.as_deref(), &path)
+        {
+            // The connection's fingerprints, as the outer limiter has them:
+            // a route keyed on ja3 or ja4 (`key_override`) counted by IP
+            // without them
+            let fingerprint = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from)
+            };
+            let route_ctx = build_context_from_request(
+                client_addr.ip(),
+                &headers,
+                &path,
+                method.as_str(),
+                fingerprint("x-ja3-hash"),
+                fingerprint("x-ja4-hash"),
+                Some(limit.to_string()),
+            );
+            let verdict = state.rate_limiter.check(&route_ctx).await;
+            if let RateLimitResult::Blocked { reason } = &verdict {
+                warn!(
+                    "route limit {:?} refused {}: {}",
                     limit,
-                    ..
-                } = verdict
-                {
-                    let mut resp = (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "Rate limit exceeded for this endpoint",
-                    )
-                        .into_response();
-                    let h = resp.headers_mut();
-                    if let Ok(v) = HeaderValue::from_str(&(retry_after_ms / 1000).to_string()) {
-                        h.insert("retry-after", v);
-                    }
-                    if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
-                        h.insert("x-ratelimit-limit", v);
-                    }
-                    h.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
-                    return resp;
+                    client_addr.ip(),
+                    reason
+                );
+                return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+            }
+            if let RateLimitResult::Limited {
+                retry_after_ms,
+                limit,
+                ..
+            } = verdict
+            {
+                let mut resp = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Rate limit exceeded for this endpoint",
+                )
+                    .into_response();
+                let h = resp.headers_mut();
+                if let Ok(v) = HeaderValue::from_str(&(retry_after_ms / 1000).to_string()) {
+                    h.insert("retry-after", v);
                 }
+                if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
+                    h.insert("x-ratelimit-limit", v);
+                }
+                h.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+                return resp;
             }
         }
 

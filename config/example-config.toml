@@ -609,10 +609,11 @@ min_samples = 1000
 std_dev_multiplier = 3.0  # Requests > mean + 3*std_dev = anomaly
 
 # Per-route rate limits (uncomment to enable)
-# Each route can have its own rate limits with optional key override and exemptions
+# A limit with a `pattern` holds every request whose path it matches (a prefix,
+# or a regex starting with ^); one without holds the route its name names.
 
 # [advanced_rate_limiting.route_limits.api_heavy]
-# pattern = "/api/heavy"                    # Route pattern (path prefix or regex)
+# pattern = "/api/heavy"                    # path prefix, or a regex starting with ^
 # key_override = "api_key"                  # Override key resolution for this route
 # exempt_keys = ["192.0.2.10"]    # Addresses or verified JWT subjects exempt from rate limiting
 # [advanced_rate_limiting.route_limits.api_heavy.limits]
@@ -622,7 +623,7 @@ std_dev_multiplier = 3.0  # Requests > mean + 3*std_dev = anomaly
 # requests_per_hour = 5000
 
 # [advanced_rate_limiting.route_limits.public_api]
-# pattern = "/api/public/.*"
+# pattern = "^/api/public/"
 # [advanced_rate_limiting.route_limits.public_api.limits]
 # requests_per_second = 50
 # burst_size = 25
