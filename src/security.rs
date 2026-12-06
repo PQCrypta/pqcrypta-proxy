@@ -1061,6 +1061,7 @@ impl SecurityState {
             corpus: Arc::new(crate::fingerprint_corpus::Corpus::default()),
             crawler_verifier: Arc::new(arc_swap::ArcSwap::from_pointee(build_crawler_verifier(
                 config.security.crawler_published_ranges,
+                &config.security.crawler_ranges_cache,
             ))),
             circuit_breakers: Arc::new(DashMap::new()),
             config: security_config,
@@ -1329,9 +1330,12 @@ impl SecurityState {
         }
         *loaded = now;
         drop(loaded);
-        if previous.security.crawler_published_ranges != config.security.crawler_published_ranges {
+        if previous.security.crawler_published_ranges != config.security.crawler_published_ranges
+            || previous.security.crawler_ranges_cache != config.security.crawler_ranges_cache
+        {
             self.crawler_verifier.store(Arc::new(build_crawler_verifier(
                 config.security.crawler_published_ranges,
+                &config.security.crawler_ranges_cache,
             )));
         }
     }
@@ -4389,13 +4393,11 @@ fn compile_path_set(key: &str, paths: &[String]) -> regex::RegexSet {
     })
 }
 
-/// The crawler verifier: published ranges when switched on. Unit tests never
-/// fetch the feeds nor read the live cache.
-fn build_crawler_verifier(published_ranges: bool) -> CrawlerVerifier {
+/// The crawler verifier: published ranges, cached at `cache`, when switched
+/// on. Unit tests never fetch the feeds nor read the live cache.
+fn build_crawler_verifier(published_ranges: bool, cache: &std::path::Path) -> CrawlerVerifier {
     if published_ranges && !cfg!(test) {
-        CrawlerVerifier::with_published_ranges(std::path::Path::new(
-            crate::crawler_verify::RANGES_CACHE,
-        ))
+        CrawlerVerifier::with_published_ranges(cache)
     } else {
         CrawlerVerifier::new()
     }

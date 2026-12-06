@@ -3188,11 +3188,15 @@ pub struct SecurityConfig {
     pub tor_exit_refresh_secs: u64,
     /// Verify crawlers against the address ranges their operators publish
     /// (Google, Bing, DuckDuckGo, Apple, OpenAI, Perplexity, Common Crawl,
-    /// Ahrefs), fetched every six hours and cached in
-    /// `/var/lib/pqcrypta-proxy/state/crawler-ranges.json`. Off, crawlers are
+    /// Ahrefs), fetched every six hours and cached in `crawler_ranges_cache`.
+    /// Off, crawlers are
     /// verified by reverse DNS alone, which cannot verify DuckDuckBot.
     #[serde(default = "default_true")]
     pub crawler_published_ranges: bool,
+    /// Where the published crawler ranges are cached between refreshes and
+    /// restarts, in a directory the proxy's account writes.
+    /// scripts/detect_bots_from_logs.sh reads the default path.
+    pub crawler_ranges_cache: PathBuf,
     /// How many JA3s the classification cache holds for the request path,
     /// least recently seen evicted first.
     ///
@@ -3433,6 +3437,7 @@ impl Default for SecurityConfig {
             tor_exit_list_url: default_tor_exit_list_url(),
             tor_exit_refresh_secs: default_tor_exit_refresh_secs(),
             crawler_published_ranges: true,
+            crawler_ranges_cache: PathBuf::from(crate::crawler_verify::RANGES_CACHE),
         }
     }
 }

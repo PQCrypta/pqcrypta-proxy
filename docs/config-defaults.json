@@ -419,6 +419,7 @@
     },
     "connection_timeout_secs": 30,
     "crawler_published_ranges": true,
+    "crawler_ranges_cache": "/var/lib/pqcrypta-proxy/state/crawler-ranges.json",
     "dos_protection": true,
     "error_4xx_threshold": 100,
     "error_pages_path_prefix": "",

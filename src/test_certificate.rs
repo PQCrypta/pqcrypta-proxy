@@ -67,6 +67,19 @@ fn self_signed(
 /// Write the certificates for `hosts` into `dir`, which must exist,
 /// refusing to replace a file already there. The paths written.
 pub fn write(dir: &Path, hosts: &[String]) -> anyhow::Result<Vec<PathBuf>> {
+    // The directory too, when it is not there yet: its owner's alone, as it
+    // holds private keys
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
     let mut planned = Vec::new();
     for host in hosts {
         let stem = crate::acme::validate_domain_for_path(host)

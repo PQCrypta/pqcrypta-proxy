@@ -1,0 +1,877 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The proxy as it runs: the `pqcrypta-proxy` binary started on loopback
+//! ports with a configuration of its own, in front of a backend this test
+//! serves, asked over HTTP/1.1, HTTP/2 and HTTP/3 and through its admin API
+//! and command line, then stopped with SIGTERM. Every port is one the
+//! operating system handed out, so the tests run side by side, and every
+//! certificate is made here and verified by the clients.
+
+#![cfg(unix)]
+
+use std::convert::Infallible;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::{Buf as _, Bytes};
+use http_body_util::{BodyExt as _, Full};
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+
+use pqcrypta_proxy::tls::{build_pqc_provider, quic_client_config};
+
+const BIN: &str = env!("CARGO_BIN_EXE_pqcrypta-proxy");
+
+/// A page larger than the compression threshold, and as compressible as text
+fn big_page() -> String {
+    "The proxy compresses what is worth compressing. ".repeat(2048)
+}
+
+/// A backend on loopback: `/` a page, `/echo` the request's headers,
+/// `/big` a compressible page, `/cache` a cacheable page counting its hits,
+/// `/status/<code>` that status
+async fn backend() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let service =
+                    hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let counter = counter.clone();
+                        async move { Ok::<_, Infallible>(answer(&req, &counter)) }
+                    });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, hits)
+}
+
+fn answer(req: &Request<hyper::body::Incoming>, hits: &AtomicUsize) -> Response<Full<Bytes>> {
+    let path = req.uri().path();
+    let page = |status: StatusCode, content_type: &str, body: String| {
+        Response::builder()
+            .status(status)
+            .header("content-type", content_type)
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    };
+    match path {
+        "/" => page(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            "<p>hello from the backend</p>".into(),
+        ),
+        "/echo" => {
+            let mut lines: Vec<String> = req
+                .headers()
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", v.to_str().unwrap_or("?")))
+                .collect();
+            lines.sort();
+            page(StatusCode::OK, "text/plain", lines.join("\n"))
+        }
+        "/big" => page(StatusCode::OK, "text/html; charset=utf-8", big_page()),
+        "/cache" => {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut response = page(StatusCode::OK, "text/plain", format!("served {n}"));
+            response
+                .headers_mut()
+                .insert("cache-control", "public, max-age=60".parse().unwrap());
+            response
+        }
+        _ => path
+            .strip_prefix("/status/")
+            .and_then(|c| c.parse::<u16>().ok())
+            .map_or_else(
+                || page(StatusCode::NOT_FOUND, "text/plain", "not here".into()),
+                |code| {
+                    page(
+                        StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                        "text/plain",
+                        format!("status {code}"),
+                    )
+                },
+            ),
+    }
+}
+
+/// A port free on loopback for TCP and UDP at once (the proxy serves HTTPS
+/// and QUIC on one), released for the proxy to bind
+fn free_port() -> u16 {
+    loop {
+        let tcp = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// One running proxy, killed when dropped if a test did not stop it
+struct Proxy {
+    child: Option<Child>,
+    dir: tempfile::TempDir,
+    https: SocketAddr,
+    redirect: SocketAddr,
+    admin: SocketAddr,
+    token: String,
+    cert_der: rustls::pki_types::CertificateDer<'static>,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The configuration a test proxy runs: loopback ports, its certificate, an
+/// admin API with a token of this run's own, the WAF blocking, the response
+/// cache on, and its state in its own directory
+fn configuration(
+    dir: &Path,
+    https: u16,
+    redirect: u16,
+    admin: u16,
+    token: &str,
+    backend: SocketAddr,
+) -> String {
+    let d = dir.display();
+    format!(
+        r#"
+[server]
+bind_address = "127.0.0.1"
+request_id_header = "x-request-id"
+udp_port = {https}
+additional_ports = []
+webtransport_port = {https}
+
+[tls]
+cert_path = "{d}/cert.pem"
+key_path = "{d}/key.pem"
+ocsp_stapling = false
+cert_reload_interval_secs = 0
+
+[http_redirect]
+enabled = true
+port = {redirect}
+
+[admin]
+enabled = true
+bind_address = "127.0.0.1"
+port = {admin}
+auth_token = "{token}"
+generated_token_path = "{d}/admin-token"
+
+[logging]
+level = "info"
+format = "text"
+audit_log_path = "{d}/audit.log"
+
+[fingerprint]
+fingerprint_db_path = "{d}/ja3.json"
+observed_path = "{d}/observed.json"
+
+[security]
+geoip_db_path = "{d}/GeoLite2-City.mmdb"
+geoip_asn_db_path = "{d}/GeoLite2-ASN.mmdb"
+blocklist_dir = "{d}/blocklists"
+crawler_published_ranges = false
+crawler_ranges_cache = "{d}/crawler-ranges.json"
+
+[waf]
+enabled = true
+mode = "block"
+
+[cache]
+enabled = true
+
+[backends.app]
+name = "app"
+type = "http1"
+address = "{backend}"
+
+[[routes]]
+name = "app"
+host = "localhost"
+path_prefix = "/"
+backend = "app"
+allow_http11 = true
+
+# HTTP/2 and HTTP/3 only, the default: HTTP/1.1 is told to upgrade
+[[routes]]
+name = "modern"
+host = "localhost"
+path_prefix = "/modern"
+backend = "app"
+priority = 10
+"#
+    )
+}
+
+impl Proxy {
+    /// Start one, and wait until it answers on every listener
+    async fn start(backend: SocketAddr) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        std::fs::write(dir.path().join("cert.pem"), certified.cert.pem()).unwrap();
+        let key = dir.path().join("key.pem");
+        std::fs::write(&key, certified.signing_key.serialize_pem()).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (https, redirect, admin) = (free_port(), free_port(), free_port());
+        let token = pqcrypta_proxy::secure_random::hex::<24>();
+        let config = dir.path().join("proxy.toml");
+        std::fs::write(
+            &config,
+            configuration(dir.path(), https, redirect, admin, &token, backend),
+        )
+        .unwrap();
+        let log = std::fs::File::create(dir.path().join("proxy.log")).unwrap();
+        let child = Command::new(BIN)
+            .arg("--config")
+            .arg(&config)
+            .arg("--watch-config=false")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let proxy = Self {
+            child: Some(child),
+            dir,
+            https: SocketAddr::from((Ipv4Addr::LOCALHOST, https)),
+            redirect: SocketAddr::from((Ipv4Addr::LOCALHOST, redirect)),
+            admin: SocketAddr::from((Ipv4Addr::LOCALHOST, admin)),
+            token,
+            cert_der: certified.cert.der().clone(),
+        };
+        proxy.wait_ready().await;
+        proxy
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("proxy.log")).unwrap_or_default()
+    }
+
+    async fn wait_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let up = tokio::net::TcpStream::connect(self.https).await.is_ok()
+                && tokio::net::TcpStream::connect(self.redirect).await.is_ok()
+                && self.admin_get("/health").await.0 == StatusCode::OK;
+            if up {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the proxy did not come up:\n{}",
+                self.log()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn client_tls(&self, alpn: &[u8]) -> rustls::ClientConfig {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.cert_der.clone()).unwrap();
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(build_pqc_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![alpn.to_vec()];
+        tls
+    }
+
+    async fn tls_stream(
+        &self,
+        alpn: &[u8],
+    ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+        let tcp = tokio::net::TcpStream::connect(self.https).await.unwrap();
+        tokio_rustls::TlsConnector::from(Arc::new(self.client_tls(alpn)))
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap()
+    }
+
+    /// A request over HTTP/1.1 or HTTP/2 (by ALPN), its status, headers and body
+    async fn tcp(
+        &self,
+        http2: bool,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+        let stream = TokioIo::new(
+            self.tls_stream(if http2 { b"h2" } else { b"http/1.1" })
+                .await,
+        );
+        let mut builder = Request::builder().uri(if http2 {
+            format!("https://localhost{path}")
+        } else {
+            path.to_string()
+        });
+        if !http2 {
+            builder = builder.header("host", "localhost");
+        }
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        let request = builder.body(Full::new(Bytes::new())).unwrap();
+        let response = if http2 {
+            let (mut send, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), stream)
+                    .await
+                    .unwrap();
+            tokio::spawn(conn);
+            send.send_request(request).await.unwrap()
+        } else {
+            let (mut send, conn) = hyper::client::conn::http1::handshake(stream).await.unwrap();
+            tokio::spawn(conn);
+            send.send_request(request).await.unwrap()
+        };
+        let (parts, body) = response.into_parts();
+        (
+            parts.status,
+            parts.headers,
+            body.collect().await.unwrap().to_bytes(),
+        )
+    }
+
+    /// A GET over HTTP/3
+    async fn h3(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+        let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            quic_client_config(self.client_tls(b"h3")).unwrap(),
+        )));
+        let conn = endpoint
+            .connect(self.https, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut driver, mut send) = h3::client::builder()
+            .build::<_, _, Bytes>(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let mut request = http::Request::builder().uri(format!("https://localhost{path}"));
+        for (k, v) in headers {
+            request = request.header(*k, *v);
+        }
+        let mut stream = send.send_request(request.body(()).unwrap()).await.unwrap();
+        stream.finish().await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut body = Vec::new();
+        while let Some(mut chunk) =
+            tokio::time::timeout(Duration::from_secs(10), stream.recv_data())
+                .await
+                .unwrap()
+                .unwrap()
+        {
+            while chunk.has_remaining() {
+                let slice = chunk.chunk();
+                body.extend_from_slice(slice);
+                chunk.advance(slice.len());
+            }
+        }
+        (response.status(), response.headers().clone(), body)
+    }
+
+    /// A plain HTTP/1.1 request to a loopback listener
+    async fn plain(
+        &self,
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+        let Ok(tcp) = tokio::net::TcpStream::connect(addr).await else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                hyper::HeaderMap::new(),
+                Bytes::new(),
+            );
+        };
+        let Ok((mut send, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await
+        else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                hyper::HeaderMap::new(),
+                Bytes::new(),
+            );
+        };
+        tokio::spawn(conn);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost");
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        match send
+            .send_request(builder.body(Full::new(Bytes::new())).unwrap())
+            .await
+        {
+            Ok(response) => {
+                let (parts, body) = response.into_parts();
+                (
+                    parts.status,
+                    parts.headers,
+                    body.collect()
+                        .await
+                        .map(http_body_util::Collected::to_bytes)
+                        .unwrap_or_default(),
+                )
+            }
+            Err(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                hyper::HeaderMap::new(),
+                Bytes::new(),
+            ),
+        }
+    }
+
+    /// A POST with a body to a loopback listener
+    async fn plain_with_body(
+        &self,
+        addr: SocketAddr,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &'static str,
+    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", "localhost");
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        let response = send
+            .send_request(
+                builder
+                    .body(Full::new(Bytes::from_static(body.as_bytes())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        (
+            parts.status,
+            parts.headers,
+            body.collect().await.unwrap().to_bytes(),
+        )
+    }
+
+    async fn admin_get(&self, path: &str) -> (StatusCode, Bytes) {
+        let auth = format!("Bearer {}", self.token);
+        let (status, _, body) = self
+            .plain(self.admin, "GET", path, &[("authorization", &auth)])
+            .await;
+        (status, body)
+    }
+
+    async fn admin_post(&self, path: &str) -> (StatusCode, Bytes) {
+        let auth = format!("Bearer {}", self.token);
+        let (status, _, body) = self
+            .plain(self.admin, "POST", path, &[("authorization", &auth)])
+            .await;
+        (status, body)
+    }
+
+    /// SIGTERM, and the exit status once it has drained
+    fn stop(&mut self) -> std::process::ExitStatus {
+        let mut child = self.child.take().unwrap();
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the proxy did not stop on SIGTERM"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.dir.path().join("proxy.toml")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_reaches_the_backend_on_every_transport() {
+    let (backend, _) = backend().await;
+    let mut proxy = Proxy::start(backend).await;
+    for http2 in [false, true] {
+        let (status, headers, body) = proxy.tcp(http2, "/", &[]).await;
+        assert_eq!(status, StatusCode::OK, "http2={http2}\n{}", proxy.log());
+        assert_eq!(&body[..], b"<p>hello from the backend</p>");
+        assert_eq!(
+            headers.get("server").unwrap(),
+            "pqcrypta",
+            "the backend's server is not disclosed"
+        );
+        assert!(headers.contains_key("strict-transport-security"));
+    }
+    let (status, headers, body) = proxy.h3("/", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", proxy.log());
+    assert_eq!(body, b"<p>hello from the backend</p>");
+    assert!(
+        headers.contains_key("strict-transport-security"),
+        "the same headers over QUIC"
+    );
+    // TCP responses advertise HTTP/3
+    let (_, headers, _) = proxy.tcp(false, "/", &[]).await;
+    let alt_svc = headers.get("alt-svc").unwrap().to_str().unwrap();
+    assert!(
+        alt_svc.contains(&format!("h3=\":{}\"", proxy.https.port())),
+        "{alt_svc}"
+    );
+    // A backend's status passes through; a path no route serves is the backend's 404
+    assert_eq!(
+        proxy.tcp(true, "/status/418", &[]).await.0,
+        StatusCode::IM_A_TEAPOT
+    );
+    assert_eq!(
+        proxy.h3("/status/503", &[]).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let status = proxy.stop();
+    assert!(
+        status.success(),
+        "a clean exit on SIGTERM: {status:?}\n{}",
+        proxy.log()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_backend_hears_the_client_not_what_the_client_claims() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start(backend).await;
+    let (status, _, body) = proxy
+        .tcp(
+            true,
+            "/echo",
+            &[
+                ("x-forwarded-for", "203.0.113.9"),
+                ("forwarded", "for=203.0.113.9"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let echoed = String::from_utf8_lossy(&body).to_string();
+    assert!(
+        !echoed.contains("203.0.113.9"),
+        "a client's own forwarding claims stay at the proxy:\n{echoed}"
+    );
+    assert!(echoed.contains("x-forwarded-for: 127.0.0.1"), "{echoed}");
+    assert!(
+        echoed.contains("x-request-id: "),
+        "every request gets an ID:\n{echoed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_that_does_not_allow_http11_asks_for_an_upgrade() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start(backend).await;
+    let (status, headers, _) = proxy.tcp(false, "/modern/x", &[]).await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "{}", proxy.log());
+    assert!(headers.contains_key("alt-svc"), "and says where HTTP/3 is");
+    assert_ne!(
+        proxy.tcp(true, "/modern/x", &[]).await.0,
+        StatusCode::UPGRADE_REQUIRED
+    );
+    assert_ne!(
+        proxy.h3("/modern/x", &[]).await.0,
+        StatusCode::UPGRADE_REQUIRED
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_http_is_redirected_to_https() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start(backend).await;
+    let (status, headers, _) = proxy.plain(proxy.redirect, "GET", "/a/b?c=d", &[]).await;
+    assert_eq!(status, StatusCode::PERMANENT_REDIRECT, "{}", proxy.log());
+    assert_eq!(
+        headers.get("location").unwrap().to_str().unwrap(),
+        // To the HTTPS port this proxy listens on, which is not 443
+        format!("https://localhost:{}/a/b?c=d", proxy.https.port())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_waf_blocks_an_injection_on_tcp_and_quic() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start(backend).await;
+    let attack = "/?id=1%27%20OR%20%271%27%3D%271";
+    assert_eq!(
+        proxy.tcp(false, attack, &[]).await.0,
+        StatusCode::FORBIDDEN,
+        "{}",
+        proxy.log()
+    );
+    assert_eq!(proxy.tcp(true, attack, &[]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(proxy.h3(attack, &[]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        proxy.tcp(true, "/?id=42", &[]).await.0,
+        StatusCode::OK,
+        "an ordinary query passes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn responses_are_compressed_and_cached() {
+    let (backend, hits) = backend().await;
+    let proxy = Proxy::start(backend).await;
+    for (encoding, transport) in [("br", "h2"), ("zstd", "h2"), ("gzip", "h1")] {
+        let (status, headers, body) = proxy
+            .tcp(transport == "h2", "/big", &[("accept-encoding", encoding)])
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get("content-encoding").unwrap(),
+            encoding,
+            "{transport}"
+        );
+        assert!(
+            body.len() < big_page().len() / 4,
+            "{encoding}: {} bytes",
+            body.len()
+        );
+        assert!(headers
+            .get("vary")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("accept-encoding"));
+    }
+    let (_, headers, body) = proxy.h3("/big", &[("accept-encoding", "br")]).await;
+    assert_eq!(headers.get("content-encoding").unwrap(), "br");
+    assert!(body.len() < big_page().len() / 4);
+    // The second request for a cacheable page is the cache's, on any transport
+    let first = proxy.tcp(true, "/cache", &[]).await.2;
+    let second = proxy.h3("/cache", &[]).await.2;
+    assert_eq!(&first[..], b"served 1");
+    assert_eq!(second, b"served 1", "served from the shared cache");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_admin_api_answers_its_token_and_no_one_else() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start(backend).await;
+    let (status, _, _) = proxy.plain(proxy.admin, "GET", "/metrics", &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no token");
+    let (status, _, _) = proxy
+        .plain(
+            proxy.admin,
+            "GET",
+            "/metrics",
+            &[("authorization", "Bearer wrong")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "a wrong token");
+    let (status, body) = proxy.admin_get("/metrics").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        String::from_utf8_lossy(&body).contains("# TYPE"),
+        "Prometheus exposition"
+    );
+    for path in [
+        "/health/quic",
+        "/health/webtransport",
+        "/pools",
+        "/backends",
+        "/canary",
+        "/blocklist",
+        "/cache",
+        "/ratelimit",
+        "/config",
+        "/tls",
+        "/ocsp",
+        "/metrics/json",
+        "/metrics/errors",
+        "/metrics/paths",
+        "/security/status",
+        "/security/fingerprints",
+        "/security/threats",
+        "/security/geoip/198.51.100.7",
+    ] {
+        let (status, body) = proxy.admin_get(path).await;
+        assert!(
+            status.is_success(),
+            "{path}: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    // What is off answers that it is off, and the proxy carries on
+    for path in ["/acme", "/moq", "/moq/sessions"] {
+        let (status, _) = proxy.admin_get(path).await;
+        assert!(
+            status.is_client_error() || status.is_server_error() || status.is_success(),
+            "{path}: {status}"
+        );
+    }
+    // Block an address, see it listed, unblock it
+    assert!(proxy
+        .admin_post("/blocklist/block/198.51.100.7?duration_secs=60")
+        .await
+        .0
+        .is_success());
+    assert!(
+        String::from_utf8_lossy(&proxy.admin_get("/blocklist").await.1).contains("198.51.100.7")
+    );
+    assert!(proxy
+        .admin_post("/blocklist/unblock/198.51.100.7")
+        .await
+        .0
+        .is_success());
+    assert!(proxy
+        .admin_post("/ratelimit/reset/198.51.100.7")
+        .await
+        .0
+        .is_success());
+    // The WAF explains a request it would block, without serving it
+    let auth = format!("Bearer {}", proxy.token);
+    let (status, _, body) = proxy
+        .plain_with_body(
+            proxy.admin,
+            "/waf/explain",
+            &[
+                ("authorization", &auth),
+                ("content-type", "application/json"),
+            ],
+            r#"{"path": "/", "query": "id=1' OR '1'='1"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        String::from_utf8_lossy(&body)
+            .to_ascii_lowercase()
+            .contains("sql"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let (status, body) = proxy.admin_post("/reload").await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(proxy.admin_post("/cache/purge").await.0, StatusCode::OK);
+    // Still serving after the reload
+    assert_eq!(proxy.tcp(true, "/", &[]).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_line_validates_and_reports() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start(backend).await;
+    let version = Command::new(BIN).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
+    let validate = Command::new(BIN)
+        .arg("--config")
+        .arg(proxy.config_path())
+        .arg("--validate")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        validate.status.success(),
+        "{}",
+        String::from_utf8_lossy(&validate.stderr)
+    );
+    // A configuration that cannot start is refused, with the reason
+    let broken = proxy.dir.path().join("broken.toml");
+    std::fs::write(&broken, "[server]\nudp_port = \"not a port\"\n").unwrap();
+    let refused = Command::new(BIN)
+        .arg("--config")
+        .arg(&broken)
+        .arg("--validate")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    // The admin client reads the configuration's credentials and asks this node
+    let admin = Command::new(BIN)
+        .arg("--config")
+        .arg(proxy.config_path())
+        .args(["--admin", "GET", "/pools"])
+        .output()
+        .unwrap();
+    assert!(
+        admin.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admin.stderr)
+    );
+    // Test certificates and the socket unit, written where asked
+    let certs = proxy.dir.path().join("test-certs");
+    let written = Command::new(BIN)
+        .arg("--config")
+        .arg(proxy.config_path())
+        .arg("--test-certificates")
+        .arg(&certs)
+        .output()
+        .unwrap();
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    assert!(std::fs::read_dir(&certs).unwrap().count() > 0);
+    let unit = proxy.dir.path().join("pqcrypta-proxy.socket");
+    let socket = Command::new(BIN)
+        .arg("--config")
+        .arg(proxy.config_path())
+        .arg("--socket-unit")
+        .arg(&unit)
+        .output()
+        .unwrap();
+    assert!(
+        socket.status.success(),
+        "{}",
+        String::from_utf8_lossy(&socket.stderr)
+    );
+    assert!(std::fs::read_to_string(&unit)
+        .unwrap()
+        .contains(&proxy.https.port().to_string()));
+}

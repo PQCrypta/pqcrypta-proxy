@@ -509,12 +509,13 @@ const MAX_LANGUAGE_RANGES: usize = 32;
 /// The longest translated message, in bytes
 pub const MAX_MESSAGE_BYTES: usize = 1000;
 
-/// The translation to answer in: of `translations`, the one the browser's
-/// `Accept-Language` ranks highest (RFC 9110 §12.5.4), by weight and then by
-/// the order it lists them. A range takes a translation of the same tag
-/// first, then English when it asks for English, then a translation of the
-/// same language (`de-AT` takes `de`, `pt` takes `pt-BR`). `None`, English,
-/// when nothing configured is asked for, for `*`, and without the header.
+/// The translation the browser's `Accept-Language` ranks highest.
+///
+/// Ranges are taken by weight, then in the order the header lists them
+/// (RFC 9110 §12.5.4). A range takes a translation of the same tag first,
+/// then English when it asks for English, then a translation of the same
+/// language (`de-AT` takes `de`, `pt` takes `pt-BR`). `None`, English, when
+/// nothing configured is asked for, for `*`, and without the header.
 pub fn negotiate<'a>(
     accept_language: Option<&str>,
     translations: &'a BTreeMap<String, Messages>,
