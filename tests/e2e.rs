@@ -2003,7 +2003,7 @@ async fn routes_do_what_their_settings_say() {
     let (backend, _) = backend().await;
     let dead = free_port();
     let proxy = Proxy::start_with(backend, |config, _| {
-        config
+        config.replace("level = \"info\"", "level = \"debug\"")
             + &format!(
                 r#"
 [backends.dead]
