@@ -1,4 +1,9 @@
 #!/bin/bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Weekly refresh of the JA3/JA4 fingerprint database and the GeoLite2
 # databases, the distribution point for every pqcrypta-proxy runtime data file
 # across the fleet, and the check that each node's config is what

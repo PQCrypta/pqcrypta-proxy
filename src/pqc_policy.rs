@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What a classical key exchange means to this server (`pqc.downgrade_action`).
 //!
 //! With `[pqc]` enabled every listener prefers a post-quantum group whatever

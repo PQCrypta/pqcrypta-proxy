@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Is the spread a steady-state problem?
 #
 # The values look bimodal — a cluster near 18k with jumps to 24k — which is the

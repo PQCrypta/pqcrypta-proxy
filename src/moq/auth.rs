@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Who may publish through the relay, and the per-session token cache
 //! (draft-ietf-moq-transport sections 7.7 and 8.9).
 //!

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! How long a request body may take to arrive.
 //!
 //! A body is given `security.body_timeout_secs` to start with and earns one

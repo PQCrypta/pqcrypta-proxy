@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Proof that the control-stream read-proof answers in both directions.
 //!
 //! The probe decides, for every correctness test whose anomaly rides the

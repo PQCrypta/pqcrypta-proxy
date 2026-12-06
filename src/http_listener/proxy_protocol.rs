@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! PROXY protocol: emitting v2 to backends, and reading v1 or v2 from a load
 //! balancer in front of the proxy.
 //!

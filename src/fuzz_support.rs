@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Mutation fuzzing for the parsers that read raw client bytes.
 //!
 //! Release builds use `panic = "abort"`, so a panic anywhere a client's bytes

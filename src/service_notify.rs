@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The service manager's notification protocol (`sd_notify(3)`).
 //!
 //! The proxy says when it is serving (`READY=1`, after its listeners are up and

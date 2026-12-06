@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! RFC 8879 certificate compression policy.
 //!
 //! Two TLS stacks terminate traffic here and they enable this in completely

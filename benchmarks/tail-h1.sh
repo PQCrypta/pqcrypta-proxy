@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # The HTTP/1.1 64 KB request-time tail on both proxies: h2load min/max/mean/sd.
 set -uo pipefail
 . /root/bench/benchlib.sh

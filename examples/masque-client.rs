@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A minimal, complete MASQUE (RFC 9298 CONNECT-UDP) client.
 //!
 //! Exists because there is almost nowhere to point one. CONNECT-UDP is well

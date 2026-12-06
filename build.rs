@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Records the commit a binary is built from, so `--version` names it.
 //!
 //! The benchmark exports took the commit as a typed argument, and one run was

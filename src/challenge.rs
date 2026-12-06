@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A proof-of-work challenge in front of a browser the proxy would otherwise
 //! refuse on a heuristic (`[security.challenge]`).
 //!

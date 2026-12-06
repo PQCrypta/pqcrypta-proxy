@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The proxy's own memory, as its cgroup accounts it, and what the proxy
 //! gives up when that runs short.
 //!

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! WebTransport over HTTP/3: a session's flow control, and the capsules its
 //! CONNECT stream carries (draft-ietf-webtrans-http3-17 sections 5 and 6).
 //!

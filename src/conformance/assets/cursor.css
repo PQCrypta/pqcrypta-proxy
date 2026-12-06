@@ -1,3 +1,9 @@
+/*
+ * SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+ *
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ */
+
 /* Conformance cursor: a session, with its results trailing behind it.
  *
  * The head is the test currently running. The chips behind it are verdicts

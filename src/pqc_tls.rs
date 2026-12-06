@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Post-Quantum Cryptography TLS Provider
 //!
 //! Implements hybrid PQC key exchange using OpenSSL 3.5+ with native ML-KEM support.

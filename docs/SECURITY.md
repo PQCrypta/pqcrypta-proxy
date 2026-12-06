@@ -4,8 +4,9 @@ This document provides security hardening guidelines, operational best practices
 
 To report a vulnerability, see the repository's [security policy](../SECURITY.md): privately, never in a public issue.
 
-**Last Updated**: 2026-01-25
-**Status**: All security features implemented with hardening release
+Why the proxy meets its security requirements, and what it does not promise,
+is in [ASSURANCE-CASE.md](ASSURANCE-CASE.md); this guide is how to deploy and
+run it so that it does.
 
 ## Security Features Status
 
@@ -146,11 +147,11 @@ x_quantum_resistant = "ML-KEM-1024, ML-DSA-87, X25519MLKEM768"
 x_security_level = "Post-Quantum Ready"
 ```
 
-**Note:** The proxy automatically replaces backend `Server` headers with `PQCProxy v0.1.0` to hide backend identity.
+**Note:** The proxy replaces a backend's `Server` header with its own, `pqcrypta` by default (`server_header`): a product name and no version, so neither the backend nor the proxy's release is disclosed.
 
 ### Post-Quantum Cryptography
 
-- [ ] **Install OpenSSL 3.5+** with OQS provider
+- [ ] **Install OpenSSL 3.5 or later**, which has ML-KEM natively (the OQS provider only for `pqc.experimental_groups`)
 - [ ] **Enable hybrid PQC** (combines classical + quantum-resistant)
 - [ ] **Use X25519MLKEM768** (FIPS 203 / IETF standard) as preferred KEM
 - [ ] **Enable fallback** to classical TLS for incompatible clients
@@ -254,10 +255,9 @@ access_log_file = "/var/log/pqcrypta-proxy/access.log"
 ### Secrets Management
 
 - [ ] **Never commit secrets** to version control
-- [ ] **Use environment variables** for sensitive configuration
-- [ ] **Encrypt secrets at rest**
-- [ ] **Rotate credentials regularly**
-- [ ] **Use secret management tools** (Vault, AWS Secrets Manager)
+- [ ] **Give each secret as a systemd credential or a file**, never in the configuration or the environment: `auth_token = { credential = "admin-token" }` with `LoadCredentialEncrypted=` in the unit, or `{ file = "/etc/pqcrypta/admin-hmac" }` readable by the proxy's user alone
+- [ ] **Encrypt secrets at rest** (`systemd-creds encrypt`, under the host's TPM2 or host key)
+- [ ] **Rotate credentials regularly**, and at once on any suspicion: the proxy reads them again on reload
 
 ## Operational Playbook
 

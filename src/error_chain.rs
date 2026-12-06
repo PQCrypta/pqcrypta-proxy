@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! An error with every cause under it, for a log line.
 //!
 //! A `reqwest::Error` displays as "error sending request for url (...)"; why

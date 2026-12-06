@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // The interstitial's script: hands the challenge to a worker and, with the
 // number it finds, asks the proxy for a pass (see src/challenge.rs).
 'use strict';

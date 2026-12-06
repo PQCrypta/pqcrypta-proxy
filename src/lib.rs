@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Crate-level lint configuration for pedantic lints
 // SEC-A07: Safety-relevant lints (cast_possible_truncation, cast_sign_loss,
 // cast_precision_loss, wildcard_imports) have been removed from this allow-list

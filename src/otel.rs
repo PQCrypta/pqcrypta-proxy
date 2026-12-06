@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! OpenTelemetry distributed tracing integration
 //!
 //! Provides end-to-end trace propagation across all HTTP transports:

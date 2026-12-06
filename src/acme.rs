@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! ACME (Automated Certificate Management Environment) Client
 //!
 //! Fully functional ACME client implementing RFC 8555 for automatic certificate

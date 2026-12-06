@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Re-run only the pqcrypta-proxy half of the matrix.
 #
 # The first pass measured a build with Nagle left on for backend connections and

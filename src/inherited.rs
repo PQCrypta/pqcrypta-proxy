@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Listening sockets the service manager opened for this process: systemd
 //! socket activation (`sd_listen_fds(3)`, `systemd.socket(5)`).
 //!

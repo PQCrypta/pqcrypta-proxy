@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Is the rig's instability SMT contention between our own two workers?
 #
 # Layout today: proxy on CPUs 4-5, which are the two SMT siblings of ONE

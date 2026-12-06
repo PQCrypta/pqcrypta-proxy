@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Axum middleware layers applied to the TCP (HTTP/1.1 + HTTP/2) listener:
 //! trace-context extraction, Alt-Svc advertisement, security headers, and
 //! advanced multi-dimensional rate limiting.

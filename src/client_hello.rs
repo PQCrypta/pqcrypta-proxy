@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A ClientHello's extensions, read from the record a TCP listener peeks.
 //!
 //! The listeners peek the ClientHello off the socket before a TLS stack sees

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! DNS over HTTPS (RFC 8484) for the authoritative name server on this host.
 //!
 //! Knot DNS answers over UDP, TCP, TLS and QUIC but has no HTTP server, so the

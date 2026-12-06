@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Web Application Firewall (WAF) module
 //!
 //! Pattern-based request inspection covering OWASP Top 10 (2021) attack vectors:

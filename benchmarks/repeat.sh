@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Interleave two binaries A/B/A/B rather than running all of A then all of B.
 # Run-to-run spread within a single cell reached 102% here, so a block design
 # would attribute drift to whichever binary happened to run during a quiet

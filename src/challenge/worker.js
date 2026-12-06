@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Finds the n in 0..=maxnumber for which SHA-256(salt + n) is the challenge
 // (ALTCHA's proof of work), with Web Crypto, many digests in flight at once.
 'use strict';

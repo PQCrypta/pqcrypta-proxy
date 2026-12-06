@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The HTTP/3 request pipeline: everything that happens between accepting an
 //! h3 stream and writing the response back to it.
 

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 import sys, statistics
 A, B = [], []
 for line in open("/root/bench/out/ab.log"):

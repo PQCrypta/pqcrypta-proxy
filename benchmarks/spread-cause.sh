@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Where does our run-to-run spread come from?
 #
 # First suspect is the harness, not the proxy: the A/B scripts restart the proxy

@@ -9,13 +9,19 @@ on:
 permissions:
   contents: read
 
+# One run per workflow and ref: a newer push to a pull request cancels the run
+# it supersedes; on main every run completes
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   stale:
     name: Mark stale issues and PRs
     runs-on: ubuntu-latest
     permissions:
-      issues: write
-      pull-requests: write
+      issues: write  # label and close stale issues
+      pull-requests: write  # label and close stale pull requests
 
     steps:
       - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11

@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # The decisive split. On the proxy's own CPUs, per second:
 #   cycles/s falls in the slow mode          -> the CLOCK changed (host-side)
 #   cycles/s flat, instructions/request up   -> WE are doing more work

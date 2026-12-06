@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Real packet loss on one peer's path, at the socket.
 //!
 //! The WebTransport telemetry wall lets a visitor put loss on their own

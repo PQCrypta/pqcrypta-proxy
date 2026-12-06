@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! OpenSSL's memory, from the proxy's own allocator.
 //!
 //! The proxy's allocations go through mimalloc, its global allocator.

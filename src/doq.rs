@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! DNS over QUIC (RFC 9250) on the QUIC listener, beside HTTP/3: a client
 //! that names `doq` in ALPN gets a connection that carries DNS instead.
 //!

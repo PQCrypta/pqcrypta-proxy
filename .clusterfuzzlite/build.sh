@@ -1,4 +1,9 @@
 #!/bin/bash -eu
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Every target in fuzz/, built with the sanitizer ClusterFuzzLite asks for,
 # each with its seeds (fuzz/seeds/<target>/) as its starting corpus
 cd "$SRC/pqcrypta-proxy/fuzz"

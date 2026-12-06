@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Files written beside their destination and put in place by a rename.
 //!
 //! A reader sees the old file or the new one, whole. A private file is created

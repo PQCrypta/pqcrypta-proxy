@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The observed TLS fingerprint corpus: every distinct client fingerprint
 //! this edge has seen, kept for good, one record per JA4.
 //!

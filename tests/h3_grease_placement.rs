@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The server's one HTTP/3 GREASE frame (RFC 9114 7.2.8) goes ahead of its
 //! first response's HEADERS frame, never last on the stream.
 //!

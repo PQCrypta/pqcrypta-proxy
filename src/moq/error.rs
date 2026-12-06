@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! MOQT error codes (draft-ietf-moq-transport section 12, IANA section 16.12).
 //!
 //! A [`SessionError`] closes the session; its code is the draft's own, and

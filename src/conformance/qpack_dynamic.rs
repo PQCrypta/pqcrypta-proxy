@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Proof that the two QPACK dynamic-table tests emit what they claim.
 //!
 //! Neither could be exercised from outside when this was written. Every HTTP/3

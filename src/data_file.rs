@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Data files the proxy reads at run time (the GeoLite2 databases, the JA3/JA4
 //! fingerprint database), and whether one has changed since it was loaded.
 //!

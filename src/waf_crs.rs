@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The OWASP Core Rule Set, run beside the native rules of [`crate::waf`].
 //!
 //! CRS is run by a pure-Rust SecLang engine (`vendor/zentinel-modsec`, with

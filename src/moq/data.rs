@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! MOQT data streams and datagrams (draft-ietf-moq-transport section 11).
 //!
 //! Subgroup streams and OBJECT_DATAGRAM are the same in drafts 22 and 23 but

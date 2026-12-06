@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Does the route-matching fix actually matter? Measure it against a config that
 # looks like production — 60 routes, 9 of them carrying a path_regex — rather
 # than the single-route bench config, which cannot show the cost at all.

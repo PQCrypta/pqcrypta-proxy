@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Offers every config of an `ECHConfigList` to a running proxy, over TCP and
 //! over QUIC, one config at a time, and exits non-zero unless each handshake
 //! was accepted: the check `ech-rotate.sh` makes before it publishes a list.

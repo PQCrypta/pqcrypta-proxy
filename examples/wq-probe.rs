@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Open a WebTransport over QUIC session (draft-vvv-webtransport-quic-02,
 //! ALPN `wq-vvv-01`) on a node and check that it is served: the handshake
 //! negotiates `wq-vvv-01`, the client indication names the path, datagrams

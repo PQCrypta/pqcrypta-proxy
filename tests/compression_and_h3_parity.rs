@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration tests verifying shared response cache, compression, backend
 //! gzip re-encoding, RFC 9842 Compression Dictionary Transport across HTTP/3
 //! and TCP, and RFC 9345 delegated credential selection.

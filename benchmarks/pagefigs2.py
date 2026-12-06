@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 """Every figure /proxy-comparison/ publishes, from the run directory.
 
 One line here per number the page states, so updating the page is mechanical.

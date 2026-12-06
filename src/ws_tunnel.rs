@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! WebSocket tunnels to a backend, for every transport a client may use.
 //!
 //! A client opens a WebSocket over HTTP/1.1 (an `Upgrade` GET, RFC 6455), over

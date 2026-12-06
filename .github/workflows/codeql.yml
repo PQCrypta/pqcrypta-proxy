@@ -15,21 +15,28 @@ on:
 permissions:
   contents: read
 
+# One run per workflow and ref: a newer push to a pull request cancels the run
+# it supersedes; on main every run completes
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   analyze:
     name: Analyze (Rust)
     runs-on: ubuntu-latest
     permissions:
-      security-events: write
-      contents: read
-      actions: read
+      security-events: write  # upload CodeQL's results to code scanning
+      contents: read  # check out the code
+      actions: read  # read this run, which the upload refers to
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
+          persist-credentials: false
+
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
 
       - name: Install OpenSSL
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
@@ -44,3 +51,17 @@ jobs:
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           category: /language:rust
+
+      # The analysis is uploaded and processed by now (analyze waits for it):
+      # an open CodeQL alert on this ref, of any severity, fails the job, so a
+      # change with one does not merge (SECURITY.md, "Dependency and code
+      # scanning")
+      - name: No open CodeQL alert on this ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          open=$(gh api --paginate "repos/$GITHUB_REPOSITORY/code-scanning/alerts?ref=$GITHUB_REF&state=open&tool_name=CodeQL&per_page=100" --jq '.[] | "\(.number) \(.rule.id) \(.most_recent_instance.location.path):\(.most_recent_instance.location.start_line)"')
+          if [ -n "$open" ]; then
+            printf '::error::open CodeQL alerts on %s:\n%s\n' "$GITHUB_REF" "$open"
+            exit 1
+          fi

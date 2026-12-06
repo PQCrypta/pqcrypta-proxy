@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Does lsquic complete a handshake against the suite's smallest windows?
 //!
 //! `q-flow-control` (port 4466) advertises `receive_window` 1024 and

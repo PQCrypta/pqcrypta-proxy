@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Connections to backends.
 //!
 //! HTTP/1.1 pooled per backend (over TCP, TLS or a Unix socket), HTTP/2 (TLS

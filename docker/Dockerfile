@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # PQCrypta Proxy Dockerfile
 # =========================
 # Multi-stage build for minimal production image with PQC support

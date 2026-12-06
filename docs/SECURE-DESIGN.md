@@ -56,15 +56,18 @@ repository's [SECURITY.md](../SECURITY.md).
 | Regular-expression denial of service (CWE-1333) | Every pattern, the Core Rule Set's included, runs on the `regex` crate, whose matching time is linear in the input | `waf.rs`, `vendor/zentinel-modsec` |
 | Command injection (CWE-78) | No input reaches a shell: the processes the proxy starts take their arguments as a list | |
 | Weak or misused cryptography (CWE-327, CWE-338) | Library primitives only, TLS 1.3 by default, hybrid ML-KEM, keys and nonces from AWS-LC's generator | [CRYPTOGRAPHY.md](CRYPTOGRAPHY.md) |
-| Vulnerable or tampered dependencies (CWE-1395) | cargo-deny (advisories, licences, sources, bans) and cargo-audit over every lockfile; GitHub Actions pinned by commit; releases with signed SLSA provenance | `deny.toml`, `.github/workflows/` |
+| Vulnerable or tampered dependencies (CWE-1395) | cargo-deny (advisories, licences, sources, bans) and cargo-audit over every lockfile and over the vendored forks as their upstream releases, on each change and daily; Dependabot updates a week after release; GitHub Actions pinned by commit and checked by zizmor; releases with signed SLSA provenance, a signed SBOM and a signed tag, rebuilt independently to the same bytes | `deny.toml`, `.github/workflows/` |
 
 ## How it is checked
 
 On every pull request and push to `main`, CI runs rustfmt, clippy (`all`,
 `pedantic` and `nursery`, warnings as errors), the tests on Linux and macOS,
-the integration tests, each vendored fork's own tests, cargo-deny,
-cargo-audit, CodeQL's security and quality queries, the REUSE licensing
-check, coverage and the fuzz targets a change reaches. ClusterFuzzLite runs
-every fuzz target for an hour each day, CodeQL weekly, and the OpenSSF
-Scorecard on every push. `pentests/` holds the WAF regression corpus and the
-gate a deployment passes before it takes traffic.
+the integration tests, each vendored fork's own tests, cargo-deny and
+cargo-audit (the forks included), CodeQL's security and quality queries,
+zizmor over the workflows, the REUSE licensing check, the sign-off check,
+line and branch coverage and the fuzz targets a change reaches.
+ClusterFuzzLite runs every fuzz target for an hour each day, the dependency
+audit runs daily, CodeQL weekly, and the OpenSSF Scorecard on every push.
+`pentests/` holds the WAF regression corpus and the gate a deployment passes
+before it takes traffic. [ASSURANCE-CASE.md](ASSURANCE-CASE.md) argues from
+all of this that the security requirements are met.

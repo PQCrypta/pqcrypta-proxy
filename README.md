@@ -3,7 +3,7 @@
 **Production-ready HTTP/3/QUIC/WebTransport reverse proxy with hybrid Post-Quantum Cryptography (PQC) TLS support.**
 
 [![CI](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/ci.yml)
-[![Cargo Deny](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/cargo-deny.yml/badge.svg)](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/cargo-deny.yml)
+[![Dependencies](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/cargo-deny.yml/badge.svg)](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/cargo-deny.yml)
 [![OSSF Scorecard](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/ossf-scorecard.yml/badge.svg)](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/ossf-scorecard.yml)
 [![CodeQL](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/codeql.yml/badge.svg)](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/codeql.yml)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16902/badge)](https://www.bestpractices.dev/projects/16902)
@@ -736,7 +736,14 @@ with OpenSSL linked in, and its signed SLSA build provenance:
 `pqcrypta-proxy.intoto.jsonl` (its DSSE envelope with the signing
 certificate). The signature is keyless: the certificate names the release
 workflow and the commit it built, and the signature is entered in Sigstore's
-public transparency log. Releases up to v0.14.1 carry the binary alone.
+public transparency log. Each release also attaches the binary's software
+bill of materials, `pqcrypta-proxy.cdx.json` (CycloneDX 1.5, every crate it
+was built from), attested against the binary's digest in the same way; its
+tag `v<version>` is signed by the same workflow with
+[gitsign](https://github.com/sigstore/gitsign); and a second runner rebuilds
+the binary from the tag and checks that it is the same bytes. Releases up to
+v0.14.1 carry the binary alone, and up to v0.31.2 the binary and its
+provenance.
 
 ```bash
 gh release download --repo PQCrypta/pqcrypta-proxy --pattern 'pqcrypta-proxy*'
@@ -747,6 +754,16 @@ gh attestation verify pqcrypta-proxy --repo PQCrypta/pqcrypta-proxy
 # Or against the bundle that came with it
 gh attestation verify pqcrypta-proxy --repo PQCrypta/pqcrypta-proxy \
   --bundle pqcrypta-proxy.sigstore.json
+
+# Its bill of materials, attested against the same binary
+gh attestation verify pqcrypta-proxy --repo PQCrypta/pqcrypta-proxy \
+  --predicate-type https://cyclonedx.org/bom
+
+# The tag, signed by the release workflow (git fetch --tags first)
+gitsign verify-tag \
+  --certificate-identity https://github.com/PQCrypta/pqcrypta-proxy/.github/workflows/release-please.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  v<version>
 
 # Or with cosign
 cosign verify-blob-attestation --new-bundle-format \
@@ -785,6 +802,25 @@ docker run -d -p 443:4433/tcp -p 443:4433/udp \
   -v /path/to/config.toml:/etc/pqcrypta/config.toml:ro \
   pqcrypta-proxy
 ```
+
+## Upgrading
+
+Releases follow Semantic Versioning, and the latest is the supported one
+([SECURITY.md](SECURITY.md#supported-versions-and-upgrades)). Before
+upgrading, read the release notes: a change that needs anything of an operator
+is marked **BREAKING CHANGES**, with what to do.
+
+```bash
+# The new binary loads this node's configuration and runs the start's checks
+./pqcrypta-proxy.new --config /etc/pqcrypta/proxy-config.toml --validate \
+  && install -m 0755 pqcrypta-proxy.new /usr/local/bin/pqcrypta-proxy \
+  && systemctl restart pqcrypta-proxy
+```
+
+`scripts/deploy.sh` does the same on each node in turn, keeps the previous
+binary as `.prev-<time>`, and puts it back if the new one does not come up
+running its version. To roll back by hand, put the previous binary back and
+restart.
 
 ## Configuration
 
@@ -3017,5 +3053,8 @@ at your option.
 ## Contributing
 
 Contributions welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) first.
+How the project is run and who decides is in [GOVERNANCE.md](GOVERNANCE.md),
+where it is going in [ROADMAP.md](ROADMAP.md), and how everyone is expected to
+behave in the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 Report a bug or ask for a feature in [GitHub Issues](https://github.com/PQCrypta/pqcrypta-proxy/issues), and ask questions in [Discussions](https://github.com/PQCrypta/pqcrypta-proxy/discussions). Report a vulnerability privately, as [SECURITY.md](SECURITY.md) describes.

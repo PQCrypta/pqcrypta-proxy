@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Is the run-to-run variance ours, or the hypervisor's?
 #
 # The box is a VM with no cpufreq sysfs. "Same guest CPU time, half the work" is

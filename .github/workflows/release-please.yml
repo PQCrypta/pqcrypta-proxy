@@ -17,6 +17,12 @@ on:
 permissions:
   contents: read
 
+# One run per workflow and ref at a time; a later one waits rather than
+# cancelling it: a release is never cut short
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release-please:
     name: Release Please
@@ -24,8 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     # The release pull request, and the tag and draft release it makes
     permissions:
-      contents: write
-      pull-requests: write
+      contents: write  # create the release and its tag
+      pull-requests: write  # open and update the release PR
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
@@ -58,7 +64,7 @@ jobs:
     if: needs.release-please.outputs.prs_created == 'true'
     runs-on: ubuntu-latest
     permissions:
-      actions: write
+      actions: write  # start CI and CodeQL on the release branch
     steps:
       - name: Start them on the release branch
         env:
@@ -79,22 +85,22 @@ jobs:
     # Fulcio issues a short-lived certificate for this workflow's OIDC
     # identity, and the signature goes into its public transparency log.
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: write  # upload to the draft release and publish it
+      id-token: write  # the Sigstore identity the attestations are signed with
+      attestations: write  # store the provenance and SBOM attestations
     env:
       TAG: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ env.TAG }}
 
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
-        with:
-          toolchain: "1.99.0"
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
 
       - name: Setup OpenSSL (Linux)
-        uses: ./.github/actions/setup-openssl-linux
+        uses: $/.github/actions/setup-openssl-linux
 
       - name: Build release binary
         env:
@@ -126,15 +132,35 @@ jobs:
           jq -c -f .github/dsse-envelope.jq "$BUNDLE" > target/release/pqcrypta-proxy.intoto.jsonl
           test "$(wc -l < target/release/pqcrypta-proxy.intoto.jsonl)" -eq 1
 
-      - name: Upload binary to the draft release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+      # The binary's software bill of materials: every crate it was built
+      # from, with its version, licence and checksum, as CycloneDX JSON for
+      # the features the release builds; attested against the binary's digest
+      # like its provenance, so it is the list for this binary and no other
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tag_name: ${{ env.TAG }}
-          draft: true
-          files: |
-            target/release/pqcrypta-proxy
-            target/release/pqcrypta-proxy.sigstore.json
-            target/release/pqcrypta-proxy.intoto.jsonl
+          tool: cargo-cyclonedx
+
+      - name: Software bill of materials
+        run: |
+          cargo cyclonedx --format json --spec-version 1.5 --override-filename pqcrypta-proxy.cdx
+          mv pqcrypta-proxy.cdx.json target/release/pqcrypta-proxy.cdx.json
+          jq -e '.components | length > 0' target/release/pqcrypta-proxy.cdx.json
+
+      - name: Sign the bill of materials against the binary
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: target/release/pqcrypta-proxy
+          sbom-path: target/release/pqcrypta-proxy.cdx.json
+
+      - name: Upload the binary, its provenance and its SBOM to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release upload "$TAG" --clobber
+          target/release/pqcrypta-proxy
+          target/release/pqcrypta-proxy.sigstore.json
+          target/release/pqcrypta-proxy.intoto.jsonl
+          target/release/pqcrypta-proxy.cdx.json
 
       - name: Publish the release
         env:
@@ -151,16 +177,17 @@ jobs:
     if: always() && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
+      contents: read  # check out the tagged commit
+      packages: write  # push the image to ghcr.io
+      id-token: write  # the Sigstore identity the attestation is signed with
+      attestations: write  # store the image's provenance attestation
     env:
       TAG: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
       IMAGE: ghcr.io/pqcrypta/pqcrypta-proxy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ env.TAG }}
 
       - name: Build the image
@@ -198,3 +225,85 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+  # The release's tag, signed: Release Please creates it unsigned through the
+  # API, and this replaces it with an annotated tag on the same commit, signed
+  # by gitsign with this workflow's Sigstore identity, the identity that signs
+  # the provenance. `gitsign verify-tag` checks it (README, "Release binary").
+  tag:
+    name: Signed tag
+    needs: [release-please, binary]
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # replace the release's tag with the signed one
+      id-token: write  # the Sigstore identity gitsign signs with
+    env:
+      TAG: ${{ needs.release-please.outputs.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: chainguard-dev/actions/setup-gitsign@c66754a60e304cf975e46082140547262fbe76f4 # v1.8.4
+
+      - name: Sign the tag, verify it, push it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git rev-list -n 1 "$TAG")
+          git tag --force --sign --message "pqcrypta-proxy $TAG" "$TAG" "$commit"
+          gitsign verify-tag \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release-please.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$TAG"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG"
+
+  # The release rebuilt on a fresh runner from the tag alone, and its digest
+  # compared with the binary the release published: a build anyone with the
+  # tag and the toolchain it pins makes bit for bit, not one only this run
+  # could have made
+  rebuild:
+    name: Rebuilt independently, compared
+    needs: [release-please, binary]
+    if: always() && needs.binary.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read  # check out the tag and download the release
+    env:
+      TAG: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.TAG }}
+
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
+
+      - name: Setup OpenSSL (Linux)
+        uses: $/.github/actions/setup-openssl-linux
+
+      - name: Build release binary, as the release did
+        env:
+          OPENSSL_STATIC: "1"
+          OPENSSL_LIBS: "ssl:crypto:brotlienc:brotlidec:brotlicommon:zstd:z"
+        run: cargo build --release --locked
+
+      - name: The same bytes as the published binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern pqcrypta-proxy --dir "$RUNNER_TEMP/published"
+          published=$(sha256sum "$RUNNER_TEMP/published/pqcrypta-proxy" | cut -d' ' -f1)
+          rebuilt=$(sha256sum target/release/pqcrypta-proxy | cut -d' ' -f1)
+          {
+            echo "## Reproducible build of $TAG"
+            echo
+            echo "| Binary | SHA-256 |"
+            echo "|--------|---------|"
+            echo "| Published | \`$published\` |"
+            echo "| Rebuilt here | \`$rebuilt\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$published" = "$rebuilt"

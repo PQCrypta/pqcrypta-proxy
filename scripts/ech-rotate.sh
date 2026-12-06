@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # ech-rotate.sh — Rotate the server-side Encrypted Client Hello (ECH) keypairs
 # and publish the new ECHConfigList in DNS.
 #

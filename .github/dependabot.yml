@@ -1,10 +1,15 @@
 version: 2
+# A release is taken a week after it is published, not the day it appears:
+# a compromised version is usually caught and pulled within days, and a
+# regression reported by its first users. Security updates are not delayed.
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "ci"
     groups:
@@ -20,6 +25,8 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "chore"
     ignore:
@@ -36,8 +43,12 @@ updates:
     directory: "/fuzz"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: "docker"
     directory: "/.clusterfuzzlite"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7

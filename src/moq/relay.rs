@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The relay's shared state (draft-ietf-moq-transport section 7): tracks and
 //! their cached objects, the namespaces publishers advertise, and the
 //! namespace and track watchers subscribers register.

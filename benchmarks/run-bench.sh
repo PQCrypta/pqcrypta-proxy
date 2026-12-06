@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # HAProxy vs pqcrypta-proxy — HTTP/1.1, HTTP/2, HTTP/3.
 #
 # One proxy runs at a time, pinned to cores 2-5. The generator is pinned to 6-11

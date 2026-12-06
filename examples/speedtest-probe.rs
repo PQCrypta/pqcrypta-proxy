@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Run the `/speedtest` WebTransport protocol against one node from the
 //! command line: datagram round trips, a time-bounded download over parallel
 //! streams, and an upload over parallel streams read back from the node's

@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Is the spread tokio's work-stealing between the two SMT threads?
 #
 # Two workers on two hyperthreads of one physical core can migrate tasks between

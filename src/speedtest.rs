@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Native speed test session handler for WebTransport connections on /speedtest
 //!
 //! Handles WebTransport sessions at the /speedtest path directly, without

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Configuration module with TOML parsing and hot-reload support
 //!
 //! All configuration values are externalized - no hardcoded ports, paths, or addresses.

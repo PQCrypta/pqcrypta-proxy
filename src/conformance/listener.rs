@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One QUIC listener per test.
 //!
 //! Each listener binds its own UDP port, knows which test it serves from its
