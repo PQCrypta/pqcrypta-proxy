@@ -1545,8 +1545,10 @@ impl rustls::client::danger::ServerCertVerifier for Pinned {
     }
 }
 
-/// A GET of `url` on `conn` read to its end, then the liveness probe the
-/// suite waits for: a second request on the same connection
+/// A GET of `url` on `conn`, and with it the liveness probe the suite
+/// waits for: a second request on the same connection, sent at once rather
+/// than after the first response, which a test may hold back until it comes.
+/// Both responses are read to their ends.
 async fn h3_exchange(conn: quinn::Connection, url: &str) {
     let Ok((mut driver, mut send)) = h3::client::builder()
         .build::<_, _, Bytes>(h3_quinn::Connection::new(conn))
@@ -1555,18 +1557,25 @@ async fn h3_exchange(conn: quinn::Connection, url: &str) {
         return;
     };
     tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    let mut streams = Vec::new();
     for _ in 0..2 {
         let Ok(request) = http::Request::get(url).body(()) else {
             return;
         };
         let Ok(mut stream) = send.send_request(request).await else {
-            return;
+            break;
         };
-        if stream.finish().await.is_err() || stream.recv_response().await.is_err() {
-            return;
+        if stream.finish().await.is_err() {
+            break;
         }
-        while let Ok(Some(_)) = stream.recv_data().await {}
+        streams.push(stream);
     }
+    let reads = streams.into_iter().map(|mut stream| async move {
+        if stream.recv_response().await.is_ok() {
+            while let Ok(Some(_)) = stream.recv_data().await {}
+        }
+    });
+    futures::future::join_all(reads).await;
 }
 
 /// The HTTP/3 client the conformance suite measures in
@@ -1615,7 +1624,7 @@ async fn conformance_client() {
         quic_client_config(tls).unwrap(),
     )));
     let resume = std::env::var("H3_CONFORMANCE_RESUME").as_deref() == Ok("1");
-    let deadline = Duration::from_secs(8);
+    let deadline = Duration::from_secs(4);
     if resume {
         // A first connection, for the session ticket the second resumes with
         if let Ok(connecting) = endpoint.connect(server, &host) {
@@ -1647,7 +1656,7 @@ async fn conformance_client() {
     } else {
         trace(&format!("no connection (resume={resume})"));
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), endpoint.wait_idle()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

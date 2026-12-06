@@ -125,8 +125,33 @@ struct Target<'a> {
     /// The suite's own origin, for its reports and the driver's notes
     base: &'a str,
     session_id: &'a str,
-    /// The host name in every test's URL
+    /// The host name in every test's URL, without a port: each test has its own
     host: &'a str,
+}
+
+/// `--host` split into the name and the port the suite's pages are on:
+/// `name`, `name:port`, `[v6]:port` or a bare IPv6 address. The name comes
+/// back without brackets, for a lookup; [`url_host`] brackets it again.
+fn split_host(host: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((name, after)) = rest.split_once(']') {
+            return (name, after.strip_prefix(':').and_then(|p| p.parse().ok()));
+        }
+    }
+    match host.split_once(':') {
+        // One colon: a name and a port. More is an IPv6 address alone.
+        Some((name, port)) if !port.contains(':') => (name, port.parse().ok()),
+        _ => (host, None),
+    }
+}
+
+/// A host name as a URL writes it: an IPv6 address in brackets
+fn url_host(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.contains(':') {
+        std::borrow::Cow::Owned(format!("[{name}]"))
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
 }
 
 #[derive(Deserialize)]
@@ -472,7 +497,7 @@ async fn drive(
     of: usize,
 ) {
     let port = test.port.expect("only tests with a port are driven");
-    let url = format!("https://{}:{}/", target.host, port);
+    let url = format!("https://{}:{}/", url_host(target.host), port);
     let (base, session_id) = (target.base, target.session_id);
     if !args.quiet && !args.json {
         println!("  [{:>2}/{}] {:<28} {}", n, of, test.id, test.title);
@@ -730,12 +755,8 @@ fn render(report: &Report, quiet: bool, base: &str, session: &str) {
 /// host from the matching family. A family this host cannot reach the suite
 /// over is skipped: those tests then follow the family that started it.
 async fn add_addresses(host: &str, base: &str, session_id: &str) {
-    let (name, port) = match host.rsplit_once(':') {
-        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
-            (name, port.parse().unwrap_or(443))
-        }
-        _ => (host, 443),
-    };
+    let (name, port) = split_host(host);
+    let port = port.unwrap_or(443);
     let Ok(addrs) = tokio::net::lookup_host((name, port)).await else {
         return;
     };
@@ -781,17 +802,24 @@ async fn add_addresses(host: &str, base: &str, session_id: &str) {
 /// catalogue under that name proves. A client handed a name that does
 /// neither would fail every test before the test began.
 async fn test_host(http: &reqwest::Client, args: &Args, session: &Session) -> String {
+    // The pages' port, which the session's name is asked on too; each test's
+    // URL then carries the test's own
+    let (suite, port) = split_host(&args.host);
     let Some(name) = session.sni.as_deref() else {
-        return args.host.clone();
+        return suite.to_string();
     };
-    match get_json::<Catalog>(http, &format!("https://{name}/catalog.json")).await {
+    let catalog = match port {
+        Some(port) => format!("https://{}:{port}/catalog.json", url_host(name)),
+        None => format!("https://{}/catalog.json", url_host(name)),
+    };
+    match get_json::<Catalog>(http, &catalog).await {
         Ok(_) => name.to_string(),
         Err(e) => {
             eprintln!(
                 "the session's name {name} is not served ({e}); results are filed by this \
                  host's address, so run one session at a time from it"
             );
-            args.host.clone()
+            suite.to_string()
         }
     }
 }
@@ -815,6 +843,25 @@ async fn post_json<T: for<'de> Deserialize<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--host` names the suite's pages, with their port where it is not 443;
+    /// a test's URL is the name with the test's own port
+    #[test]
+    fn a_host_is_split_from_its_port() {
+        assert_eq!(
+            split_host("conformance.pqcrypta.com"),
+            ("conformance.pqcrypta.com", None)
+        );
+        assert_eq!(split_host("localhost:8443"), ("localhost", Some(8443)));
+        assert_eq!(
+            split_host("[2001:db8::1]:8443"),
+            ("2001:db8::1", Some(8443))
+        );
+        assert_eq!(split_host("[2001:db8::1]"), ("2001:db8::1", None));
+        assert_eq!(split_host("2001:db8::1"), ("2001:db8::1", None));
+        assert_eq!(url_host("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(url_host("localhost"), "localhost");
+    }
 
     #[test]
     fn a_plain_command_splits_on_whitespace() {
