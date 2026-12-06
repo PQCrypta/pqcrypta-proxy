@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Admin HTTP API for health, metrics, config reload, and graceful shutdown
 //!
 //! Endpoints:
@@ -1000,6 +1004,7 @@ struct ErrorsSnapshot {
 
 /// Configuration reload request
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct ReloadRequest {
     #[serde(default)]
     tls_only: bool,
@@ -1662,6 +1667,7 @@ struct CanaryStartRequest {
 
 /// Request body for POST /canary/suspend/:id and /resume/:id
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CanaryPoolRequest {
     pool: String,
 }
@@ -1890,6 +1896,7 @@ async fn canary_resume_handler(
 
 /// Request body for POST /canary/weight/:id
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CanaryWeightRequest {
     pool: String,
     percent: u8,
@@ -2442,6 +2449,7 @@ async fn security_threats_handler(State(state): State<Arc<AdminState>>) -> Admin
 
 /// A request to run through the WAF without serving it.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WafExplainRequest {
     #[serde(default = "default_explain_method")]
     method: String,
@@ -2587,6 +2595,12 @@ mod auth_tests {
             (StatusCode::OK, "true".into())
         );
         assert!(call("tls_only", true).await.0.is_client_error());
+        // A field the request does not have is refused, not ignored: a
+        // misspelt `tls_only` must not become a whole reload
+        assert_eq!(
+            call(r#"{"tls_onyl": true}"#, true).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
     use axum::body::Body;
     use tower::ServiceExt;

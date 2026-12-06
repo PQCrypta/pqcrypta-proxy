@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! OpenSSL's allocations routed to mimalloc, as `main` does first.
 //!
 //! A test binary of its own, with one test: OpenSSL accepts other allocation

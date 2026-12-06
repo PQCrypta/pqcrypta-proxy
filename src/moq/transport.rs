@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What a MOQT session runs on.
 //!
 //! A QUIC connection that negotiated a MOQT

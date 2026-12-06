@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! RFC 9220 WebSocket-over-HTTP/3 tunnelling, to the backend through
 //! [`crate::ws_tunnel`].
 

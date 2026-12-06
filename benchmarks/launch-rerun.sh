@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Every published figure that fetches a 64 KB body, re-measured after the
 # backend fix (conf/nginx.conf: sendfile off, nginx's default -- sendfile with
 # tcp_nopush held one 64 KB response in three hundred for 40 ms, on both

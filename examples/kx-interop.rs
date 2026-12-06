@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Interoperability check for a key-exchange group against another TLS stack.
 //!
 //! `kx-interop server <port>` accepts one TLS 1.3 connection on 127.0.0.1,

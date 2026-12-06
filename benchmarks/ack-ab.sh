@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Does the delayed ACK cause the HTTP/3 single-stream stall?
 #
 # A: shipped binary — `ack_eliciting_threshold: 1`, so one ack-eliciting packet

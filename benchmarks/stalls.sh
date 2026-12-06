@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Same instructions, half the IPC. What is starving the pipeline?
 #   dTLB-load-misses up  -> huge pages being split/compacted (khugepaged, THP)
 #   LLC-load-misses up   -> cache being evicted by something outside our control

@@ -1,4 +1,9 @@
 #!/bin/bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Blocklist Sync Script for pqcrypta-proxy
 # Syncs blocklists from PostgreSQL database to JSON files for proxy hot-reload.
 # Blocklist files are stored OUTSIDE the web root to prevent direct HTTP access.

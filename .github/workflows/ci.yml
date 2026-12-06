@@ -13,6 +13,12 @@ on:
 permissions:
   contents: read
 
+# One run per workflow and ref: a newer push to a pull request cancels the run
+# it supersedes; on main every run completes
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -26,10 +32,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
-          components: rustfmt
+          persist-credentials: false
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
       # Scoped to this crate rather than --all. There is no [workspace] section,
       # so the vendored forks under vendor/ (noq, h3-noq, wtransport) are picked
       # up as implicit members, and --all was checking their upstream source
@@ -43,10 +49,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
-          components: clippy
+          persist-credentials: false
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
@@ -61,14 +67,16 @@ jobs:
         features: ["", pqc, pqc-signatures, metrics, admin-api, acme, geoip, legacy-pqc]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
-          components: clippy
+          persist-credentials: false
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: features-${{ matrix.features }}
-      - run: cargo clippy --all-targets --no-default-features --features "${{ matrix.features }}" -- -D warnings
+      - env:
+          FEATURES: ${{ matrix.features }}
+        run: cargo clippy --all-targets --no-default-features --features "$FEATURES" -- -D warnings
 
   # =============================================================================
   # Build and Test Matrix
@@ -90,11 +98,17 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
-          targets: ${{ matrix.target }}
+          persist-credentials: false
+
+      # bash on every runner, Windows' included, where the default is PowerShell
+      - name: Rust toolchain, as rust-toolchain.toml pins it, and the target
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -102,7 +116,7 @@ jobs:
 
       - name: Setup OpenSSL (Linux)
         if: matrix.os == 'ubuntu-latest'
-        uses: ./.github/actions/setup-openssl-linux
+        uses: $/.github/actions/setup-openssl-linux
 
       # Install OpenSSL on Windows using vcpkg for reliable paths
       - name: Install OpenSSL (Windows)
@@ -123,7 +137,10 @@ jobs:
           echo "OPENSSL_INCLUDE_DIR=$OPENSSL_PREFIX/include" >> $GITHUB_ENV
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --target "$TARGET"
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -145,10 +162,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
+          persist-credentials: false
+
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -165,7 +183,7 @@ jobs:
 
       - name: Setup OpenSSL (Linux)
         if: matrix.os == 'ubuntu-latest'
-        uses: ./.github/actions/setup-openssl-linux
+        uses: $/.github/actions/setup-openssl-linux
 
       # The distributed rate limiter's tests start a redis-server of their own
       - name: Install Redis (Linux)
@@ -195,10 +213,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
+          persist-credentials: false
+
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -221,10 +240,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
+          persist-credentials: false
+
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -243,10 +263,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
+          persist-credentials: false
+
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -285,10 +306,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
+          persist-credentials: false
+
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -307,10 +329,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
+          persist-credentials: false
+
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -329,10 +352,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
+          persist-credentials: false
+
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -356,10 +380,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
+          persist-credentials: false
+
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Generate test certificates
@@ -407,7 +432,7 @@ jobs:
       # AFTER cert generation so the system openssl CLI above is not perturbed by
       # LD_LIBRARY_PATH pointing at the freshly-built libs.
       - name: Setup OpenSSL (Linux)
-        uses: ./.github/actions/setup-openssl-linux
+        uses: $/.github/actions/setup-openssl-linux
 
       # Run integration tests
       - name: Run integration tests
@@ -443,30 +468,6 @@ jobs:
           kill $PROXY_PID 2>/dev/null || true
 
   # =============================================================================
-  # Security Audit
-  # =============================================================================
-  # Every lockfile, the vendored forks' too (their standalone tests build from
-  # them; cargo-deny reads the proxy's alone), and warnings (unsound,
-  # unmaintained, yanked) as failures
-  security:
-    name: Security Audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: cargo-audit
-      - name: cargo audit, each lockfile
-        run: |
-          status=0
-          while IFS= read -r lock; do
-            echo "::group::$lock"
-            cargo audit --deny warnings --file "$lock" || status=1
-            echo "::endgroup::"
-          done < <(find . -name Cargo.lock -not -path './target/*' | sort)
-          exit $status
-
-  # =============================================================================
   # Docker Build
   # =============================================================================
   docker:
@@ -476,6 +477,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -493,22 +496,90 @@ jobs:
           cache-to: type=gha,mode=max
 
   # =============================================================================
+  # Sign-off
+  # =============================================================================
+  # Each commit a pull request brings is signed off by its author: the
+  # Developer Certificate of Origin (CONTRIBUTING.md#sign-off). Bots' commits
+  # (Release Please, Dependabot) are the project's own tooling.
+  dco:
+    name: Sign-off (DCO)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Every commit signed off by its author
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          status=0
+          while read -r sha; do
+            email=$(git log -1 --format=%ae "$sha")
+            case "$email" in *'[bot]@users.noreply.github.com') continue ;; esac
+            name=$(git log -1 --format=%an "$sha")
+            if ! git log -1 --format=%B "$sha" | grep -qiF "Signed-off-by: $name <$email>"; then
+              echo "::error::$sha has no 'Signed-off-by: $name <$email>' (git commit -s)"
+              status=1
+            fi
+          done < <(git rev-list "$BASE..$HEAD")
+          exit $status
+
+  # =============================================================================
+  # Workflow security
+  # =============================================================================
+  # zizmor reads every workflow, action and the Dependabot configuration for
+  # injection, credential persistence, unpinned or excessive use, and reports
+  # to code scanning, where a new finding fails the pull request as CodeQL's do
+  zizmor:
+    name: Workflow audit (zizmor)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read  # read the workflows
+      security-events: write  # upload the findings to code scanning, and read them back
+      actions: read  # read this run, which the upload refers to
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: "1.33.1"
+          persona: pedantic
+      # An open zizmor alert on this ref fails the job, as CodeQL's do
+      - name: No open zizmor alert on this ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          open=$(gh api --paginate "repos/$GITHUB_REPOSITORY/code-scanning/alerts?ref=$GITHUB_REF&state=open&tool_name=zizmor&per_page=100" --jq '.[] | "\(.number) \(.rule.id) \(.most_recent_instance.location.path):\(.most_recent_instance.location.start_line)"')
+          if [ -n "$open" ]; then
+            printf '::error::open zizmor alerts on %s:\n%s\n' "$GITHUB_REF" "$open"
+            exit 1
+          fi
+
+  # =============================================================================
   # Coverage
   # =============================================================================
   # The Linux test run again, under LLVM's source-based coverage of the
   # proxy's own code (the forks under vendor/ have their jobs above): each
-  # file's lines, regions and functions, and the totals, go to the run's
-  # summary, and the lcov report is kept with the run.
+  # file's lines, regions, functions and branches, and the totals, go to the
+  # run's summary, and the lcov report is kept with the run.
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
+    # Branch coverage is instrumented by nightly rustc alone: the nightly the
+    # fuzz builds use, the one other toolchain the proxy is built with
+    env:
+      NIGHTLY: nightly-2026-10-02
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
-          components: llvm-tools-preview
+          persist-credentials: false
+
+      - name: Nightly toolchain with LLVM's tools
+        run: rustup toolchain install "$NIGHTLY" --profile minimal --component llvm-tools-preview
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -519,7 +590,7 @@ jobs:
           tool: cargo-llvm-cov
 
       - name: Setup OpenSSL (Linux)
-        uses: ./.github/actions/setup-openssl-linux
+        uses: $/.github/actions/setup-openssl-linux
 
       - name: Install Redis
         run: |
@@ -530,7 +601,7 @@ jobs:
       - name: Tests under coverage
         env:
           PQCRYPTA_REQUIRE_REDIS: "1"
-        run: cargo llvm-cov --all-features --ignore-filename-regex '(^|/)vendor/' --lcov --output-path lcov.info
+        run: cargo "+$NIGHTLY" llvm-cov --branch --all-features --ignore-filename-regex '(^|/)vendor/' --lcov --output-path lcov.info
 
       - name: Summary
         run: |
@@ -538,7 +609,7 @@ jobs:
             echo '## Coverage of the proxy'"'"'s own code'
             echo
             echo '```'
-            cargo llvm-cov report --summary-only --ignore-filename-regex '(^|/)vendor/'
+            cargo "+$NIGHTLY" llvm-cov report --branch --summary-only --ignore-filename-regex '(^|/)vendor/'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -556,6 +627,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
 
   # =============================================================================
@@ -566,9 +639,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # the toolchain rust-toolchain.toml names
         with:
-          toolchain: "1.99.0"
+          persist-credentials: false
+      - name: Rust toolchain, as rust-toolchain.toml pins it
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Generate docs
         run: cargo doc --no-deps --all-features

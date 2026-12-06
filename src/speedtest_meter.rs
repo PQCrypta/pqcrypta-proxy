@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Server-side meter for speed-test uploads, shared by every transport: the
 //! WebTransport streams of `/speedtest`, HTTP/1.1 and HTTP/2 over TCP, and
 //! HTTP/3.

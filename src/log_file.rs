@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Size-based rotating file writer for the tracing subscriber.
 //!
 //! `[logging] file` was parsed and read by nothing until 2026-08-15: a node whose

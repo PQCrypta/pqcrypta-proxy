@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Confirm the 60s/15s window, and measure HAProxy at the same settings.
 #
 # One arm at cv 4.9% could be luck. And a duration that stabilises us has to be

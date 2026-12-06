@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! MOQT's common structures (draft-ietf-moq-transport section 8).
 //!
 //! MOQT's variable-length integer is not QUIC's: the count of leading 1 bits

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A route's `strip_response_json_fields`: fields removed from the top-level
 //! object of a JSON response before it leaves the proxy, on every listener.
 //!

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The MOQT versions the relay speaks, in one place.
 //!
 //! draft-ietf-moq-transport section 6.2: a version is chosen by ALPN on a

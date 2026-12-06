@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The request path every listener routes and forwards on.
 //!
 //! A path can name the same resource many ways: `/a//b`, `/a/./b`,

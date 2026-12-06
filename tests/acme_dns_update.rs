@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The ACME DNS updater against a real DNS server: publish a challenge TXT
 //! record by TSIG-signed UPDATE, see it served, withdraw it, see it gone.
 //!

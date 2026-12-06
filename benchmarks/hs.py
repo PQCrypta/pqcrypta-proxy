@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 import csv, statistics, collections
 a = collections.defaultdict(list)
 for r in csv.DictReader(open("/root/bench/out/handshake/results.csv")):

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! rustls `ServerConfig` builders and PEM private-key loading for the TCP listeners.
 
 /// Load a private key from a PEM file trying PKCS#8 then PKCS#1 formats.

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! WebSocket tunnels on the TCP listeners: HTTP/1.1 upgrades (RFC 6455) and
 //! HTTP/2 extended CONNECT (RFC 8441), to the backend through
 //! [`crate::ws_tunnel`].

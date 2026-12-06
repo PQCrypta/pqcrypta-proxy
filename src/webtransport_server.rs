@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! WebTransport sessions as every QUIC listener serves them.
 //!
 //! Their admission (`admit`: a browser's Origin, the per-client and

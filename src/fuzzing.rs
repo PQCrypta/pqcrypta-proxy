@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Entry points for the coverage-guided fuzz targets in `fuzz/` (cargo-fuzz,
 //! run by ClusterFuzzLite): each hands the fuzzer's bytes to one family of
 //! parsers a client's or a peer's bytes reach, and asserts what must hold of

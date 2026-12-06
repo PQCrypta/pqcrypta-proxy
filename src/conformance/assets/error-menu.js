@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Quantum Error Portal - ES6 Interactive Menu
 // Guard against multiple declarations
 if (typeof QuantumErrorPortal === 'undefined') {

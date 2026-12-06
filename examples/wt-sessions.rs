@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Hold concurrent WebTransport sessions from one origin, and check the node
 //! stays responsive while they are open.
 //!

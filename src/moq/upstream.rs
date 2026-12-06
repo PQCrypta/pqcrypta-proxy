@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The relay's own session to an upstream relay (`[moq] upstream`).
 //!
 //! A relay that has no local publisher for a namespace asks its upstream,

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The README's lists that name code are held to the code: a command-line
 //! option, an admin route or a source module the README leaves out, or names
 //! when the code no longer has it, fails the build. Each of the three had

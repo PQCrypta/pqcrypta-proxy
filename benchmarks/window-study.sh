@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Why the comparison measures 60 s after a 15 s warm-up, measured rather than
 # asserted: the same cell, N runs per window, for HAProxy and for our
 # like-for-like arm, at 10 s / 2 s and at 60 s / 15 s. A short window that

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! MASQUE CONNECT-IP (RFC 9484), held to `[masque]` as CONNECT-UDP is
 //! (`connect_udp.rs`).
 //!

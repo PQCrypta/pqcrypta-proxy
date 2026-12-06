@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! HTTP response cache (RFC 9111)
 //!
 //! - Cache-Control parsing (max-age, s-maxage, no-cache, no-store, private,

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The WAF measured against the OWASP Core Rule Set's own regression tests.
 //!
 //! `scripts/crs-cases.py` turns CRS's go-ftw YAML tests into `CRS_CASES`

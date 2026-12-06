@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! OCSP stapling (RFC 6960, RFC 6066 section 8, RFC 8446 section 4.4.2.1)
 //!
 //! For every certificate chain the proxy serves (each domain's, and its

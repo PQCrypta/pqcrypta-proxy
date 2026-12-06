@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The host a request names, resolved one way for every layer and transport.
 //!
 //! Routing, the per-route security policy, the response cache's key, the

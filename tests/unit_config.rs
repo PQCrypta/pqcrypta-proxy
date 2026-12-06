@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Unit tests for configuration parsing and validation
 //!
 //! Tests for config struct field parsing, defaults, and validation.

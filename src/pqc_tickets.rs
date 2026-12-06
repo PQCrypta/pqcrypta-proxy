@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! ML-KEM-1024 protected TLS session tickets (`tls.pqc_session_tickets`).
 //!
 //! A TLS 1.3 session ticket is the server handing the client its own resumption

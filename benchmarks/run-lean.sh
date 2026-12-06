@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # HAProxy vs pqcrypta-proxy, four arms, interleaved per cell.
 #
 #   haproxy      HAProxy 3.2.9, conf/haproxy.cfg                 (unchanged)

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The memory request bodies may occupy while the proxy holds them.
 //!
 //! A request body is read whole before it is inspected and forwarded, up to

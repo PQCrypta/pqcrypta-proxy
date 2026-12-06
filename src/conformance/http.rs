@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The conformance vhost's own pages.
 //!
 //! These are ordinary HTTP — deliberately so. Everything awkward happens on the

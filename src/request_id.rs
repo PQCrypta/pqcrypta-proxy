@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Request IDs: `server.request_id_header`.
 //!
 //! When the setting names a header, every proxied request carries it to the

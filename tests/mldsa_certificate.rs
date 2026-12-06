@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration test: load a real ML-DSA-87 certificate chain + key through the
 //! SNI resolver's `load_certified_key` and confirm the signing key negotiates
 //! the `ML_DSA_87` TLS signature scheme.

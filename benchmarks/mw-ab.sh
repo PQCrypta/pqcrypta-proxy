@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # What does the middleware chain cost, with its features already off?
 #
 # A: shipped — eight from_fn layers, each boxing a future and cloning itself per

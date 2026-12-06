@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Generates a fresh Encrypted Client Hello (ECH, draft-ietf-tls-esni-25)
 //! HPKE keypair and wraps it into a real, publishable `ECHConfig`.
 //!

@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # F-11: Download MaxMind GeoLite2 databases for a first install: City (the
 # proxy's `geoip_db_path`, which carries the country too) and ASN (speedtest).
 # Nothing reads GeoLite2-Country, so it is not fetched.

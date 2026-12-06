@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One WebTransport session, as the QUIC listener accepts it.
 //!
 //! On every port, beside ordinary requests on the same connection

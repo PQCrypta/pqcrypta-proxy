@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # What a handshake costs on each proxy, per key-exchange group, interleaved.
 #
 # Replaces bench-handshake2.sh, which measured all of HAProxy and then all of

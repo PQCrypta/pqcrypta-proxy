@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! MASQUE CONNECT-UDP proxying (RFC 9298).
 //!
 //! Accepts HTTP/3 Extended CONNECT requests with `:protocol = connect-udp` and

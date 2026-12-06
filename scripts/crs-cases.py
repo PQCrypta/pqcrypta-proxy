@@ -1,4 +1,9 @@
 #!/usr/bin/python3 -I
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 """CRS regression tests (go-ftw YAML) -> JSON cases for the proxy's WAF harness.
 
 argv: <crs source dir> <out.json>. Each case is one stage of one test:

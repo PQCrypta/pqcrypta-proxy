@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # delegated-credential-cert.sh — The certificate this proxy delegates from
 # (RFC 9345), for a host that serves delegated credentials to test against.
 #

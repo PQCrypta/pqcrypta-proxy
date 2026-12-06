@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A hand-rolled HTTP/3 frame writer.
 //!
 //! Deliberately not built on the `h3` crate. A correct HTTP/3 implementation

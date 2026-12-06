@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # The published matrix, re-measured on the long window.
 #
 # 60s cells with a 15s warm-up instead of 10s/2s: coefficient of variation within

@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # The measurement-window study again, on the fixed backend, once the re-run
 # queue (launch-rerun.sh, 20260925_132019) has finished. Same binary as that
 # queue, so the page's two runs describe one build. Packaged into

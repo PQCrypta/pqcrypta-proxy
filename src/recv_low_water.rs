@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A socket's receive low-water mark (`SO_RCVLOWAT`): how many bytes must be
 //! queued before the socket is reported readable.
 //!

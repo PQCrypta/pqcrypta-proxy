@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # The single-in-flight-stream cell, both proxies, current build.
 # This is the cell that read 385 req/s before the ACK fix.
 set -uo pipefail

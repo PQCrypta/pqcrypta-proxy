@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! HTTP/1.1 and HTTP/2 reverse proxy with TLS termination, re-encryption, and passthrough
 //!
 //! This module provides a comprehensive TCP-based HTTP listener that supports:

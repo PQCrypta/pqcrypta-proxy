@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 """Sample CPU and RSS of the bench proxy, HAProxy and the generator together.
 
 Server CPU alone is meaningless: a server that looks idle under load is usually a

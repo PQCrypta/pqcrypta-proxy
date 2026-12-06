@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Advanced Multi-Dimensional Rate Limiting Module
 //!
 //! Multi-dimensional rate limiting, with the approach of each borrowed from:

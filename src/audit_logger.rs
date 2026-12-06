@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Structured audit logging for security-relevant events.
 //!
 //! An event is queued without waiting and written, as one JSON line, by a

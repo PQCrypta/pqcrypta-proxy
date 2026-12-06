@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A TLS record carrying a ClientHello: the extension readers, the two SNI readers (which must agree), JA3/JA4.
 #![no_main]
 

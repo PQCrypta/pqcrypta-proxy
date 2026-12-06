@@ -1,4 +1,9 @@
 #!/bin/bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Download and convert the Salesforce JA3 fingerprint database to pqcrypta-proxy format.
 # Source: https://github.com/salesforce/ja3 (BSD 3-Clause)
 #

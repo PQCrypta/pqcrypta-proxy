@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! TLS 1.3 early data (0-RTT) on the TCP listeners.
 //!
 //! `tls.enable_0rtt` opened early data on QUIC only. TCP session tickets

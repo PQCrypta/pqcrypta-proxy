@@ -18,6 +18,12 @@ on:
 permissions:
   contents: read
 
+# One run per workflow and ref: a newer push to a pull request cancels the run
+# it supersedes; on main every run completes
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   fuzz:
     name: Fuzz (${{ matrix.sanitizer }})

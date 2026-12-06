@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! 103 Early Hints over HTTP/2.
 //!
 //! Upstream hyper gives an HTTP/2 service no way to send an interim response;

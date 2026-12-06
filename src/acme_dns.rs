@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! DNS-based ACME challenges: dns-01 (RFC 8555 §8.4) and dns-account-01.
 //!
 //! The TXT record a challenge asks for (draft-ietf-acme-dns-account-label

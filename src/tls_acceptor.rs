@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Custom TLS Acceptor with ClientHello Capture
 //!
 //! Wraps the standard TLS acceptor to capture ClientHello bytes for JA3/JA4 fingerprinting

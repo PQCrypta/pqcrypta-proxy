@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One HTTP/3 GET, over the vendored quinn/h3 stack.
 //!
 //! Exists to be a *client under test*. `h3-conformance` drives whatever command

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Ceilings for the tables a request can add to.
 //!
 //! A table keyed by something a client chooses (an address, a fingerprint, a

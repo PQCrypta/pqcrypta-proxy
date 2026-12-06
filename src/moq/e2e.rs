@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The relay end to end over real QUIC connections, in both drafts: a
 //! publisher and subscribers that speak the wire directly (the codec only
 //! frames bytes; every exchange is the client's own), and the relay as the

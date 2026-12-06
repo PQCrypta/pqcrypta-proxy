@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# One run per workflow and ref at a time; a later one waits rather than
+# cancelling it: a release is never cut short
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   fuzz:
     name: Fuzz (${{ matrix.sanitizer }})

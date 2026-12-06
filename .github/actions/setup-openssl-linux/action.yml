@@ -20,7 +20,7 @@ runs:
   steps:
     - name: Cache OpenSSL ${{ inputs.version }}
       id: cache
-      uses: actions/cache@v4
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/openssl-${{ inputs.version }}
         key: openssl-${{ inputs.version }}-${{ inputs.sha256 }}-${{ runner.os }}-${{ runner.arch }}-v2
@@ -43,15 +43,18 @@ runs:
     - name: Build OpenSSL ${{ inputs.version }} (cache miss)
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
+      # The inputs reach the script as its environment, never as its text
+      env:
+        V: ${{ inputs.version }}
+        SHA256: ${{ inputs.sha256 }}
       run: |
         set -euxo pipefail
-        V="${{ inputs.version }}"
         sudo apt-get update -qq
         sudo apt-get install -y --no-install-recommends zlib1g-dev libbrotli-dev libzstd-dev
         cd "$(mktemp -d)"
         curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${V}/openssl-${V}.tar.gz" -o openssl.tar.gz
         # Checked before it is built: what it holds is linked into the release binary
-        echo "${{ inputs.sha256 }}  openssl.tar.gz" | sha256sum -c -
+        echo "${SHA256}  openssl.tar.gz" | sha256sum -c -
         tar xf openssl.tar.gz
         cd "openssl-${V}"
         # The configuration directory is the distribution's, where a downloaded
@@ -66,8 +69,10 @@ runs:
 
     - name: Export OpenSSL environment
       shell: bash
+      env:
+        V: ${{ inputs.version }}
       run: |
-        P="$HOME/openssl-${{ inputs.version }}"
+        P="$HOME/openssl-${V}"
         {
           echo "OPENSSL_DIR=$P"
           echo "OPENSSL_LIB_DIR=$P/lib"

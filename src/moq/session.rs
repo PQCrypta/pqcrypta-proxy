@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One MOQT session at the relay (draft-ietf-moq-transport sections 6, 9,
 //! 11).
 //!

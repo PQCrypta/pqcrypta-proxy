@@ -1,4 +1,9 @@
 #!/bin/bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Bot Detection from Proxy Access Logs
 # Processes ALL unprocessed log entries and adds detected bots to database
 # Tracks its position in the log (inode and offset) to avoid reprocessing, and

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Report rendering: JSON for CI, HTML for people, SVG for READMEs.
 //!
 //! Results are rolled up **by class**, not into a single percentage. A client

@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 """export-bench.py RESULT_DIR RUN_TAG OUT_DIR OURS_ARM OURS_COMMIT
 
 Package one interleaved benchmark run for publication: the rows, the window

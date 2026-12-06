@@ -1,3 +1,9 @@
+/*
+ * SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+ *
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ */
+
 /* HTTP/3 & QUIC client conformance report.
  *
  * Served from the conformance vhost. No inline styles or handlers anywhere —

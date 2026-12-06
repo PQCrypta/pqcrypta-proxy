@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! CI driver for the HTTP/3 client conformance suite.
 //!
 //! Starts a session, walks the catalogue, and renders the report — exiting

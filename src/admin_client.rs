@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One request to this node's admin API from the command line.
 //!
 //! `pqcrypta-proxy --admin METHOD PATH [--admin-body JSON]` reads the

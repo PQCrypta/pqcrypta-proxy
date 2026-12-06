@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The DNS message format (RFC 1035 §4), as far as the proxy reads and writes it.
 //!
 //! Used by the DoH gateway (doh.rs) and the ACME DNS challenges' updates

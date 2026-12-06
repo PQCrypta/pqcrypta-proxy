@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! CORS header injection for HTTP/3 responses built via `http::response::Builder`.
 
 use crate::config::CorsConfig;

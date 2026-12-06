@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! MOQT control messages, Setup Options and Message Parameters
 //! (draft-ietf-moq-transport sections 9 and 16.4-16.7), for every version
 //! in [`Version`].

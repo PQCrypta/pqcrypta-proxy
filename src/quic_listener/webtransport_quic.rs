@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! WebTransport over QUIC on the QUIC listener: a connection that negotiated
 //! `wq-vvv-01` is one session (draft-vvv-webtransport-quic-02, crate::wt_quic).
 //!

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A request body's content coding (RFC 9110 section 8.4), decoded here.
 //!
 //! The WAF reads a compressed body by decoding it. A backend that does not

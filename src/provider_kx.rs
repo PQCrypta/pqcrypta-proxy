@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Key-exchange groups the linked OpenSSL's providers carry and rustls does not.
 //!
 //! The experimental KEMs `pqc.experimental_groups` names, which the OpenSSL

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! TLS Fingerprinting Module
 //!
 //! Implements JA3/JA4 TLS fingerprinting for bot detection and client identification.

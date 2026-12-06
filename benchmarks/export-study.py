@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 """export-study.py KIND SOURCE OUT_DIR COMMIT
 
 Package one study for /proxy-comparison/: its rows as CSV, the configurations

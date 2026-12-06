@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Where the HTTP/1.1 Nagle stall comes from: the per-request time distribution
 # (min, max, mean, sd) with tcp_nodelay off, which the nd-ab CSV reduces to a mean.
 set -uo pipefail
