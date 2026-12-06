@@ -198,15 +198,30 @@ pub fn covering_name<'a, V, S: std::hash::BuildHasher>(
     by_name: &'a HashMap<String, V, S>,
     sni: &str,
 ) -> Option<&'a V> {
+    covering(sni, |name| by_name.get(name))
+}
+
+/// Whether `names` (a certificate's DNS names, lowercase) covers the server
+/// name `sni`, by [`covering_name`]'s rule
+pub fn names_cover<S: std::hash::BuildHasher>(
+    names: &std::collections::HashSet<String, S>,
+    sni: &str,
+) -> bool {
+    covering(sni, |name| names.get(name)).is_some()
+}
+
+/// [`covering_name`]'s rule over any lookup: `sni` itself, else the one
+/// wildcard that may cover it
+fn covering<T>(sni: &str, lookup: impl Fn(&str) -> Option<T>) -> Option<T> {
     let name = sni.trim_end_matches('.').to_ascii_lowercase();
-    if let Some(entry) = by_name.get(&name) {
+    if let Some(entry) = lookup(&name) {
         return Some(entry);
     }
     let (label, parent) = name.split_once('.')?;
     if label.is_empty() || label.contains('*') || !parent.contains('.') {
         return None;
     }
-    by_name.get(&format!("*.{parent}"))
+    lookup(&format!("*.{parent}"))
 }
 
 /// Which domain's certificate answers a client that connects by address,
