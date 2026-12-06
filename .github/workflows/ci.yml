@@ -22,6 +22,12 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Every feature a build can ship with, for the tests and coverage: not
+  # count-allocs (a diagnostic allocator) nor bench-no-middleware and
+  # bench-null-middleware (measurement builds that take the middleware chain
+  # out, under which the chain the release runs is not even compiled).
+  # Clippy still checks --all-features, so those compile too.
+  SHIPPING_FEATURES: pqc pqc-signatures metrics admin-api geoip acme legacy-pqc fips
 
 jobs:
   # =============================================================================
@@ -198,7 +204,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         env:
           PQCRYPTA_REQUIRE_REDIS: "1"
-        run: cargo test --all-features -- --nocapture
+        run: cargo test --features "$SHIPPING_FEATURES" -- --nocapture
 
       - name: Run unit tests (macOS)
         if: matrix.os == 'macos-latest'
@@ -635,7 +641,7 @@ jobs:
       - name: Tests under coverage
         env:
           PQCRYPTA_REQUIRE_REDIS: "1"
-        run: cargo "+$NIGHTLY" llvm-cov --branch --all-features --ignore-filename-regex '(^|/)vendor/' --lcov --output-path lcov.info
+        run: cargo "+$NIGHTLY" llvm-cov --branch --features "$SHIPPING_FEATURES" --ignore-filename-regex '(^|/)vendor/' --lcov --output-path lcov.info
 
       - name: Summary
         run: |

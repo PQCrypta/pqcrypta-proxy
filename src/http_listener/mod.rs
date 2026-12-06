@@ -1347,14 +1347,13 @@ pub async fn run_http_listener(
 
     // Build TLS config using the per-domain SNI resolver (no single cert required),
     // on the same policy as every other listener.
-    let _ = key_path; // keys are resolved per domain from the certificate directory
     let policy = crate::tls::ServerTlsPolicy::from_config(
         &config.tls,
         &config.pqc,
         config.pqc.enabled,
         config.client_auth(),
     )?;
-    let resolver = private_resolver(cert_path)?;
+    let resolver = private_resolver(cert_path, key_path)?;
     let rustls_server_config = Arc::new(
         build_rustls_server_config(&policy, Arc::clone(&resolver), ALPN_H2_HTTP11).map_err(
             |e| {
@@ -1872,10 +1871,9 @@ pub async fn run_http_listener_with_fingerprint_and_resolver(
     // Build rustls server config (h2 + http/1.1).
     // Use the shared resolver when provided so ACME-issued certs are hot-reloaded
     // without restarting the listener; fall back to a private resolver otherwise.
-    let _ = key_path; // keys are resolved per domain from the certificate directory
     let (resolver, owns_resolver) = match shared_resolver {
         Some(ref resolver) => (std::sync::Arc::clone(resolver), false),
-        None => (private_resolver(cert_path)?, true),
+        None => (private_resolver(cert_path, key_path)?, true),
     };
     let limits_security = security_state.clone();
     let fingerprinting_acceptor = Arc::new(build_fingerprinting_acceptor(

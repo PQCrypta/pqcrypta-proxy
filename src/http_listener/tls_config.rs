@@ -46,6 +46,7 @@ pub(super) const ALPN_HTTP11: &[&[u8]] = &[b"http/1.1"];
 /// the shared one.
 pub(super) fn private_resolver(
     cert_path: &str,
+    key_path: &str,
 ) -> Result<
     std::sync::Arc<crate::tls::MultiDomainCertResolver>,
     Box<dyn std::error::Error + Send + Sync>,
@@ -53,12 +54,13 @@ pub(super) fn private_resolver(
     use std::path::Path;
 
     let resolver =
-        crate::tls::MultiDomainCertResolver::for_primary(Path::new(cert_path)).map_err(|e| {
-            format!(
-                "Failed to build SNI cert resolver for {:?}: {}",
-                cert_path, e
-            )
-        })?;
+        crate::tls::MultiDomainCertResolver::for_primary(Path::new(cert_path), Path::new(key_path))
+            .map_err(|e| {
+                format!(
+                    "Failed to build SNI cert resolver for {:?}: {}",
+                    cert_path, e
+                )
+            })?;
     Ok(std::sync::Arc::new(resolver))
 }
 

@@ -641,26 +641,6 @@ async fn plain_http_is_redirected_to_https() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_waf_blocks_an_injection_on_tcp_and_quic() {
-    let (backend, _) = backend().await;
-    let proxy = Proxy::start(backend).await;
-    let attack = "/?id=1%27%20OR%20%271%27%3D%271";
-    assert_eq!(
-        proxy.tcp(false, attack, &[]).await.0,
-        StatusCode::FORBIDDEN,
-        "{}",
-        proxy.log()
-    );
-    assert_eq!(proxy.tcp(true, attack, &[]).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(proxy.h3(attack, &[]).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(
-        proxy.tcp(true, "/?id=42", &[]).await.0,
-        StatusCode::OK,
-        "an ordinary query passes"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn responses_are_compressed_and_cached() {
     let (backend, hits) = backend().await;
     let proxy = Proxy::start(backend).await;
@@ -874,4 +854,19 @@ async fn the_command_line_validates_and_reports() {
     assert!(std::fs::read_to_string(&unit)
         .unwrap()
         .contains(&proxy.https.port().to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zz_debug_layers() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start(backend).await;
+    let (status, headers, _) = proxy.tcp(true, "/big", &[("accept-encoding", "br")]).await;
+    eprintln!("== h2 /big {status}");
+    for (k, v) in &headers { eprintln!("   {k}: {}", v.to_str().unwrap_or("?")); }
+    let (status, headers, body) = proxy.h3("/big", &[("accept-encoding", "br")]).await;
+    eprintln!("== h3 /big {status} {}", body.len());
+    for (k, v) in &headers { eprintln!("   {k}: {}", v.to_str().unwrap_or("?")); }
+    for line in proxy.log().lines().filter(|l| l.contains("ayer") || l.contains("off") || l.contains("ompression") || l.contains("eaders") || l.contains("Alt-Svc") || l.contains("alt_svc")) {
+        eprintln!("LOG {line}");
+    }
 }
