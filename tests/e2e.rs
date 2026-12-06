@@ -1163,7 +1163,14 @@ async fn speedtest(
     let (mut send, mut recv) = conn.open_bi().await.unwrap().await.unwrap();
     send.write_all(&wt_frame(&command)).await.unwrap();
     send.write_all(payload).await.unwrap();
-    send.finish().await.unwrap();
+    // A node that has read all of a command it needs stops the stream, which
+    // can reach the client before its own end does
+    if let Err(e) = send.finish().await {
+        assert!(
+            matches!(e, wtransport::error::StreamWriteError::Stopped(_)),
+            "{e}"
+        );
+    }
     wt_read_to_end(&mut recv).await
 }
 
@@ -1764,4 +1771,52 @@ async fn the_conformance_suite_measures_a_client() {
     }
     let (status, _, _) = proxy.h3("/report/no-such-session.json", &[]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Every TCP listener the configuration can choose serves HTTP/1.1 and
+/// HTTP/2, beside HTTP/3: OpenSSL with ML-KEM alone, or reading the
+/// ClientHello first (for TLS-layer fingerprints, and for ECH, which it hands
+/// to rustls); rustls alone, or with TLS-layer fingerprinting; each with 0-RTT
+/// on as well
+#[tokio::test(flavor = "multi_thread")]
+async fn every_tls_listener_the_configuration_chooses_serves() {
+    let (backend, _) = backend().await;
+    let variants = [
+        ("openssl", false, false),
+        ("openssl", true, false),
+        ("rustls", false, false),
+        ("rustls", true, false),
+        ("auto", false, true),
+        ("openssl", false, true),
+        ("openssl", true, true),
+        ("rustls", false, true),
+        ("rustls", true, true),
+    ];
+    let runs = variants.map(|(provider, capture, zero_rtt)| async move {
+        let proxy = Proxy::start_with(backend, |config, _| {
+            config
+                .replacen("[tls]\n", &format!("[tls]\nenable_0rtt = {zero_rtt}\n"), 1)
+                .replacen(
+                    "[fingerprint]\n",
+                    &format!("[fingerprint]\ntls_layer_capture = {capture}\n"),
+                    1,
+                )
+                + &format!("\n[pqc]\nprovider = \"{provider}\"\n")
+        })
+        .await;
+        let variant = format!("provider={provider} capture={capture} 0-RTT={zero_rtt}");
+        for http2 in [false, true] {
+            let (status, _, body) = proxy.tcp(http2, "/", &[]).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{variant} http2={http2}\n{}",
+                proxy.log()
+            );
+            assert_eq!(&body[..], b"<p>hello from the backend</p>", "{variant}");
+        }
+        let (status, _, _) = proxy.h3("/", &[]).await;
+        assert_eq!(status, StatusCode::OK, "{variant} over HTTP/3");
+    });
+    futures::future::join_all(runs).await;
 }
