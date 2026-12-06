@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# Spanish translation of the challenge interstitial.
+# Copy the English template (en.toml) and translate each value.
+
+dir = "ltr"
+title = "Verificando tu navegador"
+explanation = "El tráfico de tu red parecía automatizado, por lo que este sitio le pide a tu navegador aproximadamente un segundo de trabajo antes de continuar. No se instala ni se guarda nada."
+working = "Procesando…"
+progress = "Procesando… {percent}%"
+done = "Completado en {seconds} s. Continuando…"
+no_script = "Esta verificación necesita JavaScript. Actívalo y recarga la página."
+could_not_start = "No se pudo iniciar la verificación. Recarga la página para intentar de nuevo."
+did_not_finish = "La verificación no se completó. Recarga la página para intentar de nuevo."
+could_not_run = "La verificación no se pudo ejecutar en este navegador. Recarga la página para intentar de nuevo."
