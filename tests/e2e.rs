@@ -58,8 +58,18 @@ async fn backend() -> (SocketAddr, Arc<AtomicUsize>) {
                             if req.uri().path().ends_with("/slow") {
                                 tokio::time::sleep(Duration::from_secs(3)).await;
                             }
-                            // A WebSocket: accepted, then every message echoed
-                            if let Some(key) = req.headers().get("sec-websocket-key").cloned() {
+                            // A WebSocket, asked for with Upgrade: accepted, then
+                            // every message echoed
+                            let upgrade_asked = req
+                                .headers()
+                                .get("upgrade")
+                                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+                            if let Some(key) = req
+                                .headers()
+                                .get("sec-websocket-key")
+                                .filter(|_| upgrade_asked)
+                                .cloned()
+                            {
                                 let upgrade = hyper::upgrade::on(&mut req);
                                 tokio::spawn(async move {
                                     if let Ok(upgraded) = upgrade.await {
@@ -207,11 +217,20 @@ fn answer(req: &Request<hyper::body::Incoming>, hits: &AtomicUsize) -> Response<
 
 /// A port free on loopback for TCP and UDP at once (the proxy serves HTTPS
 /// and QUIC on one), released for the proxy to bind
+/// Every port handed to a test proxy in this process. A proxy binds its
+/// sockets with `SO_REUSEPORT`, so two proxies starting at once on one port
+/// would both bind it, and a connection could reach either: a port goes to
+/// one proxy alone.
+static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 fn free_port() -> u16 {
     loop {
         let tcp = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = tcp.local_addr().unwrap().port();
-        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+            && HANDED_OUT.lock().unwrap().insert(port)
+        {
             return port;
         }
     }
@@ -737,6 +756,19 @@ impl Proxy {
 async fn a_request_reaches_the_backend_on_every_transport() {
     let (backend, _) = backend().await;
     let mut proxy = Proxy::start(backend).await;
+    // The startup attestation's own probe reached the listener, though
+    // loopback is a load balancer whose connections must bring a PROXY header
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !proxy.log().contains("Listener reachable") {
+        assert!(Instant::now() < deadline, "no attestation\n{}", proxy.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let attested = proxy.log();
+    let reachable = attested
+        .lines()
+        .find(|l| l.contains("Listener reachable"))
+        .unwrap();
+    assert!(reachable.contains("yes"), "{reachable}");
     for http2 in [false, true] {
         let (status, headers, body) = proxy.tcp(http2, "/", &[]).await;
         assert_eq!(status, StatusCode::OK, "http2={http2}\n{}", proxy.log());
@@ -1598,6 +1630,16 @@ async fn an_untrusted_client_on_loopback_is_held_to_the_blocklist() {
     );
 }
 
+/// `ports` for one test proxy, if none of them has gone to another
+fn claim(ports: std::ops::Range<u16>) -> bool {
+    let mut handed_out = HANDED_OUT.lock().unwrap();
+    let clear = handed_out.range(ports.clone()).next().is_none();
+    if clear {
+        handed_out.extend(ports);
+    }
+    clear
+}
+
 /// `len` consecutive UDP ports free on loopback, the first of them returned
 fn free_udp_range(len: u16) -> u16 {
     loop {
@@ -1612,7 +1654,7 @@ fn free_udp_range(len: u16) -> u16 {
         let free = (base..end)
             .take_while(|&port| UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok())
             .count();
-        if free == usize::from(len) {
+        if free == usize::from(len) && claim(base..end) {
             return base;
         }
     }
@@ -1903,7 +1945,7 @@ async fn the_conformance_suite_measures_a_client() {
 
 /// Every TCP listener the configuration can choose serves HTTP/1.1 and
 /// HTTP/2, beside HTTP/3: OpenSSL with ML-KEM alone, or reading the
-/// ClientHello first (for TLS-layer fingerprints, and for ECH, which it hands
+/// `ClientHello` first (for TLS-layer fingerprints, and for ECH, which it hands
 /// to rustls); rustls alone, or with TLS-layer fingerprinting; each with 0-RTT
 /// on as well
 #[tokio::test(flavor = "multi_thread")]
@@ -1997,24 +2039,18 @@ const WS_HELLO: [u8; 11] = [
 /// The same message from the server, unmasked (RFC 6455 section 5.7)
 const WS_HELLO_ECHOED: [u8; 7] = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
 
-#[tokio::test(flavor = "multi_thread")]
-async fn routes_do_what_their_settings_say() {
-    let (mirror, mirrored) = backend().await;
-    let (backend, _) = backend().await;
-    let dead = free_port();
-    let proxy = Proxy::start_with(backend, |config, _| {
-        config.replace("level = \"info\"", "level = \"debug\"")
-            + &format!(
-                r#"
+/// The routes [`routed_proxy`] adds, `@DEAD@`, `@MIRROR@` and `@BACKEND@`
+/// filled in
+const ROUTES: &str = r#"
 [backends.dead]
 name = "dead"
 type = "http1"
-address = "127.0.0.1:{dead}"
+address = "127.0.0.1:@DEAD@"
 
 [backends.mirror]
 name = "mirror"
 type = "http1"
-address = "{mirror}"
+address = "@MIRROR@"
 
 # A member that is down and one that is up: a request the first cannot take
 # goes on to the second
@@ -2024,10 +2060,10 @@ algorithm = "round_robin"
 health_aware = false
 
 [[backend_pools.pool.servers]]
-address = "127.0.0.1:{dead}"
+address = "127.0.0.1:@DEAD@"
 
 [[backend_pools.pool.servers]]
-address = "{backend}"
+address = "@BACKEND@"
 
 [[routes]]
 name = "pool"
@@ -2044,9 +2080,9 @@ path_prefix = "/r/headers/"
 backend = "app"
 allow_http11 = true
 priority = 5
-add_headers = {{ "x-added" = "by-the-route" }}
+add_headers = { "x-added" = "by-the-route" }
 remove_headers = ["x-internal"]
-headers_override = {{ "x-frame-options" = "SAMEORIGIN" }}
+headers_override = { "x-frame-options" = "SAMEORIGIN" }
 
 [[routes]]
 name = "down"
@@ -2110,11 +2146,28 @@ allow_methods = ["GET", "POST"]
 allow_headers = ["x-custom"]
 allow_credentials = true
 max_age = 600
-"#
-            )
+"#;
+
+/// A proxy with a route for each setting the route tests try, beside a
+/// backend that is down and a shadow backend, whose hits are counted
+async fn routed_proxy() -> (Proxy, Arc<AtomicUsize>) {
+    let (mirror, mirrored) = backend().await;
+    let (backend, _) = backend().await;
+    let dead = free_port();
+    let proxy = Proxy::start_with(backend, |config, _| {
+        config
+            + &ROUTES
+                .replace("@DEAD@", &dead.to_string())
+                .replace("@MIRROR@", &mirror.to_string())
+                .replace("@BACKEND@", &backend.to_string())
     })
     .await;
+    (proxy, mirrored)
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_member_that_is_down_costs_a_request_nothing() {
+    let (proxy, _) = routed_proxy().await;
     // A pool member that is down costs a request nothing
     for i in 0..4 {
         let (status, _, body) = proxy.tcp(i % 2 == 0, "/r/pool/", &[]).await;
@@ -2122,7 +2175,11 @@ max_age = 600
         assert_eq!(&body[..], b"<p>hello from the backend</p>");
     }
     assert_eq!(proxy.h3("/r/pool/", &[]).await.0, StatusCode::OK);
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_adds_removes_and_overrides_headers() {
+    let (proxy, _) = routed_proxy().await;
     // A header added to the request, one removed from the response and one
     // the route overrides, buffered, streamed and over HTTP/3
     let (_, _, body) = proxy.tcp(true, "/r/headers/echo", &[]).await;
@@ -2144,7 +2201,11 @@ max_age = 600
     let (status, headers, _) = proxy.h3("/r/headers/internal", &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(headers.get("x-internal").is_none(), "removed over HTTP/3");
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_that_is_down_is_a_502() {
+    let (proxy, _) = routed_proxy().await;
     // A backend that is down is the proxy's 502, on every transport
     for http2 in [false, true] {
         assert_eq!(
@@ -2153,7 +2214,11 @@ max_age = 600
         );
     }
     assert_eq!(proxy.h3("/r/down/", &[]).await.0, StatusCode::BAD_GATEWAY);
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shadow_backend_gets_a_copy_of_the_request() {
+    let (proxy, mirrored) = routed_proxy().await;
     // A copy of the request goes to the shadow backend; the client's answer
     // is the primary's
     let (status, _, _) = proxy.tcp(true, "/r/shadow/cache?n=1", &[]).await;
@@ -2167,7 +2232,11 @@ max_age = 600
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_route_is_answered_by_the_proxy() {
+    let (proxy, _) = routed_proxy().await;
     // A redirect, answered by the proxy itself
     for http2 in [false, true] {
         let (status, headers, _) = proxy.tcp(http2, "/moved", &[]).await;
@@ -2177,7 +2246,11 @@ max_age = 600
     let (status, headers, _) = proxy.h3("/moved", &[]).await;
     assert_eq!(status, StatusCode::PERMANENT_REDIRECT, "over HTTP/3");
     assert_eq!(headers.get("location").unwrap(), "/new-place");
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_timeout_shorter_than_the_backend_is_a_504() {
+    let (proxy, _) = routed_proxy().await;
     // The route's own timeout, shorter than the backend takes
     let started = Instant::now();
     assert_eq!(
@@ -2193,7 +2266,11 @@ max_age = 600
         proxy.h3("/r/slow/slow", &[]).await.0,
         StatusCode::GATEWAY_TIMEOUT
     );
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_websocket_route_tunnels_and_others_do_not() {
+    let (proxy, _) = routed_proxy().await;
     // A WebSocket tunnelled to the backend, and refused where the route does
     // not tunnel them
     let (status, echo) = websocket_over_http1(&proxy, "/r/ws/").await;
@@ -2203,7 +2280,11 @@ max_age = 600
         websocket_over_http1(&proxy, "/r/headers/").await.0,
         StatusCode::SWITCHING_PROTOCOLS
     );
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cors_route_answers_preflights_and_names_the_origin() {
+    let (proxy, _) = routed_proxy().await;
     // CORS: a preflight answered by the proxy, and the origin on the response
     let preflight = [
         ("origin", "https://app.test"),
@@ -2250,7 +2331,7 @@ max_age = 600
     assert_ne!(
         headers
             .get("access-control-allow-origin")
-            .map(|v| v.as_bytes()),
+            .map(http::HeaderValue::as_bytes),
         Some(&b"https://elsewhere.test"[..]),
         "an origin not allowed is not echoed"
     );
