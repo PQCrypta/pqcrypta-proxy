@@ -1294,10 +1294,6 @@ pub mod openssl_pqc {
     const TLS12_CIPHERS: &str = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:\
                                  ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
 
-    /// Apply the provider's `[tls]` settings -- minimum version and client
-    /// authentication -- to one context. Called for the default context and
-    /// for every per-domain SNI context, because a handshake that switches
-    /// context on SNI verifies against the context it switched to.
     /// RFC 6066's server_name and status_request extension types
     const EXT_SERVER_NAME: std::os::raw::c_uint = 0;
     const EXT_STATUS_REQUEST: std::os::raw::c_uint = 5;
@@ -1340,6 +1336,10 @@ pub mod openssl_pqc {
         None
     }
 
+    /// Apply the provider's `[tls]` settings -- minimum version and client
+    /// authentication -- to one context. Called for the default context and
+    /// for every per-domain SNI context, because a handshake that switches
+    /// context on SNI verifies against the context it switched to.
     fn apply_tls_settings(
         builder: &mut openssl::ssl::SslContextBuilder,
         pqc_provider: &PqcTlsProvider,
@@ -1382,7 +1382,8 @@ pub mod openssl_pqc {
         // that compresses (the Chromium browsers, rustls), while one that does
         // not got it. Decided here, before OpenSSL reads the client's
         // compress_certificate extension, for this connection alone; every
-        // other connection keeps its compressed chain.
+        // other connection keeps its compressed chain. Reported upstream as
+        // https://github.com/openssl/openssl/issues/34248.
         builder.set_client_hello_callback(|ssl, _alert| {
             if client_hello_extension(ssl, EXT_STATUS_REQUEST).is_some()
                 && crate::ocsp::staples_for_name(
