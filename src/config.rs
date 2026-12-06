@@ -6865,6 +6865,111 @@ mod tests {
         assert!(c.validate_zero_trust().is_ok());
     }
 
+    /// Each of the configuration's refusals, from a configuration that is
+    /// otherwise valid: what is wrong with it is named in the error
+    #[test]
+    fn what_a_configuration_cannot_mean_is_refused_by_name() {
+        const BASE: &str = "[backends.app]\nname = \"app\"\ntype = \"http1\"\n\
+             address = \"127.0.0.1:8080\"\n\n[[routes]]\nname = \"app\"\n\
+             host = \"example.test\"\nbackend = \"app\"\n";
+        let config = |top: &str, rest: &str| -> ProxyConfig {
+            toml::from_str(&format!("{top}\n{BASE}\n{rest}")).expect("parses")
+        };
+        config("version = 1", "")
+            .validate()
+            .expect("the base is valid");
+        let cases: &[(&str, &str, &str)] = &[
+            ("version = 99", "", "newer than this binary"),
+            (
+                "",
+                "[server]\nrequest_id_header = \"bad header\"\n",
+                "request_id_header",
+            ),
+            ("", "[waf.crs]\nmode = \"maybe\"\n", "crs"),
+            (
+                "",
+                "[load_balancer]\ndefault_algorithm = \"dice\"\n",
+                "default_algorithm",
+            ),
+            (
+                "",
+                "[backend_pools.p]\nname = \"p\"\nalgorithm = \"dice\"\n\
+                 [[backend_pools.p.servers]]\naddress = \"127.0.0.1:1\"\n",
+                "algorithm",
+            ),
+            ("", "[tls]\nrequire_client_cert = true\n", "ca_cert_path"),
+            (
+                "",
+                "[[routes]]\nname = \"private\"\nhost = \"private.test\"\nbackend = \"app\"\n\
+                 [routes.security]\nmtls_required = true\n",
+                "private",
+            ),
+            (
+                "",
+                "[pqc]\ndowngrade_action = \"shrug\"\n",
+                "downgrade_action",
+            ),
+            ("", "[pqc]\nmin_security_level = 2\n", "min_security_level"),
+            (
+                "",
+                "[pqc]\nadditional_kems = [\"not-a-kem\"]\n",
+                "not-a-kem",
+            ),
+            (
+                "",
+                "[pqc]\npreferred_kem = \"mlkem768\"\nmin_security_level = 5\n",
+                "below pqc.min_security_level",
+            ),
+            ("", "[admin]\nrequire_mtls = true\n", "require_mtls"),
+            (
+                "",
+                "[masque]\nallowed_clients = [\"not an address!\"]\n",
+                "masque",
+            ),
+            (
+                "",
+                "[[routes]]\nname = \"signed\"\nhost = \"signed.test\"\nbackend = \"app\"\n\
+                 [routes.security]\nhmac_secret = \"short\"\n",
+                "hmac_secret is too short",
+            ),
+            (
+                "",
+                "[[routes]]\nname = \"away\"\nhost = \"away.test\"\nbackend = \"app\"\n\
+                 redirect = \"https://elsewhere.example/\"\n",
+                "relative path",
+            ),
+            (
+                "",
+                "[[routes]]\nname = \"orphan\"\nhost = \"orphan.test\"\nbackend = \"nowhere\"\n",
+                "orphan",
+            ),
+            (
+                "",
+                "[[routes]]\nname = \"rx\"\nhost = \"rx.test\"\nbackend = \"app\"\n\
+                 path_regex = \"^/(unclosed\"\n",
+                "path_regex",
+            ),
+            (
+                "",
+                "[[routes]]\nname = \"cors\"\nhost = \"cors.test\"\nbackend = \"app\"\n\
+                 [routes.cors]\nallow_origin = \"*\"\nallow_credentials = true\n",
+                "allow_credentials",
+            ),
+            (
+                "",
+                "[advanced_rate_limiting.route_limits.nobody]\n",
+                "no route is named",
+            ),
+        ];
+        for (top, rest, named) in cases {
+            let err = match config(top, rest).validate() {
+                Ok(()) => panic!("accepted: {top} {rest}"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(err.contains(named), "{rest}: {err}");
+        }
+    }
+
     /// Zero trust extends to loopback: a configuration that trusts it is
     /// refused, and loopback is trusted unless it says otherwise
     #[test]
