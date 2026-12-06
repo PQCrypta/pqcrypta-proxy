@@ -271,6 +271,11 @@ priority = 10
 impl Proxy {
     /// Start one, and wait until it answers on every listener
     async fn start(backend: SocketAddr) -> Self {
+        Self::start_with(backend, |config| config).await
+    }
+
+    /// A proxy whose configuration is the tests' own, as `edit` changes it
+    async fn start_with(backend: SocketAddr, edit: impl FnOnce(String) -> String) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         std::fs::write(dir.path().join("cert.pem"), certified.cert.pem()).unwrap();
@@ -282,7 +287,14 @@ impl Proxy {
         let config = dir.path().join("proxy.toml");
         std::fs::write(
             &config,
-            configuration(dir.path(), https, redirect, admin, &token, backend),
+            edit(configuration(
+                dir.path(),
+                https,
+                redirect,
+                admin,
+                &token,
+                backend,
+            )),
         )
         .unwrap();
         let log = std::fs::File::create(dir.path().join("proxy.log")).unwrap();
@@ -1329,4 +1341,105 @@ async fn the_telemetry_wall_streams_and_takes_its_commands() {
     for task in drain {
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     }
+}
+
+/// A proxy that trusts nothing by address, not even loopback: a test's
+/// connections over QUIC, which carry no PROXY header, meet every rule a
+/// client from outside does
+async fn untrusting_proxy(backend: SocketAddr) -> Proxy {
+    Proxy::start_with(backend, |config| {
+        config.replacen("[security]\n", "[security]\ntrust_loopback = false\n", 1)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn over_http3_an_untrusted_client_meets_the_waf_and_the_challenge() {
+    let (backend, _) = backend().await;
+    let proxy = untrusting_proxy(backend).await;
+    let browser = [
+        ("user-agent", "Mozilla/5.0 (e2e)"),
+        ("accept", "text/html"),
+        ("sec-fetch-mode", "navigate"),
+    ];
+    let (status, _, body) = proxy.h3("/?id=42", &browser).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an ordinary request\n{}",
+        proxy.log()
+    );
+    assert_eq!(&body[..], b"<p>hello from the backend</p>");
+
+    let (status, headers, _) = proxy.h3("/?id=1%27%20OR%20%271%27%3D%271", &browser).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{}", proxy.log());
+    assert_eq!(headers.get("x-waf-block").unwrap(), "1");
+
+    let mut asking = browser.to_vec();
+    asking.push(("accept-language", "de"));
+    let (status, headers, body) = proxy.h3("/guarded/page", &asking).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{}", proxy.log());
+    assert_eq!(headers.get("vary").unwrap(), "accept-language");
+    assert!(String::from_utf8_lossy(&body).contains("Ihr Browser wird geprüft"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untrusted_client_on_loopback_is_held_to_the_blocklist() {
+    let (backend, _) = backend().await;
+    let proxy = untrusting_proxy(backend).await;
+    let browser = [("user-agent", "Mozilla/5.0 (e2e)"), ("accept", "text/html")];
+    assert_eq!(
+        proxy.h3("/", &browser).await.0,
+        StatusCode::OK,
+        "{}",
+        proxy.log()
+    );
+    assert!(proxy
+        .admin_post("/blocklist/block/127.0.0.1?duration_secs=60")
+        .await
+        .0
+        .is_success());
+    // Refused, over QUIC before a request is read or with a 403 for one
+    let refused = tokio::time::timeout(Duration::from_secs(10), async {
+        let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            quic_client_config(proxy.client_tls(b"h3")).unwrap(),
+        )));
+        match endpoint.connect(proxy.https, "localhost").unwrap().await {
+            Err(_) => true,
+            Ok(conn) => {
+                let Ok((mut driver, mut send)) = h3::client::builder()
+                    .build::<_, _, Bytes>(h3_quinn::Connection::new(conn))
+                    .await
+                else {
+                    return true;
+                };
+                tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+                let request = http::Request::get("https://localhost/").body(()).unwrap();
+                match send.send_request(request).await {
+                    Err(_) => true,
+                    Ok(mut stream) => {
+                        let _ = stream.finish().await;
+                        stream
+                            .recv_response()
+                            .await
+                            .map_or(true, |r| r.status() == StatusCode::FORBIDDEN)
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("refused in time");
+    assert!(refused, "a blocked address is refused\n{}", proxy.log());
+    assert!(proxy
+        .admin_post("/blocklist/unblock/127.0.0.1")
+        .await
+        .0
+        .is_success());
+    assert_eq!(
+        proxy.h3("/", &browser).await.0,
+        StatusCode::OK,
+        "served again once unblocked"
+    );
 }

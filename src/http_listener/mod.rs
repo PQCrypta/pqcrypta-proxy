@@ -213,8 +213,10 @@ pub(crate) struct TcpAcceptor {
     nodelay: bool,
     proxy_trusted: Arc<[ipnet::IpNet]>,
     proxy_timeout: std::time::Duration,
-    /// `security.pentest_bypass_ips`: outside the per-address connection limit
-    limit_exempt: Arc<[String]>,
+    /// Who is outside the per-address connection limit besides a load
+    /// balancer in front (`SecurityState::is_limit_exempt`: trusted
+    /// addresses and `security.pentest_bypass_ips`, as last reloaded)
+    security: SecurityState,
     /// `server.max_idle_timeout_secs`, for the socket's keep-alive probes
     idle: std::time::Duration,
     /// `tls.handshake_timeout_secs`: how long the ClientHello may take, when
@@ -223,14 +225,14 @@ pub(crate) struct TcpAcceptor {
 }
 
 impl TcpAcceptor {
-    fn new(config: &ProxyConfig) -> Self {
+    fn new(config: &ProxyConfig, security: &SecurityState) -> Self {
         Self {
             nodelay: config.server.tcp_nodelay,
             proxy_trusted: config.server.proxy_protocol_trusted.clone().into(),
             proxy_timeout: std::time::Duration::from_millis(
                 config.server.proxy_protocol_timeout_ms,
             ),
-            limit_exempt: config.security.pentest_bypass_ips.clone().into(),
+            security: security.clone(),
             idle: idle_time(config),
             handshake: std::time::Duration::from_secs(config.tls.handshake_timeout_secs.max(1)),
         }
@@ -592,9 +594,8 @@ impl<S: Send + 'static> Accept<tokio::net::TcpStream, S> for TcpAcceptor {
             // a load balancer in front connects for all of its clients, and
             // the operator's own hosts probe in bursts.
             let ip = peer.ip();
-            let exempt = ip.is_loopback()
-                || this.proxy_trusted.iter().any(|net| net.contains(&ip))
-                || crate::config::ip_list_contains(&this.limit_exempt, &ip);
+            let exempt = this.security.is_limit_exempt(&ip)
+                || this.proxy_trusted.iter().any(|net| net.contains(&ip));
             let slot = crate::conn_limits::admit(ip, exempt).ok_or_else(|| {
                 debug!("Connection from {} refused: connection limit reached", peer);
                 std::io::Error::new(
@@ -1413,7 +1414,7 @@ pub async fn run_http_listener(
             .acceptor(ConnectionHeadersAcceptor::new(
                 EarlyRustlsAcceptor::new(
                     current,
-                    TcpAcceptor::new(&config),
+                    TcpAcceptor::new(&config, &security_state),
                     handshake_timeout,
                     crate::tls_acceptor::ZeroRttReplayGuard::from_config(
                         &config.tls.zero_rtt_replay_protection,
@@ -1430,7 +1431,7 @@ pub async fn run_http_listener(
             .acceptor(ConnectionHeadersAcceptor::new(
                 RustlsAcceptor::new(rustls_config)
                     .handshake_timeout(handshake_timeout)
-                    .acceptor(TcpAcceptor::new(&config)),
+                    .acceptor(TcpAcceptor::new(&config, &security_state)),
                 Arc::clone(&metrics),
             ));
         connection_times(server.http_builder(), idle);
@@ -1713,7 +1714,7 @@ pub async fn run_http_listener_pqc(
                         );
                         current
                     },
-                    TcpAcceptor::new(&config),
+                    TcpAcceptor::new(&config, &security_state),
                     handshake_timeout,
                     crate::tls_acceptor::ZeroRttReplayGuard::from_config(
                         &config.tls.zero_rtt_replay_protection,
@@ -1743,7 +1744,7 @@ pub async fn run_http_listener_pqc(
                     openssl_config
                 })
                 .handshake_timeout(handshake_timeout)
-                .acceptor(TcpAcceptor::new(&config)),
+                .acceptor(TcpAcceptor::new(&config, &security_state)),
                 Arc::clone(&metrics),
             ));
         connection_times(server.http_builder(), idle);
@@ -5038,6 +5039,9 @@ pub async fn run_http_redirect_server<S: std::hash::BuildHasher + Send + Sync + 
     // On the address every other listener binds (`server.bind_address`, as
     // `enable_ipv6` leaves it); this was `[::]` whatever the setting said
     let bind = config.borrow().server.effective_bind_address();
+    // Loopback is outside the per-address limit while it is trusted
+    // (`security.trust_loopback`, as last reloaded)
+    let trusts_loopback = config.clone();
     let https_port_clone = https_port;
 
     let has_acme = acme_challenges.is_some();
@@ -5173,7 +5177,10 @@ pub async fn run_http_redirect_server<S: std::hash::BuildHasher + Send + Sync + 
     );
 
     let listener = crate::inherited::tcp_listener(addr).await?;
-    serve_plain(listener, app, idle, shutdown).await;
+    let exempt = move |ip: std::net::IpAddr| {
+        ip.is_loopback() && trusts_loopback.borrow().security.trust_loopback
+    };
+    serve_plain(listener, app, idle, exempt, shutdown).await;
     Ok(())
 }
 
@@ -5191,6 +5198,8 @@ async fn serve_plain(
     listener: tokio::net::TcpListener,
     app: Router,
     idle: std::time::Duration,
+    // Whether an address is outside the per-address connection limit
+    exempt: impl Fn(std::net::IpAddr) -> bool,
     mut shutdown: watch::Receiver<()>,
 ) {
     loop {
@@ -5204,7 +5213,7 @@ async fn serve_plain(
             },
             _ = shutdown.changed() => return,
         };
-        let Some(slot) = crate::conn_limits::admit(peer.ip(), peer.ip().is_loopback()) else {
+        let Some(slot) = crate::conn_limits::admit(peer.ip(), exempt(peer.ip())) else {
             debug!("Connection from {} refused: connection limit reached", peer);
             continue;
         };
@@ -5700,7 +5709,13 @@ mod connection_lifetime_tests {
         let app = Router::new().fallback(|| async { "plain" });
         let idle = Duration::from_millis(400);
         let (stop, shutdown) = watch::channel(());
-        let server = tokio::spawn(serve_plain(listener, app, idle, shutdown));
+        let server = tokio::spawn(serve_plain(
+            listener,
+            app,
+            idle,
+            |ip: std::net::IpAddr| ip.is_loopback(),
+            shutdown,
+        ));
 
         let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
         client

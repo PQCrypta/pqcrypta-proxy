@@ -433,6 +433,16 @@ be empty. Addresses it lists bypass the security checks:
 trusted_internal_cidrs = ["10.200.0.0/16"]
 ```
 
+Loopback's own trust is a setting too. On a host where processes that are not the operator's
+can reach loopback, `trust_loopback = false` holds a loopback client to the WAF, the rate
+limits, the blocklists and the connection limits as it holds any other; `zero_trust_mode`
+requires it.
+
+```toml
+[security]
+trust_loopback = false   # default true
+```
+
 ### GeoIP, ASN and Tor blocking
 
 ```toml

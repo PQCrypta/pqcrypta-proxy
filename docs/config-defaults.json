@@ -440,6 +440,7 @@
     "refusal_cors_origins": [],
     "tor_exit_list_url": "https://check.torproject.org/torbulkexitlist",
     "tor_exit_refresh_secs": 3600,
+    "trust_loopback": true,
     "trusted_internal_cidrs": [],
     "validation": {
       "allowed_methods": [],
