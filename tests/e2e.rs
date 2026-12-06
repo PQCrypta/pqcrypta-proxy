@@ -52,12 +52,28 @@ async fn backend() -> (SocketAddr, Arc<AtomicUsize>) {
             let counter = counter.clone();
             tokio::spawn(async move {
                 let service =
-                    hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
                         let counter = counter.clone();
-                        async move { Ok::<_, Infallible>(answer(&req, &counter)) }
+                        async move {
+                            if req.uri().path().ends_with("/slow") {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                            }
+                            // A WebSocket: accepted, then every message echoed
+                            if let Some(key) = req.headers().get("sec-websocket-key").cloned() {
+                                let upgrade = hyper::upgrade::on(&mut req);
+                                tokio::spawn(async move {
+                                    if let Ok(upgraded) = upgrade.await {
+                                        websocket_echo(TokioIo::new(upgraded)).await;
+                                    }
+                                });
+                                return Ok::<_, Infallible>(websocket_accepted(&key));
+                            }
+                            Ok::<_, Infallible>(answer(&req, &counter))
+                        }
                     });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades()
                     .await;
             });
         }
@@ -65,8 +81,62 @@ async fn backend() -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, hits)
 }
 
+/// A WebSocket server's echo: each short message a client sends (masked, as
+/// a client's must be) sent back as a server sends it, unmasked
+async fn websocket_echo(mut io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    loop {
+        let mut head = [0u8; 2];
+        if io.read_exact(&mut head).await.is_err() {
+            return;
+        }
+        let len = usize::from(head[1] & 0x7f);
+        if head[1] & 0x80 == 0 || len > 125 {
+            return;
+        }
+        let mut mask = [0u8; 4];
+        let mut payload = vec![0u8; len];
+        if io.read_exact(&mut mask).await.is_err() || io.read_exact(&mut payload).await.is_err() {
+            return;
+        }
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+        let mut frame = vec![head[0], head[1] & 0x7f];
+        frame.extend_from_slice(&payload);
+        if io.write_all(&frame).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The backend's 101 for a WebSocket upgrade (RFC 6455 section 4.2.2)
+fn websocket_accepted(key: &hyper::header::HeaderValue) -> Response<Full<Bytes>> {
+    use base64::Engine as _;
+    use sha1::Digest as _;
+    let mut sha = sha1::Sha1::new();
+    sha.update(key.as_bytes());
+    sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header("upgrade", "websocket")
+        .header("connection", "upgrade")
+        .header(
+            "sec-websocket-accept",
+            base64::engine::general_purpose::STANDARD.encode(sha.finalize()),
+        )
+        .body(Full::new(Bytes::new()))
+        .unwrap()
+}
+
 fn answer(req: &Request<hyper::body::Incoming>, hits: &AtomicUsize) -> Response<Full<Bytes>> {
-    let path = req.uri().path();
+    // `/r/<route>/<path>` is `<path>`: the routes a test adds each have a
+    // prefix of their own
+    let full = req.uri().path();
+    let path = full
+        .strip_prefix("/r/")
+        .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
+        .unwrap_or(full);
     let page = |status: StatusCode, content_type: &str, body: String| {
         Response::builder()
             .status(status)
@@ -90,6 +160,27 @@ fn answer(req: &Request<hyper::body::Incoming>, hits: &AtomicUsize) -> Response<
             page(StatusCode::OK, "text/plain", lines.join("\n"))
         }
         "/big" => page(StatusCode::OK, "text/html; charset=utf-8", big_page()),
+        "/slow" => page(StatusCode::OK, "text/plain", "late".into()),
+        // A header the backend keeps to itself, as a route may say
+        "/internal" => {
+            let mut response = page(StatusCode::OK, "text/plain", "internal".into());
+            response
+                .headers_mut()
+                .insert("x-internal", "secret".parse().unwrap());
+            response
+        }
+        // Server-sent events, which the proxy streams as they come
+        "/events" => {
+            let mut response = page(
+                StatusCode::OK,
+                "text/event-stream",
+                "data: one\n\ndata: two\n\n".into(),
+            );
+            response
+                .headers_mut()
+                .insert("x-internal", "secret".parse().unwrap());
+            response
+        }
         "/cache" => {
             let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
             let mut response = page(StatusCode::OK, "text/plain", format!("served {n}"));
@@ -392,22 +483,47 @@ impl Proxy {
         path: &str,
         headers: &[(&str, &str)],
     ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+        self.tcp_request(
+            client,
+            http2,
+            "GET",
+            "localhost",
+            path,
+            headers,
+            Bytes::new(),
+        )
+        .await
+    }
+
+    /// Any request over HTTP/1.1 or HTTP/2, from a client at `client`, for a
+    /// host of its own
+    #[expect(clippy::too_many_arguments)]
+    async fn tcp_request(
+        &self,
+        client: Ipv4Addr,
+        http2: bool,
+        method: &str,
+        authority: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Bytes,
+    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
         let stream = TokioIo::new(
             self.tls_stream_from(client, if http2 { b"h2" } else { b"http/1.1" })
                 .await,
         );
-        let mut builder = Request::builder().uri(if http2 {
-            format!("https://localhost{path}")
+        let mut builder = Request::builder().method(method).uri(if http2 {
+            format!("https://{authority}{path}")
         } else {
             path.to_string()
         });
         if !http2 {
-            builder = builder.header("host", "localhost");
+            builder = builder.header("host", authority);
         }
         for (k, v) in headers {
             builder = builder.header(*k, *v);
         }
-        let request = builder.body(Full::new(Bytes::new())).unwrap();
+        let request = builder.body(Full::new(body)).unwrap();
         let response = if http2 {
             let (mut send, conn) =
                 hyper::client::conn::http2::handshake(TokioExecutor::new(), stream)
@@ -434,6 +550,16 @@ impl Proxy {
         path: &str,
         headers: &[(&str, &str)],
     ) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+        self.h3_request("GET", path, headers).await
+    }
+
+    /// Any bodiless request over HTTP/3
+    async fn h3_request(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, http::HeaderMap, Vec<u8>) {
         let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
         endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
             quic_client_config(self.client_tls(b"h3")).unwrap(),
@@ -450,7 +576,9 @@ impl Proxy {
         tokio::spawn(async move {
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
-        let mut request = http::Request::builder().uri(format!("https://localhost{path}"));
+        let mut request = http::Request::builder()
+            .method(method)
+            .uri(format!("https://localhost{path}"));
         for (k, v) in headers {
             request = request.header(*k, *v);
         }
@@ -1819,4 +1947,408 @@ async fn every_tls_listener_the_configuration_chooses_serves() {
         assert_eq!(status, StatusCode::OK, "{variant} over HTTP/3");
     });
     futures::future::join_all(runs).await;
+}
+
+/// A WebSocket through the proxy over HTTP/1.1 (an upgrade, RFC 6455): the
+/// 101, then a frame echoed by the backend
+async fn websocket_over_http1(proxy: &Proxy, path: &str) -> (StatusCode, Vec<u8>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let stream = TokioIo::new(
+        proxy
+            .tls_stream_from(Ipv4Addr::LOCALHOST, b"http/1.1")
+            .await,
+    );
+    let (mut send, conn) = hyper::client::conn::http1::handshake(stream).await.unwrap();
+    tokio::spawn(conn.with_upgrades());
+    let request = Request::builder()
+        .uri(path)
+        .header("host", "localhost")
+        .header("upgrade", "websocket")
+        .header("connection", "upgrade")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = send.send_request(request).await.unwrap();
+    let status = response.status();
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        return (status, Vec::new());
+    }
+    assert_eq!(
+        response.headers()["sec-websocket-accept"],
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        "the client's own key answered"
+    );
+    let mut io = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+    io.write_all(&WS_HELLO).await.unwrap();
+    let mut echo = vec![0u8; WS_HELLO_ECHOED.len()];
+    tokio::time::timeout(Duration::from_secs(10), io.read_exact(&mut echo))
+        .await
+        .unwrap()
+        .unwrap_or_else(|e| panic!("{e}\n{}", proxy.log()));
+    (status, echo)
+}
+
+/// A masked text frame, "Hello" (RFC 6455 section 5.7)
+const WS_HELLO: [u8; 11] = [
+    0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58,
+];
+
+/// The same message from the server, unmasked (RFC 6455 section 5.7)
+const WS_HELLO_ECHOED: [u8; 7] = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routes_do_what_their_settings_say() {
+    let (mirror, mirrored) = backend().await;
+    let (backend, _) = backend().await;
+    let dead = free_port();
+    let proxy = Proxy::start_with(backend, |config, _| {
+        config
+            + &format!(
+                r#"
+[backends.dead]
+name = "dead"
+type = "http1"
+address = "127.0.0.1:{dead}"
+
+[backends.mirror]
+name = "mirror"
+type = "http1"
+address = "{mirror}"
+
+# A member that is down and one that is up: a request the first cannot take
+# goes on to the second
+[backend_pools.pool]
+name = "pool"
+algorithm = "round_robin"
+health_aware = false
+
+[[backend_pools.pool.servers]]
+address = "127.0.0.1:{dead}"
+
+[[backend_pools.pool.servers]]
+address = "{backend}"
+
+[[routes]]
+name = "pool"
+host = "localhost"
+path_prefix = "/r/pool/"
+backend = "pool"
+allow_http11 = true
+priority = 5
+
+[[routes]]
+name = "headers"
+host = "localhost"
+path_prefix = "/r/headers/"
+backend = "app"
+allow_http11 = true
+priority = 5
+add_headers = {{ "x-added" = "by-the-route" }}
+remove_headers = ["x-internal"]
+headers_override = {{ "x-frame-options" = "SAMEORIGIN" }}
+
+[[routes]]
+name = "down"
+host = "localhost"
+path_prefix = "/r/down/"
+backend = "dead"
+allow_http11 = true
+priority = 5
+
+[[routes]]
+name = "shadowed"
+host = "localhost"
+path_prefix = "/r/shadow/"
+backend = "app"
+allow_http11 = true
+priority = 5
+
+[routes.shadow]
+backend = "mirror"
+percent = 100
+
+[[routes]]
+name = "moved"
+host = "localhost"
+path_exact = "/moved"
+backend = "app"
+redirect = "/new-place"
+redirect_permanent = true
+allow_http11 = true
+priority = 5
+
+[[routes]]
+name = "slow"
+host = "localhost"
+path_prefix = "/r/slow/"
+backend = "app"
+timeout_override_ms = 300
+allow_http11 = true
+priority = 5
+
+[[routes]]
+name = "ws"
+host = "localhost"
+path_prefix = "/r/ws/"
+backend = "app"
+supports_websocket = true
+allow_http11 = true
+priority = 5
+
+[[routes]]
+name = "cors"
+host = "localhost"
+path_prefix = "/r/cors/"
+backend = "app"
+allow_http11 = true
+priority = 5
+
+[routes.cors]
+allow_origin = "https://app.test"
+allow_methods = ["GET", "POST"]
+allow_headers = ["x-custom"]
+allow_credentials = true
+max_age = 600
+"#
+            )
+    })
+    .await;
+
+    // A pool member that is down costs a request nothing
+    for i in 0..4 {
+        let (status, _, body) = proxy.tcp(i % 2 == 0, "/r/pool/", &[]).await;
+        assert_eq!(status, StatusCode::OK, "{i}\n{}", proxy.log());
+        assert_eq!(&body[..], b"<p>hello from the backend</p>");
+    }
+    assert_eq!(proxy.h3("/r/pool/", &[]).await.0, StatusCode::OK);
+
+    // A header added to the request, one removed from the response and one
+    // the route overrides, buffered, streamed and over HTTP/3
+    let (_, _, body) = proxy.tcp(true, "/r/headers/echo", &[]).await;
+    assert!(
+        String::from_utf8_lossy(&body).contains("x-added: by-the-route"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    for http2 in [false, true] {
+        let (status, headers, _) = proxy.tcp(http2, "/r/headers/internal", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("x-internal").is_none(), "removed");
+        assert_eq!(headers.get("x-frame-options").unwrap(), "SAMEORIGIN");
+        let (status, headers, body) = proxy.tcp(http2, "/r/headers/events", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("x-internal").is_none(), "removed from a stream");
+        assert!(String::from_utf8_lossy(&body).contains("data: two"));
+    }
+    let (status, headers, _) = proxy.h3("/r/headers/internal", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get("x-internal").is_none(), "removed over HTTP/3");
+
+    // A backend that is down is the proxy's 502, on every transport
+    for http2 in [false, true] {
+        assert_eq!(
+            proxy.tcp(http2, "/r/down/", &[]).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+    }
+    assert_eq!(proxy.h3("/r/down/", &[]).await.0, StatusCode::BAD_GATEWAY);
+
+    // A copy of the request goes to the shadow backend; the client's answer
+    // is the primary's
+    let (status, _, _) = proxy.tcp(true, "/r/shadow/cache?n=1", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while mirrored.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the shadow request arrived\n{}",
+            proxy.log()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A redirect, answered by the proxy itself
+    for http2 in [false, true] {
+        let (status, headers, _) = proxy.tcp(http2, "/moved", &[]).await;
+        assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(headers.get("location").unwrap(), "/new-place");
+    }
+    let (status, headers, _) = proxy.h3("/moved", &[]).await;
+    assert_eq!(status, StatusCode::PERMANENT_REDIRECT, "over HTTP/3");
+    assert_eq!(headers.get("location").unwrap(), "/new-place");
+
+    // The route's own timeout, shorter than the backend takes
+    let started = Instant::now();
+    assert_eq!(
+        proxy.tcp(true, "/r/slow/slow", &[]).await.0,
+        StatusCode::GATEWAY_TIMEOUT
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        proxy.h3("/r/slow/slow", &[]).await.0,
+        StatusCode::GATEWAY_TIMEOUT
+    );
+
+    // A WebSocket tunnelled to the backend, and refused where the route does
+    // not tunnel them
+    let (status, echo) = websocket_over_http1(&proxy, "/r/ws/").await;
+    assert_eq!(status, StatusCode::SWITCHING_PROTOCOLS, "{}", proxy.log());
+    assert_eq!(echo, WS_HELLO_ECHOED);
+    assert_ne!(
+        websocket_over_http1(&proxy, "/r/headers/").await.0,
+        StatusCode::SWITCHING_PROTOCOLS
+    );
+
+    // CORS: a preflight answered by the proxy, and the origin on the response
+    let preflight = [
+        ("origin", "https://app.test"),
+        ("access-control-request-method", "POST"),
+        ("access-control-request-headers", "x-custom"),
+    ];
+    let (status, headers, _) = proxy
+        .tcp_request(
+            Ipv4Addr::LOCALHOST,
+            true,
+            "OPTIONS",
+            "localhost",
+            "/r/cors/",
+            &preflight,
+            Bytes::new(),
+        )
+        .await;
+    assert!(status.is_success(), "{status}");
+    assert_eq!(
+        headers.get("access-control-allow-origin").unwrap(),
+        "https://app.test"
+    );
+    assert_eq!(
+        headers.get("access-control-allow-credentials").unwrap(),
+        "true"
+    );
+    assert_eq!(headers.get("access-control-max-age").unwrap(), "600");
+    let (status, headers, _) = proxy.h3_request("OPTIONS", "/r/cors/", &preflight).await;
+    assert!(status.is_success(), "{status} over HTTP/3");
+    assert_eq!(
+        headers.get("access-control-allow-origin").unwrap(),
+        "https://app.test"
+    );
+    let (_, headers, _) = proxy
+        .tcp(true, "/r/cors/", &[("origin", "https://app.test")])
+        .await;
+    assert_eq!(
+        headers.get("access-control-allow-origin").unwrap(),
+        "https://app.test"
+    );
+    let (_, headers, _) = proxy
+        .tcp(true, "/r/cors/", &[("origin", "https://elsewhere.test")])
+        .await;
+    assert_ne!(
+        headers
+            .get("access-control-allow-origin")
+            .map(|v| v.as_bytes()),
+        Some(&b"https://elsewhere.test"[..]),
+        "an origin not allowed is not echoed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tcp_only_host_runs_the_speed_test_itself() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start_with(backend, |config, _| {
+        config.replacen(
+            "[server]\n",
+            "[server]\ntcp_only_hosts = [\"tcp.localhost\"]\n",
+            1,
+        )
+    })
+    .await;
+    let ask = |method: &'static str,
+               path: String,
+               headers: Vec<(&'static str, &'static str)>,
+               body: Bytes| {
+        let proxy = &proxy;
+        async move {
+            proxy
+                .tcp_request(
+                    Ipv4Addr::LOCALHOST,
+                    true,
+                    method,
+                    "tcp.localhost",
+                    &path,
+                    &headers,
+                    body,
+                )
+                .await
+        }
+    };
+    let origin = vec![("origin", "https://localhost")];
+    let (status, headers, _) = ask(
+        "GET",
+        "/speedtest/tcp-ping".into(),
+        origin.clone(),
+        Bytes::new(),
+    )
+    .await;
+    assert!(status.is_success(), "{status}\n{}", proxy.log());
+    assert_eq!(
+        headers.get("alt-svc").unwrap(),
+        "clear",
+        "a TCP-only host offers no HTTP/3, and clears an upgrade a browser holds"
+    );
+    let (status, _, _) = ask(
+        "OPTIONS",
+        "/speedtest/tcp-ping".into(),
+        vec![
+            ("origin", "https://localhost"),
+            ("access-control-request-method", "GET"),
+        ],
+        Bytes::new(),
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    let (status, _, body) = ask(
+        "GET",
+        "/speedtest/tcp-download.php?size=300000".into(),
+        origin.clone(),
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.len(), 300_000);
+
+    let test = "fedcba9876543210fedcba9876543210";
+    let (status, _, _) = ask(
+        "OPTIONS",
+        format!("/speedtest/tcp-upload-stream?test={test}"),
+        vec![
+            ("origin", "https://localhost"),
+            ("access-control-request-method", "POST"),
+        ],
+        Bytes::new(),
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    let (status, _, body) = ask(
+        "POST",
+        format!("/speedtest/tcp-upload-stream?test={test}"),
+        origin.clone(),
+        Bytes::from(vec![0x5a_u8; 200_000]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = ask(
+        "GET",
+        format!("/speedtest/tcp-upload-meter?test={test}"),
+        origin,
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let meter: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(meter["bytes"].as_u64().unwrap() >= 200_000, "{meter}");
 }

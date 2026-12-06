@@ -1140,7 +1140,7 @@ Route configuration for request matching and forwarding.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `add_headers` | map[string, string] | `{}` | Headers to add to backend request |
-| `remove_headers` | array[string] | `[]` | Headers to strip before sending to backend |
+| `remove_headers` | array[string] | `[]` | Backend response headers not forwarded to the client, on every transport, a cached or streamed response included (the response, not the backend request) |
 | `headers_override` | map[string, string] | `{}` | Override global security headers for this route |
 | `forward_client_identity` | bool | `false` | Forward client identity header |
 | `client_identity_header` | string? | `null` | Client identity header name |
@@ -1158,8 +1158,8 @@ Route configuration for request matching and forwarding.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `redirect` | string? | `null` | Redirect URL (for SEO redirects) |
-| `redirect_permanent` | bool | `false` | Use 301 (permanent) vs 302 (temporary) |
+| `redirect` | string? | `null` | Where the route redirects (for SEO redirects): a path on this host, starting with `/`; an absolute URL is refused at load, so a route cannot become an open redirect |
+| `redirect_permanent` | bool | `false` | 308 Permanent Redirect when true, 307 Temporary Redirect otherwise, on every transport; both keep the request's method and body |
 
 ### Special Modes
 
