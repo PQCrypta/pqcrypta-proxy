@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# Der deutsche Text der Prüfungsseite, die Übersetzung der Vorlage en.toml.
+# Ein Betreiber übernimmt die Schlüssel dieser Datei in die Konfiguration des
+# Proxys unter [security.challenge.translations.de]; ein weggelassener
+# Schlüssel ist der englische Text.
+
+dir = "ltr"
+title = "Ihr Browser wird geprüft"
+explanation = "Der Datenverkehr aus Ihrem Netzwerk wirkte automatisiert, deshalb bittet diese Seite Ihren Browser um etwa eine Sekunde Arbeit, bevor es weitergeht. Es wird nichts installiert oder gespeichert."
+working = "In Arbeit…"
+progress = "In Arbeit… {percent}%"
+done = "Fertig in {seconds} s. Weiter…"
+no_script = "Diese Prüfung benötigt JavaScript. Aktivieren Sie JavaScript und laden Sie die Seite neu."
+could_not_start = "Die Prüfung konnte nicht gestartet werden. Laden Sie die Seite neu, um es erneut zu versuchen."
+did_not_finish = "Die Prüfung wurde nicht abgeschlossen. Laden Sie die Seite neu, um es erneut zu versuchen."
+could_not_run = "Die Prüfung konnte in diesem Browser nicht ausgeführt werden. Laden Sie die Seite neu, um es erneut zu versuchen."
