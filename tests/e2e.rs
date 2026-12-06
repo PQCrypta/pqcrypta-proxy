@@ -2510,26 +2510,27 @@ async fn the_admin_api_runs_a_pool_and_its_canary() {
         "{}",
         String::from_utf8_lossy(&canaries)
     );
-    let (status, body) = post_json(format!("/canary/weight/{id}"), r#"{"percent": 20}"#).await;
+    let (status, body) = post_json(
+        format!("/canary/weight/{id}"),
+        r#"{"pool": "pool", "percent": 20}"#,
+    )
+    .await;
     assert!(status.is_success(), "{status} {body}");
-    let (status, body) = post_json(format!("/canary/weight/{id}"), r#"{"percent": 101}"#).await;
+    let (status, body) = post_json(
+        format!("/canary/weight/{id}"),
+        r#"{"pool": "pool", "percent": 101}"#,
+    )
+    .await;
     assert!(
         status.is_client_error(),
         "a share past 100: {status} {body}"
     );
     for step in ["suspend", "resume"] {
-        let (status, body) = proxy.admin_post(&format!("/canary/{step}/{id}")).await;
-        assert!(
-            status.is_success(),
-            "{step}: {status} {}",
-            String::from_utf8_lossy(&body)
-        );
+        let (status, body) = post_json(format!("/canary/{step}/{id}"), r#"{"pool": "pool"}"#).await;
+        assert!(status.is_success(), "{step}: {status} {body}");
     }
-    assert!(proxy
-        .admin_post("/canary/suspend/no-such")
-        .await
-        .0
-        .is_client_error());
+    let (status, _) = post_json("/canary/suspend/no-such".to_string(), r#"{"pool": "pool"}"#).await;
+    assert!(status.is_client_error());
     let (status, body) = proxy
         .admin_post(&format!("/pools/pool/servers/{id}/promote"))
         .await;
