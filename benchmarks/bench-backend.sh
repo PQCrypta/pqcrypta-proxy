@@ -14,6 +14,7 @@
 # A backend that is not clear turns every cell it binds into a measurement of
 # nginx rather than of a proxy.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 

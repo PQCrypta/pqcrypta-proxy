@@ -15,7 +15,7 @@
 # passes plus a backend ceiling is most of a working day. That is the price of a
 # table whose third digit means something.
 set -uo pipefail
-cd /root/bench
+cd /root/bench || exit 1
 OUT=/root/bench/out
 STAMP=$(date +%Y%m%d_%H%M%S)
 RES="$OUT/res-60s-$STAMP"

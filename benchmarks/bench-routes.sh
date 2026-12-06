@@ -12,6 +12,7 @@
 # source and allocated a lowercased copy of the path per route. After, each is
 # compiled once and the comparisons allocate nothing.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 LOCK=/run/lock/pqc-bench.lock

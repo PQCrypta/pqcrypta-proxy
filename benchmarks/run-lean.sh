@@ -31,6 +31,7 @@
 # REPS=4), so each arm spends one rep in each slot -- trap 11, the slot effect,
 # measured 3.7% on a null test, cancels instead of landing on one arm.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 

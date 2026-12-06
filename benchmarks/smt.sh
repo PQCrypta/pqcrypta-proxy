@@ -17,10 +17,10 @@
 # Generator moves to 8-11 in both arms so the comparison is fair.
 set -uo pipefail
 while fuser /run/lock/pqc-bench.lock >/dev/null 2>&1; do sleep 30; done
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib
-OUT=/root/bench/out/variance
 GEN=8-11
 
 run_arm() {  # $1=cpus $2=label

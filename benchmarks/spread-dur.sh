@@ -11,6 +11,7 @@
 # noise. If a longer warm-up and a longer measurement collapse the coefficient of
 # variation, the rig was simply measuring the transient.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib
@@ -22,7 +23,7 @@ arm() {  # $1=duration $2=warmup
   bench_stop_proxies
   bench_spawn_proxy /root/bench/pqcrypta-proxy /root/bench/conf/pqc-bench.toml
   local vals=()
-  for i in $(seq "$N"); do
+  for _ in $(seq "$N"); do
     vals+=("$(taskset -c "$BENCH_GEN_CPUS" timeout $(( $1 + $2 + 40 )) "$H2LOAD" --h1 \
       -c 10 -m 1 -t 6 --duration="$1" --warm-up-time="$2" \
       "https://bench.local:18444/$BODY" 2>/dev/null | awk '/^finished in/ {print $4}')")

@@ -15,6 +15,7 @@
 #   restart : stop and start the proxy before each measurement (what A/B does now)
 #   persist : one instance, N measurements back to back (what run-bench.sh does)
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib

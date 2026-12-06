@@ -106,11 +106,12 @@ for node in "$@"; do
         bash -c "$STEP" step "$staged" "$CONFIG" "$RUN_AS" "$VERSION" "$STAMP" "${OPENSSL_CHANGE:-}"
     else
         scp -q "$BIN" "$node:$staged"
-        # The step on the node's shell's standard input, its arguments quoted
-        # for that shell
+        # The step on the node's shell's standard input, its arguments set
+        # first, quoted for that shell: the command line ssh sends is only
+        # `bash -s`, with nothing of this side's in it
         args=$(printf '%q ' "$staged" "$CONFIG" "$RUN_AS" "$VERSION" "$STAMP" "${OPENSSL_CHANGE:-}")
-        remote="bash -s -- $args"
-        ssh "$node" "$remote" <<<"$STEP"
+        ssh "$node" 'bash -s' <<<"set -- $args
+$STEP"
     fi
 done
 

@@ -207,8 +207,11 @@ bench_assert_pinning() {  # $1=pid $2=expected cpu list, e.g. 4-5
     echo "pinning ok: pid $pid within $want"
 }
 
+# The guards every benchmark starts with: enough file descriptors, the one
+# lock (BENCH_LOCK, /run/lock/pqc-bench.lock unless set), and the proxies
+# stopped however the run ends
 bench_guard_init() {
     bench_require_fds
-    bench_take_lock "${1:-/run/lock/pqc-bench.lock}"
+    bench_take_lock "${BENCH_LOCK:-/run/lock/pqc-bench.lock}"
     trap 'bench_stop_proxies' EXIT INT TERM
 }

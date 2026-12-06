@@ -12,13 +12,13 @@ set -uo pipefail
 
 # Shared guards — see benchlib.sh. Each exists because its absence produced a
 # confident wrong number that was believed for a while.
-# shellcheck source=/root/bench/benchlib.sh
+# shellcheck source=benchlib.sh
 . /root/bench/benchlib.sh
 # Orchestrator only: bench-routes.sh takes the lock per invocation, so taking
 # it here as well would deadlock every child. Just raise the fd limit.
 bench_require_fds
 A=$1; B=$2; N=${3:-6}
-for i in $(seq "$N"); do
+for _ in $(seq "$N"); do
   BIN="$A" ./bench-routes.sh 2>/dev/null | tail -3 | awk -v t="A" "{print t, \$3}"
   BIN="$B" ./bench-routes.sh 2>/dev/null | tail -3 | awk -v t="B" "{print t, \$3}"
 done

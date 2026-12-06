@@ -21,6 +21,7 @@
 #
 # Order rotates each round so no arm is permanently in the slow slot.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib

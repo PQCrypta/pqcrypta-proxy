@@ -138,7 +138,7 @@ as_owner() {
 }
 # put MODE SOURCE TARGET: the file at TARGET, made with MODE, from SOURCE
 put() {
-    as_owner sh -c 'umask 077 && cat > "$2.new" && chmod "$1" "$2.new" && mv -f "$2.new" "$2"' \
+    as_owner sh -c $'umask 077 && cat > "$2.new" && chmod "$1" "$2.new" && mv -f "$2.new" "$2"' \
         sh "$1" "$3" <"$2"
 }
 # The key before the certificate: the resolver loads a domain by its .crt.

@@ -528,6 +528,40 @@ jobs:
           exit $status
 
   # =============================================================================
+  # Shell
+  # =============================================================================
+  # Every shell script against ShellCheck, the release pinned here and checked
+  # against its published digest, following what each one sources
+  # (.shellcheckrc). The pentest configuration template, config.demo.sh, is
+  # only ever sourced, so it is read through the scripts that source it, where
+  # its settings are used.
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    env:
+      SHELLCHECK_VERSION: v0.12.0
+      SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ShellCheck, the pinned release
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/shellcheck.tar.xz" \
+            "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
+          echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >> "$GITHUB_PATH"
+      - name: Every script
+        run: |
+          shellcheck --version
+          git ls-files -z | while IFS= read -r -d '' f; do
+            case "$f" in vendor/*|pentests/config.demo.sh) continue ;; esac
+            case "$f" in *.sh) echo "$f"; continue ;; esac
+            head -1 "$f" | grep -qE '^#!(/bin/(ba)?sh|/usr/bin/env (ba)?sh)' && echo "$f"
+          done | xargs -r shellcheck
+
+  # =============================================================================
   # Workflow security
   # =============================================================================
   # zizmor reads every workflow, action and the Dependabot configuration for

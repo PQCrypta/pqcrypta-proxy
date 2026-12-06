@@ -21,6 +21,7 @@
 # read off a connection with openssl s_client before each group is measured,
 # and the run refuses to continue if it is not the group asked for.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib

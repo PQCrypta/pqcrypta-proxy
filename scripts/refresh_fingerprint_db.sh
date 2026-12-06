@@ -126,8 +126,7 @@ update_geoip() {
     fi
 
     mkdir -p "${GEOIP_STAGE}"
-    GEOIP_OUT=$(geoipupdate -f "${GEOIP_CONF}" -d "${GEOIP_STAGE}" 2>&1)
-    if [ "$?" -ne 0 ]; then
+    if ! GEOIP_OUT=$(geoipupdate -f "${GEOIP_CONF}" -d "${GEOIP_STAGE}" 2>&1); then
         log "ERROR: geoipupdate failed (${GEOIP_OUT}) — existing GeoIP masters preserved"
         return
     fi
@@ -270,10 +269,8 @@ TMP_CSV=$(mktemp /tmp/ja3_refresh_XXXXXX.csv)
 # load it half written
 TMP_JSON=$(mktemp "${DEST_DIR}/.ja3_refresh_XXXXXX.json")
 
-cleanup() {
-    rm -f "${TMP_CSV}" "${TMP_JSON}"
-}
-trap cleanup EXIT
+# Both removed however the run ends
+trap 'rm -f "${TMP_CSV}" "${TMP_JSON}"' EXIT
 
 # Download
 curl -fsSL --max-time 30 "${SOURCE_URL}" -o "${TMP_CSV}" 2>&1

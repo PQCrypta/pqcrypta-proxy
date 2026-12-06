@@ -21,6 +21,7 @@
 # published features figure compared a six-thread run against a one-thread run,
 # which is a comparison of two generators.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 

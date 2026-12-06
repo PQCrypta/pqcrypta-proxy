@@ -14,6 +14,7 @@
 # Throughput will drop with one worker. That is not the point — the point is the
 # coefficient of variation.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib
@@ -30,11 +31,11 @@ measure() {
 
 arm() {  # $1=workers $2=cpus
   sed -e "s/^worker_threads = .*/worker_threads = $1/" /root/bench/conf/pqc-bench.toml \
-      > /root/bench/conf/pqc-w$1.toml
+      > "/root/bench/conf/pqc-w$1.toml"
   bench_stop_proxies
-  BENCH_PROXY_CPUS="$2" bench_spawn_proxy /root/bench/pqcrypta-proxy /root/bench/conf/pqc-w$1.toml
+  BENCH_PROXY_CPUS="$2" bench_spawn_proxy /root/bench/pqcrypta-proxy "/root/bench/conf/pqc-w$1.toml"
   local vals=()
-  for i in $(seq "$N"); do vals+=("$(measure)"); done
+  for _ in $(seq "$N"); do vals+=("$(measure)"); done
   bench_stop_proxies
   python3 -c "
 import sys, statistics

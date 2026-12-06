@@ -128,8 +128,8 @@ that touch the code it reaches, and for an hour each day.
 
 The style guides are the [Rust Style Guide](https://doc.rust-lang.org/style-guide/)
 as rustfmt applies it, the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/),
-and Clippy's lints; for GitHub Actions workflows, zizmor's. CI enforces
-each of them.
+and Clippy's lints; for shell, [ShellCheck](https://www.shellcheck.net/)'s;
+for GitHub Actions workflows, zizmor's. CI enforces each of them.
 
 - rustfmt, and clippy with `all`, `pedantic` and `nursery` at warning level,
   every warning an error in CI ([`Cargo.toml`](Cargo.toml) `[lints]`,

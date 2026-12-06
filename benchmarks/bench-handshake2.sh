@@ -20,7 +20,7 @@ set -uo pipefail
 
 # Shared guards — see benchlib.sh. Each exists because its absence produced a
 # confident wrong number that was believed for a while.
-# shellcheck source=/root/bench/benchlib.sh
+# shellcheck source=benchlib.sh
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib

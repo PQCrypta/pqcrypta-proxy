@@ -6,6 +6,7 @@
 
 # The HTTP/1.1 64 KB request-time tail on both proxies: h2load min/max/mean/sd.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib

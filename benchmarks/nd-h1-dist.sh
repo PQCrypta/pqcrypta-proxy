@@ -7,6 +7,7 @@
 # Where the HTTP/1.1 Nagle stall comes from: the per-request time distribution
 # (min, max, mean, sd) with tcp_nodelay off, which the nd-ab CSV reduces to a mean.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib

@@ -9,6 +9,7 @@
 # like-for-like arm, at 10 s / 2 s and at 60 s / 15 s. A short window that
 # flatters one proxy more than the other is a comparison of warm-up behaviour.
 set -uo pipefail
+# shellcheck source=benchlib.sh  # the file this loads, as committed
 . /root/bench/benchlib.sh
 bench_guard_init
 export LD_LIBRARY_PATH=/opt/h3bench/lib
