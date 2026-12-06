@@ -4,9 +4,10 @@
 
 [![CI](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/ci.yml)
 [![Dependencies](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/cargo-deny.yml/badge.svg)](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/cargo-deny.yml)
-[![OSSF Scorecard](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/ossf-scorecard.yml/badge.svg)](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/ossf-scorecard.yml)
+[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/PQCrypta/pqcrypta-proxy/badge)](https://scorecard.dev/viewer/?uri=github.com/PQCrypta/pqcrypta-proxy)
 [![CodeQL](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/codeql.yml/badge.svg)](https://github.com/PQCrypta/pqcrypta-proxy/actions/workflows/codeql.yml)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16902/badge)](https://www.bestpractices.dev/projects/16902)
+[![OpenSSF Baseline](https://www.bestpractices.dev/projects/16902/baseline)](https://www.bestpractices.dev/projects/16902)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](#license)
 
 ## Highlights
