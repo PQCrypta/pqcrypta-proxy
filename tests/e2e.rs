@@ -238,11 +238,34 @@ fn answer(req: &Request<hyper::body::Incoming>, hits: &AtomicUsize) -> Response<
 static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// The ports test proxies are given: below the kernel's ephemeral range
+/// (`ip_local_port_range`), from which it picks a port for every socket bound
+/// to port 0. A port found free there could be taken by any such socket, a
+/// test's own backend or client among them, before the proxy bound it; below
+/// the range, only a socket that names the port can take it.
+fn test_ports() -> std::ops::Range<u16> {
+    static RANGE: std::sync::OnceLock<std::ops::Range<u16>> = std::sync::OnceLock::new();
+    RANGE
+        .get_or_init(|| {
+            let ephemeral_low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+                .ok()
+                .and_then(|r| r.split_whitespace().next()?.parse::<u16>().ok())
+                .unwrap_or(32768);
+            10_000..ephemeral_low.max(10_001)
+        })
+        .clone()
+}
+
+/// A port no test proxy has, chosen at random below the ephemeral range,
+/// that TCP and UDP can both bind now
 fn free_port() -> u16 {
+    let ports = test_ports();
+    let span = u64::from(ports.end - ports.start);
     loop {
-        let tcp = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+        let offset = u16::try_from(pqcrypta_proxy::secure_random::up_to(span - 1)).unwrap();
+        let port = ports.start + offset;
+        if StdTcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+            && UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
             && HANDED_OUT.lock().unwrap().insert(port)
         {
             return port;
@@ -1714,12 +1737,10 @@ fn claim(ports: std::ops::Range<u16>) -> bool {
 
 /// `len` consecutive UDP ports free on loopback, the first of them returned
 fn free_udp_range(len: u16) -> u16 {
+    let ports = test_ports();
+    let span = u64::from(ports.end - ports.start - len);
     loop {
-        let base = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let base = ports.start + u16::try_from(pqcrypta_proxy::secure_random::up_to(span)).unwrap();
         let Some(end) = base.checked_add(len) else {
             continue;
         };
