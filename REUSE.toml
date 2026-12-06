@@ -1,0 +1,65 @@
+# The licence and copyright of every file in the repository, machine-readable
+# (REUSE 3.3, https://reuse.software/spec-3.3/). The proxy's own files are
+# MIT OR Apache-2.0; each fork under vendor/ keeps its upstream's licence,
+# with the upstream's copyright and ours for the changes the fork carries.
+# The licence texts are in LICENSES/; LICENSE-APACHE and LICENSE-MIT stay at
+# the top, where Cargo and GitHub look. CI's `reuse lint` holds every file to
+# an entry here, so a file added under a new path or a new licence is named
+# before it merges.
+#
+# When more than one entry matches a file, the last one applies.
+version = 1
+
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2025-2026 PQCrypta <contact@pqcrypta.com>"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = ["vendor/h3/**", "vendor/h3-noq/**"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2020 h3 authors", "2025-2026 PQCrypta <contact@pqcrypta.com>"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "vendor/hyper/**"
+precedence = "override"
+SPDX-FileCopyrightText = ["2014-2026 Sean McArthur", "2025-2026 PQCrypta <contact@pqcrypta.com>"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "vendor/n0-qlog/**"
+precedence = "override"
+SPDX-FileCopyrightText = ["2018-2019 Cloudflare, Inc.", "2025-2026 PQCrypta <contact@pqcrypta.com>"]
+SPDX-License-Identifier = "BSD-2-Clause"
+
+[[annotations]]
+path = "vendor/noq/**"
+precedence = "override"
+SPDX-FileCopyrightText = ["2018-2025 The quinn Developers", "2025 N0, Inc.", "2025-2026 PQCrypta <contact@pqcrypta.com>"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "vendor/rustls-fixed/**"
+precedence = "override"
+SPDX-FileCopyrightText = ["2016 Joseph Birr-Pixton <jpixton@gmail.com>", "2025-2026 PQCrypta <contact@pqcrypta.com>"]
+SPDX-License-Identifier = "Apache-2.0 OR ISC OR MIT"
+
+[[annotations]]
+path = ["vendor/wtransport/**", "vendor/wtransport-proto/**"]
+precedence = "override"
+SPDX-FileCopyrightText = ["Biagio Festa", "2025-2026 PQCrypta <contact@pqcrypta.com>"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "vendor/zentinel-modsec/**"
+precedence = "override"
+SPDX-FileCopyrightText = ["Zentinel Contributors", "2025-2026 PQCrypta <contact@pqcrypta.com>"]
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "vendor/pqcrypta-hpke-pq/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2025-2026 PQCrypta <contact@pqcrypta.com>"
+SPDX-License-Identifier = "MIT"

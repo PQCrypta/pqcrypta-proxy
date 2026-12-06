@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use subtle::ConstantTimeEq;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json};
@@ -194,16 +195,9 @@ impl AdminServer {
                 None
             }
             None => {
-                // P3-fix: use OsRng (cryptographically secure) instead of thread_rng
-                // (designed for simulation, not secret generation).
-                use rand::RngExt;
-                // The operating system's generator; rand's UnwrapErr makes its
-                // (fallible) source the infallible one sample_iter draws from
-                let token: String = rand::rand_core::UnwrapErr(rand::rngs::SysRng)
-                    .sample_iter(&rand::distr::Alphanumeric)
-                    .take(48)
-                    .map(char::from)
-                    .collect();
+                // 48 letters and digits, each drawn evenly from the 62
+                // (285 bits), from AWS-LC's generator
+                let token = crate::secure_random::alphanumeric(48);
                 // SEC-06: the token goes to a file only its owner reads, never
                 // to a log or a console: a service's stderr is its journal.
                 let path = &self.config.generated_token_path;
@@ -326,6 +320,10 @@ impl AdminServer {
             .route("/canary/resume/{server_id}", post(canary_resume_handler))
             .route("/canary/weight/{server_id}", post(canary_weight_handler))
             .route("/pools", get(pools_handler))
+            .route(
+                "/pools/{pool}/servers/{server_id}/canary",
+                post(pool_canary_handler),
+            )
             .route(
                 "/pools/{pool}/servers/{server_id}/{action}",
                 post(pool_server_handler),
@@ -1668,7 +1666,6 @@ struct CanaryPoolRequest {
     pool: String,
 }
 
-/// POST /canary/suspend/:server_id — suspend a canary server
 /// `GET /pools`: every load-balancer pool, its algorithm, queue and members.
 async fn pools_handler(State(state): State<Arc<AdminState>>) -> impl IntoResponse {
     match state.load_balancer {
@@ -1685,18 +1682,83 @@ async fn pools_handler(State(state): State<Arc<AdminState>>) -> impl IntoRespons
     }
 }
 
+/// `POST /pools/{pool}/servers/{server_id}/canary`: the member becomes the
+/// pool's canary, taking `{"weight": n}` percent of new sessions, or, with no
+/// body, stepping through the pool's ramp (`canary.ramp_percent`). Its own
+/// route, matched ahead of the other actions', because it is the one action
+/// with a body: read by the JSON extractor, which takes it only as
+/// `application/json` and refuses a field [`CanaryStartRequest`] does not
+/// name. A request without a body sends no Content-Type, as the admin
+/// client's `--admin POST <path>` without `--admin-body` does.
+async fn pool_canary_handler(
+    State(state): State<Arc<AdminState>>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    Path((pool, server_id)): Path<(String, String)>,
+    request: Result<Option<Json<CanaryStartRequest>>, JsonRejection>,
+) -> impl IntoResponse {
+    let weight = match canary_weight(request) {
+        Ok(weight) => weight,
+        Err((status, error)) => {
+            return (status, Json(serde_json::json!({ "error": error }))).into_response();
+        }
+    };
+    let Some(ref lb) = state.load_balancer else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "load balancer not available"})),
+        )
+            .into_response();
+    };
+    let started = lb.start_canary(&pool, &server_id, weight);
+    if let Some(ref logger) = state.audit_logger {
+        logger.log(AuditEvent::AdminAction {
+            ip: remote_addr.ip().to_string(),
+            action: "pool-server-canary".into(),
+            success: started.is_ok(),
+            detail: Some(format!("{pool}/{server_id}")),
+        });
+    }
+    match started {
+        Ok(percent) => Json(serde_json::json!({
+            "success": true, "pool": pool, "server": server_id, "action": "canary",
+            "weight_percent": percent, "ramp": weight.is_none(),
+        }))
+        .into_response(),
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": error})),
+        )
+            .into_response(),
+    }
+}
+
+/// The share a canary request asks for: `Some(n)` from `{"weight": n}`, and
+/// `None`, the pool's ramp, from a request without a body. A body that is not
+/// `application/json`, is not JSON, or names a field the request does not
+/// have is refused with the extractor's status and reason.
+fn canary_weight(
+    request: Result<Option<Json<CanaryStartRequest>>, JsonRejection>,
+) -> Result<Option<u8>, (StatusCode, String)> {
+    match request {
+        Ok(request) => Ok(request.and_then(|Json(r)| r.weight)),
+        Err(rejection) => Err((
+            rejection.status(),
+            format!("body: {}", rejection.body_text()),
+        )),
+    }
+}
+
 /// `POST /pools/{pool}/servers/{server_id}/{action}`: `drain` (no new
 /// sessions; the ones it has kept for `connection_draining.timeout_secs`),
 /// `undrain`, `unhealthy` (out of rotation until marked healthy or its health
 /// check finds it), `healthy` (back in, breaker closed, in slow start where
-/// the pool has it), `canary` (the pool's canary: `{"weight": n}` for a fixed
-/// share, no body for the pool's ramp, `canary.ramp_percent`), `promote` (a
-/// canary becomes a stable member and the members it replaces drain).
+/// the pool has it), `promote` (a canary becomes a stable member and the
+/// members it replaces drain). `canary` has a route of its own,
+/// [`pool_canary_handler`]. None of these reads a body.
 async fn pool_server_handler(
     State(state): State<Arc<AdminState>>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     Path((pool, server_id, action)): Path<(String, String, String)>,
-    body: axum::body::Bytes,
 ) -> impl IntoResponse {
     let Some(ref lb) = state.load_balancer else {
         return (
@@ -1711,43 +1773,6 @@ async fn pool_server_handler(
         "healthy" => lb.mark_healthy(&pool, &server_id),
         "unhealthy" => lb.mark_unhealthy(&pool, &server_id),
         "promote" => lb.promote(&pool, &server_id),
-        "canary" => {
-            let weight = if body.is_empty() {
-                None
-            } else {
-                match serde_json::from_slice::<CanaryStartRequest>(&body) {
-                    Ok(request) => request.weight,
-                    Err(e) => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(serde_json::json!({"error": format!("body: {e}")})),
-                        )
-                            .into_response();
-                    }
-                }
-            };
-            let started = lb.start_canary(&pool, &server_id, weight);
-            if let Some(ref logger) = state.audit_logger {
-                logger.log(AuditEvent::AdminAction {
-                    ip: remote_addr.ip().to_string(),
-                    action: "pool-server-canary".into(),
-                    success: started.is_ok(),
-                    detail: Some(format!("{pool}/{server_id}")),
-                });
-            }
-            return match started {
-                Ok(percent) => Json(serde_json::json!({
-                    "success": true, "pool": pool, "server": server_id, "action": action,
-                    "weight_percent": percent, "ramp": weight.is_none(),
-                }))
-                .into_response(),
-                Err(error) => (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({"error": error})),
-                )
-                    .into_response(),
-            };
-        }
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -2659,9 +2684,9 @@ mod auth_tests {
     #[tokio::test]
     async fn the_metrics_token_reads_the_metrics_unsigned_and_nothing_else() {
         // This run's own key and token, never values written into the tests
-        let metrics_token = hex::encode(rand::random::<[u8; 24]>());
+        let metrics_token = crate::secure_random::hex::<24>();
         let mut state = Arc::try_unwrap(state()).ok().expect("one owner");
-        state.hmac_secret = Some(hex::encode(rand::random::<[u8; 32]>()));
+        state.hmac_secret = Some(crate::secure_random::hex::<32>());
         state.metrics_token = Some(metrics_token.clone());
         let auth = Arc::new(state);
 
@@ -2718,5 +2743,104 @@ mod auth_tests {
         }
         assert_eq!(call(&auth, "wrong").await, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(call(&auth, TOKEN).await, StatusCode::OK);
+    }
+}
+
+/// `POST /pools/{pool}/servers/{id}/canary` is the one pool action with a
+/// body, and the only one that reads it
+#[cfg(test)]
+mod pool_canary_tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    /// The two routes as the admin router has them, each answering with the
+    /// handler it reached
+    fn router() -> Router {
+        Router::new()
+            .route(
+                "/pools/{pool}/servers/{server_id}/canary",
+                post(
+                    |request: Result<Option<Json<CanaryStartRequest>>, JsonRejection>| async move {
+                        match canary_weight(request) {
+                            Ok(weight) => (StatusCode::OK, format!("canary {weight:?}")),
+                            Err((status, error)) => (status, error),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/pools/{pool}/servers/{server_id}/{action}",
+                post(
+                    |Path((_, _, action)): Path<(String, String, String)>| async move {
+                        (StatusCode::OK, format!("action {action}"))
+                    },
+                ),
+            )
+    }
+
+    async fn call(
+        path: &str,
+        content_type: Option<&str>,
+        body: &'static str,
+    ) -> (StatusCode, String) {
+        let mut request = axum::http::Request::builder().method("POST").uri(path);
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        let response = router()
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        (status, String::from_utf8(text.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn canary_reaches_its_own_handler_and_the_other_actions_theirs() {
+        assert_eq!(
+            call("/pools/api/servers/a/canary", None, "").await,
+            (StatusCode::OK, "canary None".into())
+        );
+        assert_eq!(
+            call("/pools/api/servers/a/drain", None, "").await,
+            (StatusCode::OK, "action drain".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_weight_is_json_and_no_body_is_the_ramp() {
+        let json = Some("application/json");
+        assert_eq!(
+            call("/pools/api/servers/a/canary", json, r#"{"weight": 25}"#).await,
+            (StatusCode::OK, "canary Some(25)".into())
+        );
+        assert_eq!(
+            call("/pools/api/servers/a/canary", json, "{}").await,
+            (StatusCode::OK, "canary None".into())
+        );
+        // Not JSON, a field the request does not have, a share past a u8, and
+        // a body that does not say it is JSON: each refused, none a ramp
+        for (content_type, body, status) in [
+            (json, "{", StatusCode::BAD_REQUEST),
+            (
+                json,
+                r#"{"weight": 25, "ramp": false}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (json, r#"{"weight": 300}"#, StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                Some("text/plain"),
+                r#"{"weight": 25}"#,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+        ] {
+            let (got, text) = call("/pools/api/servers/a/canary", content_type, body).await;
+            assert_eq!(got, status, "{body}: {text}");
+            assert!(text.starts_with("body: "), "{text}");
+        }
     }
 }

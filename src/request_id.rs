@@ -28,10 +28,9 @@ pub fn resolve(request_headers: &HeaderMap, name: &HeaderName) -> HeaderValue {
             return v.clone();
         }
     }
-    let mut id = [0u8; 16];
-    rand::fill(&mut id);
     // Hex is always a valid header value.
-    HeaderValue::from_str(&hex::encode(id)).unwrap_or_else(|_| HeaderValue::from_static("0"))
+    HeaderValue::from_str(&crate::secure_random::hex::<16>())
+        .unwrap_or_else(|_| HeaderValue::from_static("0"))
 }
 
 #[cfg(test)]

@@ -304,7 +304,7 @@ impl DnsUpdater {
         ttl: u32,
         rdata: &[u8],
     ) -> anyhow::Result<()> {
-        let id: u16 = rand::random();
+        let id = crate::secure_random::u16();
         let message = update_message(id, zone, owner, class, ttl, rdata)?;
         let (signed, mac) = sign(&message, &self.key, unix_now())?;
         let response = exchange(self.server, &signed).await?;
@@ -421,7 +421,7 @@ fn unix_now() -> u64 {
 /// A standard query, recursion not asked for
 fn query(name: &str, rtype: u16) -> anyhow::Result<Vec<u8>> {
     let mut msg = Vec::with_capacity(HEADER_LEN + name.len() + 6);
-    msg.extend_from_slice(&rand::random::<u16>().to_be_bytes());
+    msg.extend_from_slice(&crate::secure_random::bytes::<2>());
     msg.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     msg.extend(encode_name(name).ok_or_else(|| anyhow::anyhow!("{name} is not a domain name"))?);
     msg.extend_from_slice(&rtype.to_be_bytes());

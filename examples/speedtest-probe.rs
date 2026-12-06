@@ -170,11 +170,13 @@ async fn download(conn: &Connection, streams: usize, secs: u64) -> (u64, f64) {
 /// runs ahead of the network by at most the send buffers, and is all a node
 /// without the meter can be judged by).
 async fn upload(conn: &Connection, streams: usize, secs: u64) -> Result<(Value, u64), Error> {
-    let test = format!("{:032x}", rand::random::<u128>());
+    let test = pqcrypta_proxy::secure_random::hex::<16>();
     let written = Arc::new(AtomicU64::new(0));
     let deadline = Instant::now() + Duration::from_secs(secs);
     // Random bytes: nothing on the path can compress them.
-    let chunk: Arc<Vec<u8>> = Arc::new((0..64 * 1024).map(|_| rand::random::<u8>()).collect());
+    let mut chunk = vec![0u8; 64 * 1024];
+    pqcrypta_proxy::secure_random::fill(&mut chunk);
+    let chunk: Arc<Vec<u8>> = Arc::new(chunk);
     let tasks: Vec<_> = (0..streams)
         .map(|_| {
             let conn = conn.clone();

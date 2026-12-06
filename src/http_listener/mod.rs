@@ -5942,7 +5942,7 @@ mod signed_body_tests {
     /// A value made for this run alone: the route's secret, a request's
     /// nonce. Nothing fixed is signed with or accepted
     fn fresh() -> String {
-        hex::encode(rand::random::<[u8; 16]>())
+        crate::secure_random::hex::<16>()
     }
 
     /// What the recording backend saw: one entry per connection, the bytes it

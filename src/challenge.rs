@@ -150,7 +150,7 @@ impl Default for Challenger {
 impl Challenger {
     pub fn new() -> Self {
         Self {
-            process_secret: rand::random(),
+            process_secret: crate::secure_random::bytes(),
             spent: Mutex::new(HashMap::new()),
             issued: AtomicU64::new(0),
             passed: AtomicU64::new(0),
@@ -177,10 +177,10 @@ impl Challenger {
         let max_number = config.max_number.max(1);
         let salt = format!(
             "{}?expires={}",
-            hex::encode(rand::random::<[u8; 12]>()),
+            crate::secure_random::hex::<12>(),
             now + CHALLENGE_TTL_SECS
         );
-        let number = rand::random_range(0..=max_number);
+        let number = crate::secure_random::up_to(max_number);
         let challenge = hex::encode(Sha256::digest(format!("{salt}{number}")));
         let signature = self.signature(config, &challenge, &salt, ip);
         self.issued.fetch_add(1, Ordering::Relaxed);

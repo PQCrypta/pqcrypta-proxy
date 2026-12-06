@@ -191,6 +191,7 @@ pub mod request_id;
 pub mod request_target;
 pub mod route_gate;
 pub mod secret_source;
+pub mod secure_random;
 pub mod security;
 pub mod service_notify;
 pub mod speedtest;

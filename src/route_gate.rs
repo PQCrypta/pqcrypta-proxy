@@ -618,13 +618,13 @@ mod tests {
     /// A secret of this run's own: the gate verifies against the route's
     /// configured secret, whatever it is, not one written into its tests.
     fn test_secret() -> String {
-        hex::encode(rand::random::<[u8; 32]>())
+        crate::secure_random::hex::<32>()
     }
 
     /// A nonce of this run's own, as a client makes one: never a value
     /// written into the tests.
     fn test_nonce() -> String {
-        hex::encode(rand::random::<[u8; 16]>())
+        crate::secure_random::hex::<16>()
     }
 
     fn route() -> RouteConfig {
@@ -1065,7 +1065,7 @@ mod tests {
         use sha2::Sha256;
 
         // A key of this run's own: the signature is as good as one can be
-        let key = hex::encode(rand::random::<[u8; 32]>());
+        let key = crate::secure_random::hex::<32>();
         let mut r = route();
         r.security = Some(crate::config::RouteSecurityPolicy {
             hmac_secret: Some(key.clone()),

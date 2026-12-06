@@ -153,8 +153,7 @@ where
 
     let made_key = client_key.is_none();
     let key = client_key.unwrap_or_else(|| {
-        let mut nonce = [0u8; 16];
-        rand::fill(&mut nonce);
+        let nonce = crate::secure_random::bytes::<16>();
         HeaderValue::from_str(&base64::engine::general_purpose::STANDARD.encode(nonce))
             .unwrap_or(HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="))
     });

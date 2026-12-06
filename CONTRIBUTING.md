@@ -1,150 +1,96 @@
 # Contributing to PQCrypta Proxy
 
-Thank you for your interest in contributing to PQCrypta Proxy! This document provides guidelines for contributing to the project.
+Thank you for helping. This file says how to report a problem, how a change
+is made and reviewed, and what a change must meet to be merged.
 
-## Code of Conduct
+## Reporting
 
-This project follows the [Rust Code of Conduct](https://www.rust-lang.org/policies/code-of-conduct). Please be respectful and constructive in all interactions.
+- **A bug or a feature request:** open a
+  [GitHub issue](https://github.com/PQCrypta/pqcrypta-proxy/issues). Name the
+  version (`pqcrypta-proxy --version`), the configuration it needs, what you
+  did and what happened. Issues are answered, and they stay public and
+  searchable.
+- **A question or an idea to discuss:**
+  [Discussions](https://github.com/PQCrypta/pqcrypta-proxy/discussions).
+- **A vulnerability:** never in a public issue. Report it privately, as
+  [SECURITY.md](SECURITY.md) describes.
 
-## Getting Started
+## Code of conduct
 
-### Prerequisites
+This project follows the
+[Rust Code of Conduct](https://www.rust-lang.org/policies/code-of-conduct).
 
-- Rust 1.75+ (install via [rustup](https://rustup.rs/))
-- OpenSSL 3.x development libraries
-- Git
+## Building and testing
 
-### Development Setup
+- Rust: the toolchain [`rust-toolchain.toml`](rust-toolchain.toml) pins,
+  which [rustup](https://rustup.rs/) installs on the first `cargo` command
+  in the repository.
+- OpenSSL 3.5 or later with its development headers (CI builds against
+  4.0.3, as `.github/actions/setup-openssl-linux` does), or build with
+  `--no-default-features --features "metrics admin-api geoip acme"` for
+  rustls alone.
 
 ```bash
-# Clone the repository
 git clone https://github.com/PQCrypta/pqcrypta-proxy.git
 cd pqcrypta-proxy
-
-# Build
 cargo build
-
-# Run tests
-cargo test
-
-# Run with example config
+cargo test                       # unit, integration and documentation tests
+cargo test --all-features        # what CI runs on Linux
 cargo run -- --config config/example-config.toml --validate
 ```
 
-## Making Changes
+The distributed rate limiter's tests start a `redis-server` of their own
+when one is installed, and are skipped when it is not
+(`PQCRYPTA_REQUIRE_REDIS=1` makes a missing one a failure, as in CI).
 
-### Branching Strategy
+## Making a change
 
-- `main` - The development branch (target for PRs); releases are tagged from it
-- `feature/*` - Feature branches
-- `fix/*` - Bug fix branches
-
-### Pull Request Process
-
-1. **Fork the repository** and create your branch from `main`
-
-2. **Make your changes**:
-   - Write clear, concise commit messages
-   - Add tests for new functionality
-   - Update documentation as needed
-
-3. **Ensure quality**:
+1. Fork the repository and branch from `main`.
+2. Make the change, with its tests and documentation (below).
+3. Run what CI runs:
    ```bash
-   # Format code
-   cargo fmt
-
-   # Run linter
+   cargo fmt -p pqcrypta-proxy -- --check
    cargo clippy --all-targets --all-features -- -D warnings
-
-   # Run tests
-   cargo test
+   cargo test --all-features
    ```
+4. Open a pull request against `main`. Describe what changes and why, and
+   link the issue it addresses. A maintainer reviews it, and it merges once
+   every check below passes.
 
-4. **Submit PR**:
-   - Provide a clear description of changes
-   - Reference any related issues
-   - Request review from maintainers
+### Commit messages
 
-### Commit Messages
-
-Follow [Conventional Commits](https://www.conventionalcommits.org/):
+[Conventional Commits](https://www.conventionalcommits.org/): `feat(scope):`,
+`fix(scope):`, `docs:`, `test:`, `refactor:`, `ci:`, `chore:`. Release
+Please reads them: a `feat` makes the next release a minor one, a `fix` a
+patch, and each one's subject becomes a line of the release notes in
+[CHANGELOG.md](CHANGELOG.md), so write the subject for someone deciding
+whether to upgrade.
 
 ```
-type(scope): description
-
-[optional body]
-
-[optional footer]
+feat(quic): connection migration for WebTransport sessions
+fix(tls): a certificate reloaded mid-handshake is served whole
 ```
 
-Types:
-- `feat`: New feature
-- `fix`: Bug fix
-- `docs`: Documentation changes
-- `style`: Code style changes (formatting, etc.)
-- `refactor`: Code refactoring
-- `test`: Adding or modifying tests
-- `chore`: Build, CI, or tooling changes
+## What a change must meet
 
-Examples:
-```
-feat(quic): add connection migration support
-fix(tls): handle certificate reload race condition
-docs(readme): update PQC setup instructions
-```
+### Tests
 
-## Code Style
-
-### Rust Guidelines
-
-- Follow [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/)
-- Use `rustfmt` for formatting
-- Address all `clippy` warnings
-- Document public APIs with doc comments
-
-### Error Handling
-
-- Use `anyhow` for application errors
-- Use `thiserror` for library errors
-- Provide context in error messages
-
-```rust
-// Good
-.context("failed to load TLS certificate")?
-
-// Bad
-.expect("certificate")
-```
-
-### Logging
-
-Use the `tracing` crate with appropriate levels:
-
-```rust
-use tracing::{debug, info, warn, error};
-
-info!("Server starting on {}", addr);
-debug!(connection_id = %id, "New connection");
-warn!("Certificate expires in {} days", days);
-error!(error = %e, "Failed to process request");
-```
-
-### Testing
-
-- Write unit tests for all new functionality
-- Add integration tests for end-to-end scenarios
-- Use property-based testing for complex logic
+Every change that adds or changes behaviour comes with tests that exercise
+it, and a bug fix comes with a test that fails without the fix. A pull
+request without them is not merged. Unit tests sit beside the code
+(`#[cfg(test)]`), end-to-end tests in `tests/`. A test makes its own secrets
+and nonces (`secure_random`) rather than fixing them in the source, so that
+it shows the code verifies whatever it is given.
 
 ### Fuzzing
 
 Release builds abort on a panic, so a parser that panics on a client's bytes
 ends the process. `fuzz/` holds coverage-guided targets (cargo-fuzz) for each
-family of parsers a client or a peer reaches: ClientHello records (where the
-acceptor's and the passthrough router's SNI must agree), DNS messages,
-request bodies (never decoded past their limit), PROXY protocol headers,
-fetched documents, CONNECT-UDP targets and session tickets. Their entry
-points are `src/fuzzing.rs`, compiled only under `cfg(fuzzing)`; seeds are in
-`fuzz/seeds/<target>/`. With a nightly toolchain and `cargo install cargo-fuzz`:
+family of parsers a client or a peer reaches; their entry points are
+`src/fuzzing.rs`, compiled only under `cfg(fuzzing)`, and their seeds are in
+`fuzz/seeds/<target>/`. A parser added where client bytes arrive gets an
+entry there and a target. With a nightly toolchain and
+`cargo install cargo-fuzz`:
 
 ```bash
 cd fuzz
@@ -152,102 +98,46 @@ cd fuzz
 cargo +nightly fuzz run client_hello corpus/client_hello seeds/client_hello -- -max_total_time=60
 ```
 
-ClusterFuzzLite runs every target on pull requests that touch the code they
-reach, and for an hour each day. A parser added where client bytes arrive
-gets an entry in `src/fuzzing.rs` and a target.
+ClusterFuzzLite runs every target under AddressSanitizer on pull requests
+that touch the code it reaches, and for an hour each day.
 
-```rust
-#[test]
-fn test_route_matching() {
-    // ...
-}
+### Code
 
-#[tokio::test]
-async fn test_admin_health_endpoint() {
-    // ...
-}
-```
+- rustfmt, and clippy with `all`, `pedantic` and `nursery` at warning level,
+  every warning an error in CI ([`Cargo.toml`](Cargo.toml) `[lints]`,
+  [`clippy.toml`](clippy.toml)).
+- No `unsafe` outside a C or kernel boundary, and each `unsafe` block states
+  why it is sound in a `// SAFETY:` comment.
+- Errors carry context (`anyhow::Context`) rather than `expect` on a path a
+  client can reach; log with `tracing`.
+- A key, nonce or token comes from `secure_random`; `rand::random_range` is
+  for choices that protect nothing.
+- Every input from a client is bounded: in size, in time, and in the room it
+  takes in any table it adds to (`bounded.rs`).
+- Secrets are never logged and never committed. Compare them in constant
+  time.
+- [docs/SECURE-DESIGN.md](docs/SECURE-DESIGN.md) lists the mistakes a
+  reverse proxy is known for and what counters each; a change near one keeps
+  its countermeasure.
 
-## Architecture
+### Documentation
 
-### Module Structure
+A new or changed setting is documented in [docs/CONFIG.md](docs/CONFIG.md)
+(`tests/docs.rs` holds its defaults, and the README's lists of options,
+admin routes and modules, to the code), and a feature in the
+[README](README.md).
 
-```
-src/
-├── main.rs              # Entry point and CLI
-├── lib.rs               # Library exports
-├── config.rs            # Configuration parsing and validation
-│                        # - TlsMode enum (terminate, reencrypt, passthrough)
-│                        # - PassthroughRoute for SNI routing
-│                        # - HeadersConfig for security headers
-│                        # - CorsConfig for CORS handling
-│                        # - RateLimitConfig, CompressionConfig
-├── http_listener.rs     # HTTP/1.1/2 reverse proxy
-│                        # - TLS termination and re-encryption
-│                        # - TLS passthrough (SNI routing)
-│                        # - Security headers middleware
-│                        # - CORS handling
-│                        # - HTTP→HTTPS redirect server
-├── security.rs          # Security middleware (NEW)
-│                        # - Rate limiting (governor crate)
-│                        # - DoS protection & connection limits
-│                        # - IP blocking (manual + auto)
-│                        # - GeoIP blocking (MaxMind DB)
-│                        # - JA3/JA4 TLS fingerprinting
-│                        # - Circuit breaker
-├── compression.rs       # Compression middleware (NEW)
-│                        # - Brotli, Zstd, Gzip, Deflate
-│                        # - Content negotiation
-│                        # - Skip pre-compressed content
-├── http3_features.rs    # HTTP/3 advanced features (NEW)
-│                        # - Early Hints (103)
-│                        # - Priority Hints (RFC 9218)
-│                        # - Request Coalescing
-├── tls.rs               # TLS provider with PQC support
-├── quic_listener.rs     # QUIC/HTTP3 listener
-├── webtransport_server.rs # WebTransport session handling
-├── proxy.rs             # Backend connection pool
-├── admin.rs             # Admin API server
-└── handlers/
-    ├── mod.rs
-    └── webtransport.rs  # WebTransport handlers
-```
+### Checks every pull request passes
 
-### Key Design Decisions
+rustfmt; clippy, for all features and each feature set; tests on Linux and
+macOS; the integration tests; each vendored fork's tests; cargo-deny and
+cargo-audit; CodeQL; the REUSE licensing check; coverage; the fuzz targets
+the change reaches; and secret scanning.
 
-1. **Hot reload**: Use `arc_swap` for atomic configuration updates
-2. **Async runtime**: Use `tokio` for async I/O
-3. **TLS**: Use `rustls` with optional OpenSSL for PQC
-4. **QUIC**: Use `quinn` crate for QUIC protocol
-5. **Admin API**: Use `axum` for HTTP server
+## Licensing
 
-## Security Considerations
-
-### Reporting Security Issues
-
-**Do not** report security vulnerabilities via public GitHub issues.
-
-Instead, email security@pqcrypta.com with:
-- Description of the vulnerability
-- Steps to reproduce
-- Potential impact
-- Suggested fix (if any)
-
-### Security Best Practices
-
-When contributing:
-- Never commit secrets or credentials
-- Validate all user input
-- Use constant-time comparisons for secrets
-- Avoid panics in production code paths
-- Consider timing attacks in crypto code
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the same terms as the project (MIT/Apache-2.0 dual license).
-
-## Questions?
-
-- Open a [GitHub Discussion](https://github.com/PQCrypta/pqcrypta-proxy/discussions)
-- Join our [Discord](https://discord.gg/pqcrypta)
-- Email: dev@pqcrypta.com
+The proxy is licensed under either of the [Apache License 2.0](LICENSE-APACHE)
+or the [MIT license](LICENSE-MIT), at your option. Unless you say otherwise,
+a contribution you submit is licensed the same way, without any additional
+terms. [REUSE.toml](REUSE.toml) names every file's licence; a change to a
+fork under `vendor/` stays under that fork's upstream licence.
