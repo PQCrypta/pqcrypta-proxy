@@ -1064,3 +1064,269 @@ async fn a_browser_from_outside_solves_the_challenge_in_its_language_and_passes(
         .unwrap()
         .contains("javascript"));
 }
+
+impl Proxy {
+    /// A WebTransport session to `path` on the HTTP/3 port, and the endpoint
+    /// that carries it
+    async fn webtransport(
+        &self,
+        path: &str,
+    ) -> (
+        wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>,
+        wtransport::Connection,
+    ) {
+        let config = wtransport::ClientConfig::builder()
+            .with_bind_default()
+            .with_custom_tls(self.client_tls(b"h3"))
+            .build();
+        let endpoint = wtransport::Endpoint::client(config).unwrap();
+        let url = format!("https://localhost:{}{path}", self.https.port());
+        let conn = tokio::time::timeout(Duration::from_secs(10), endpoint.connect(url))
+            .await
+            .expect("the session opens in time")
+            .unwrap_or_else(|e| panic!("{path}: {e}\n{}", self.log()));
+        (endpoint, conn)
+    }
+}
+
+/// A frame of the speed test and telemetry protocols: a 4-byte big-endian
+/// length, then JSON
+fn wt_frame(value: &serde_json::Value) -> Vec<u8> {
+    let body = serde_json::to_vec(value).unwrap();
+    let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+    frame.extend_from_slice(&body);
+    frame
+}
+
+async fn wt_read_exact(recv: &mut wtransport::RecvStream, buf: &mut [u8]) {
+    let mut at = 0;
+    while at < buf.len() {
+        let n = tokio::time::timeout(Duration::from_secs(10), recv.read(&mut buf[at..]))
+            .await
+            .expect("data in time")
+            .unwrap()
+            .expect("the stream ended inside a frame");
+        at += n;
+    }
+}
+
+async fn wt_read_frame(recv: &mut wtransport::RecvStream) -> serde_json::Value {
+    let mut len = [0u8; 4];
+    wt_read_exact(recv, &mut len).await;
+    let mut body = vec![0u8; usize::try_from(u32::from_be_bytes(len)).unwrap()];
+    wt_read_exact(recv, &mut body).await;
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn wt_read_to_end(recv: &mut wtransport::RecvStream) -> Vec<u8> {
+    let mut all = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    while let Some(n) = tokio::time::timeout(Duration::from_secs(10), recv.read(&mut buf))
+        .await
+        .expect("data in time")
+        .unwrap()
+    {
+        all.extend_from_slice(&buf[..n]);
+    }
+    all
+}
+
+/// A speed test command on a stream of its own, with `payload` after it, and
+/// everything the node sends back
+async fn speedtest(
+    conn: &wtransport::Connection,
+    command: serde_json::Value,
+    payload: &[u8],
+) -> Vec<u8> {
+    let (mut send, mut recv) = conn.open_bi().await.unwrap().await.unwrap();
+    send.write_all(&wt_frame(&command)).await.unwrap();
+    send.write_all(payload).await.unwrap();
+    send.finish().await.unwrap();
+    wt_read_to_end(&mut recv).await
+}
+
+fn json_frame(reply: &[u8]) -> serde_json::Value {
+    let len = usize::try_from(u32::from_be_bytes(reply[..4].try_into().unwrap())).unwrap();
+    serde_json::from_slice(&reply[4..4 + len]).unwrap()
+}
+
+/// A datagram the node echoes, within two seconds
+async fn echoed(conn: &wtransport::Connection, seq: u32) -> Vec<u8> {
+    let mut datagram = vec![0u8; 64];
+    datagram[..4].copy_from_slice(&seq.to_be_bytes());
+    conn.send_datagram(datagram.clone()).unwrap();
+    loop {
+        let got = tokio::time::timeout(Duration::from_secs(2), conn.receive_datagram())
+            .await
+            .expect("the datagram comes back")
+            .unwrap();
+        if got.payload()[..4] == datagram[..4] {
+            return got.payload().to_vec();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_speed_test_runs_over_webtransport() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start(backend).await;
+    let (_endpoint, conn) = proxy.webtransport("/speedtest").await;
+
+    let info = json_frame(&speedtest(&conn, serde_json::json!({"op": "info"}), &[]).await);
+    assert_eq!(info["op"], "info_result");
+    assert_eq!(info["protocol"], "speedtest/1");
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(info["capabilities"]["upload_meter"], true);
+
+    // Download: a status byte, then the bytes asked for
+    let size = 256 * 1024;
+    let got = speedtest(
+        &conn,
+        serde_json::json!({"op": "download", "bytes": size, "max_secs": 5}),
+        &[],
+    )
+    .await;
+    assert_eq!(got.first(), Some(&0u8), "ok");
+    assert_eq!(got.len() - 1, size);
+    // Zero bytes is not a download
+    let refused = speedtest(
+        &conn,
+        serde_json::json!({"op": "download", "bytes": 0}),
+        &[],
+    )
+    .await;
+    assert_eq!(refused.first(), Some(&1u8));
+    assert_eq!(json_frame(&refused[1..])["error"], "invalid_bytes");
+
+    // Upload, counted under its test id, and read back from the meter
+    let test = "0123456789abcdef0123456789abcdef";
+    let payload = vec![0x5a_u8; 300 * 1024];
+    let result = json_frame(
+        &speedtest(
+            &conn,
+            serde_json::json!({"op": "upload", "bytes": payload.len(), "test": test}),
+            &payload,
+        )
+        .await,
+    );
+    assert_eq!(result["op"], "upload_result", "{result}");
+    assert_eq!(result["bytes_received"], payload.len());
+    let meter =
+        json_frame(&speedtest(&conn, serde_json::json!({"op": "meter", "test": test}), &[]).await);
+    assert_eq!(meter["op"], "meter", "{meter}");
+    assert!(
+        meter["bytes"].as_u64().unwrap() >= payload.len() as u64,
+        "{meter}"
+    );
+    let none = json_frame(
+        &speedtest(
+            &conn,
+            serde_json::json!({"op": "meter", "test": "ffffffffffffffffffffffffffffffff"}),
+            &[],
+        )
+        .await,
+    );
+    assert_eq!(none["error"], "no_meter");
+
+    // The session's own counters, and the client's place
+    let transport =
+        json_frame(&speedtest(&conn, serde_json::json!({"op": "transport"}), &[]).await);
+    assert_eq!(transport["op"], "transport_result");
+    assert!(
+        transport["sent_bytes"].as_u64().unwrap() >= size as u64,
+        "{transport}"
+    );
+    let geoip = json_frame(&speedtest(&conn, serde_json::json!({"op": "geoip"}), &[]).await);
+    assert_eq!(geoip["op"], "geoip_result");
+
+    // What is not a command is answered as such
+    let unknown = json_frame(&speedtest(&conn, serde_json::json!({"op": "nope"}), &[]).await);
+    assert_eq!(unknown["error"], "unknown_op");
+    let missing = json_frame(&speedtest(&conn, serde_json::json!({"bytes": 1}), &[]).await);
+    assert_eq!(missing["error"], "missing_op");
+
+    // Datagrams come back as they were sent
+    for seq in 1..=3 {
+        assert_eq!(echoed(&conn, seq).await[..4], seq.to_be_bytes());
+    }
+    conn.close(wtransport::VarInt::from_u32(0), b"done");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_telemetry_wall_streams_and_takes_its_commands() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start(backend).await;
+    let (_endpoint, conn) = proxy.webtransport("/telemetry").await;
+
+    // Six throughput channels and a stats channel, each opened by the node
+    // with a header and carrying data
+    let mut channels = std::collections::BTreeSet::new();
+    let mut streams = Vec::new();
+    for _ in 0..7 {
+        let mut recv = tokio::time::timeout(Duration::from_secs(10), conn.accept_uni())
+            .await
+            .expect("the node opens its channels")
+            .unwrap();
+        let header = wt_read_frame(&mut recv).await;
+        assert_eq!(header["stream_type"], "channel_header", "{header}");
+        channels.insert(header["channel"].as_str().unwrap().to_string());
+        streams.push(recv);
+    }
+    assert_eq!(
+        channels.into_iter().collect::<Vec<_>>(),
+        ["ch1", "ch2", "ch3", "ch4", "ch5", "ch6", "stats"]
+    );
+    for recv in &mut streams {
+        let frame = wt_read_frame(recv).await;
+        assert!(
+            frame["stream_type"] == "channel_data" || frame["stream_type"] == "stats",
+            "{frame}"
+        );
+    }
+    // Keep the channels' data flowing while the commands run
+    let drain: Vec<_> = streams
+        .into_iter()
+        .map(|mut recv| {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(Some(_)) = recv.read(&mut buf).await {}
+            })
+        })
+        .collect();
+
+    let (mut send, mut recv) = conn.open_bi().await.unwrap().await.unwrap();
+    for (command, ok) in [
+        (
+            serde_json::json!({"cmd": "impair", "channel": "ch3", "type": "delay_ms", "intensity": 50.0}),
+            true,
+        ),
+        (
+            serde_json::json!({"cmd": "impair", "channel": "ch2", "type": "bandwidth_kbps", "intensity": 500.0, "pattern": "sine"}),
+            true,
+        ),
+        (
+            serde_json::json!({"cmd": "impair", "channel": "path", "type": "loss_pct", "intensity": 2.0}),
+            true,
+        ),
+        (
+            serde_json::json!({"cmd": "impair", "channel": "ch9", "type": "delay_ms", "intensity": 1.0}),
+            false,
+        ),
+        (serde_json::json!({"cmd": "heal", "channel": "ch3"}), true),
+        (serde_json::json!({"cmd": "heal", "channel": "path"}), true),
+        (serde_json::json!({"cmd": "pause"}), true),
+        (serde_json::json!({"cmd": "resume"}), true),
+        (serde_json::json!({"cmd": "heal_all"}), true),
+        (serde_json::json!({"cmd": "dance"}), false),
+    ] {
+        send.write_all(&wt_frame(&command)).await.unwrap();
+        let ack = wt_read_frame(&mut recv).await;
+        assert_eq!(ack["type"], "ack", "{command} → {ack}");
+        assert_eq!(ack["ok"], ok, "{command} → {ack}");
+    }
+    assert_eq!(echoed(&conn, 7).await[..4], 7u32.to_be_bytes());
+    conn.close(wtransport::VarInt::from_u32(0), b"done");
+    for task in drain {
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+}
