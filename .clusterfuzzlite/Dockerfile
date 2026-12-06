@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 # OSS-Fuzz's Rust builder (nightly and cargo-fuzz), pinned by digest
-FROM gcr.io/oss-fuzz-base/base-builder-rust@sha256:99ce521d18330119973205ac941a46f3aa5a1b13eb41d193127d1a1321e95c84
+FROM gcr.io/oss-fuzz-base/base-builder-rust@sha256:3f35ec0cc553e88fc93f2b4c3a10a49b2cbd16ee93b63c1bab088ad17737ed87
 COPY . $SRC/pqcrypta-proxy
 WORKDIR $SRC/pqcrypta-proxy
 COPY .clusterfuzzlite/build.sh $SRC/
