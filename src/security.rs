@@ -5686,8 +5686,8 @@ mod tests {
 
     /// Loopback is trusted as `security.trust_loopback` says, a reload
     /// included, and a listed range is trusted either way
-    #[test]
-    fn loopback_is_trusted_as_the_configuration_says() {
+    #[tokio::test]
+    async fn loopback_is_trusted_as_the_configuration_says() {
         let mut config = ProxyConfig::default();
         config.security.geoip_db_path = None;
         config.security.geoip_asn_db_path = None;

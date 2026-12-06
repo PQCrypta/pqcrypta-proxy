@@ -271,11 +271,12 @@ priority = 10
 impl Proxy {
     /// Start one, and wait until it answers on every listener
     async fn start(backend: SocketAddr) -> Self {
-        Self::start_with(backend, |config| config).await
+        Self::start_with(backend, |config, _| config).await
     }
 
     /// A proxy whose configuration is the tests' own, as `edit` changes it
-    async fn start_with(backend: SocketAddr, edit: impl FnOnce(String) -> String) -> Self {
+    /// (given the directory the proxy's files are in)
+    async fn start_with(backend: SocketAddr, edit: impl FnOnce(String, &Path) -> String) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         std::fs::write(dir.path().join("cert.pem"), certified.cert.pem()).unwrap();
@@ -287,14 +288,10 @@ impl Proxy {
         let config = dir.path().join("proxy.toml");
         std::fs::write(
             &config,
-            edit(configuration(
+            edit(
+                configuration(dir.path(), https, redirect, admin, &token, backend),
                 dir.path(),
-                https,
-                redirect,
-                admin,
-                &token,
-                backend,
-            )),
+            ),
         )
         .unwrap();
         let log = std::fs::File::create(dir.path().join("proxy.log")).unwrap();
@@ -1369,7 +1366,7 @@ async fn the_telemetry_wall_streams_and_takes_its_commands() {
 /// connections over QUIC, which carry no PROXY header, meet every rule a
 /// client from outside does
 async fn untrusting_proxy(backend: SocketAddr) -> Proxy {
-    Proxy::start_with(backend, |config| {
+    Proxy::start_with(backend, |config, _| {
         config.replacen("[security]\n", "[security]\ntrust_loopback = false\n", 1)
     })
     .await
@@ -1464,4 +1461,289 @@ async fn an_untrusted_client_on_loopback_is_held_to_the_blocklist() {
         StatusCode::OK,
         "served again once unblocked"
     );
+}
+
+/// `len` consecutive UDP ports free on loopback, the first of them returned
+fn free_udp_range(len: u16) -> u16 {
+    loop {
+        let base = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let Some(end) = base.checked_add(len) else {
+            continue;
+        };
+        let held: Vec<_> = (base..end)
+            .map_while(|port| UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).ok())
+            .collect();
+        if held.len() == usize::from(len) {
+            return base;
+        }
+    }
+}
+
+/// A certificate verifier that accepts one certificate under any name: the
+/// conformance client asks for the session's own name, `<session>.localhost`,
+/// which the test certificate does not carry
+#[derive(Debug)]
+struct Pinned {
+    cert: rustls::pki_types::CertificateDer<'static>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref() == self.cert.as_ref() {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// A GET of `url` on `conn` read to its end, then the liveness probe the
+/// suite waits for: a second request on the same connection
+async fn h3_exchange(conn: quinn::Connection, url: &str) {
+    let Ok((mut driver, mut send)) = h3::client::builder()
+        .build::<_, _, Bytes>(h3_quinn::Connection::new(conn))
+        .await
+    else {
+        return;
+    };
+    tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    for _ in 0..2 {
+        let Ok(request) = http::Request::get(url).body(()) else {
+            return;
+        };
+        let Ok(mut stream) = send.send_request(request).await else {
+            return;
+        };
+        if stream.finish().await.is_err() || stream.recv_response().await.is_err() {
+            return;
+        }
+        while let Ok(Some(_)) = stream.recv_data().await {}
+    }
+}
+
+/// The HTTP/3 client the conformance suite measures in
+/// `the_conformance_suite_measures_a_client`. Its harness runs this test
+/// binary once per test with the test's URL as an argument
+/// (`--exact conformance_client <url>`): it connects as a client would, asks
+/// for the URL and probes, resuming with 0-RTT when the harness asks for that
+/// (`H3_CONFORMANCE_RESUME=1`). Run without a URL, it does nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn conformance_client() {
+    use rustls::pki_types::pem::PemObject as _;
+    let Some(url) = std::env::args().find(|a| a.starts_with("https://")) else {
+        return;
+    };
+    // What happened, for the test that drives this to report: the harness
+    // keeps a client's own output to itself
+    let trace = |line: &str| {
+        use std::io::Write as _;
+        if let Ok(path) = std::env::var("E2E_CONFORMANCE_TRACE") {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "{url}: {line}");
+            }
+        }
+    };
+    trace("started");
+    let uri: http::Uri = url.parse().unwrap();
+    let host = uri.host().unwrap().to_string();
+    let server = SocketAddr::from((Ipv4Addr::LOCALHOST, uri.port_u16().unwrap()));
+    let ca = std::env::var("E2E_CONFORMANCE_CA").unwrap();
+    let cert = rustls::pki_types::CertificateDer::from_pem_file(ca).unwrap();
+    let provider = Arc::new(build_pqc_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pinned { cert, provider }))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.enable_early_data = true;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        quic_client_config(tls).unwrap(),
+    )));
+    let resume = std::env::var("H3_CONFORMANCE_RESUME").as_deref() == Ok("1");
+    let deadline = Duration::from_secs(8);
+    if resume {
+        // A first connection, for the session ticket the second resumes with
+        if let Ok(connecting) = endpoint.connect(server, &host) {
+            if let Ok(Ok(conn)) = tokio::time::timeout(deadline, connecting).await {
+                let _ = tokio::time::timeout(deadline, h3_exchange(conn.clone(), &url)).await;
+                conn.close(quinn::VarInt::from_u32(0x100), b"");
+            }
+        }
+    }
+    let connecting = match endpoint.connect(server, &host) {
+        Ok(connecting) => connecting,
+        Err(e) => {
+            trace(&format!("connect: {e}"));
+            return;
+        }
+    };
+    let conn = match connecting.into_0rtt() {
+        // Only with a ticket from a connection before: early data
+        Ok((conn, _accepted)) => Some(conn),
+        Err(connecting) => tokio::time::timeout(deadline, connecting)
+            .await
+            .ok()
+            .and_then(Result::ok),
+    };
+    if let Some(conn) = conn {
+        let _ = tokio::time::timeout(deadline, h3_exchange(conn.clone(), &url)).await;
+        conn.close(quinn::VarInt::from_u32(0x100), b"");
+        trace(&format!("connected (resume={resume})"));
+    } else {
+        trace(&format!("no connection (resume={resume})"));
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_conformance_suite_measures_a_client() {
+    let (backend, _) = backend().await;
+    let ports = free_udp_range(64);
+    // The conformance vhost is this proxy's localhost, and its harness
+    // connects as a client from outside does, with no PROXY header
+    let proxy = Proxy::start_with(backend, |config, dir| {
+        let d = dir.display();
+        let end = ports + 63;
+        config.replace("proxy_protocol_trusted = [\"127.0.0.1/32\"]\n", "")
+            + &format!(
+                "\n[conformance]\nenabled = true\nhost = \"localhost\"\n\
+                 port_range = [{ports}, {end}]\nliveness_timeout_ms = 1500\n\
+                 pq_chain_cert = \"{d}/cert.pem\"\npq_chain_key = \"{d}/key.pem\"\n"
+            )
+    })
+    .await;
+    let cert = proxy.dir.path().join("cert.pem");
+    let client = format!(
+        "{} --exact conformance_client {{url}}",
+        std::env::current_exe().unwrap().display()
+    );
+    let run = tokio::process::Command::new(env!("CARGO_BIN_EXE_h3-conformance"))
+        .args([
+            "--host",
+            &format!("localhost:{}", proxy.https.port()),
+            "--client",
+            &client,
+            "--json",
+            "--timeout",
+            "15",
+            "--retries",
+            "0",
+        ])
+        .env("SSL_CERT_FILE", &cert)
+        .env("E2E_CONFORMANCE_CA", &cert)
+        .env(
+            "E2E_CONFORMANCE_TRACE",
+            proxy.dir.path().join("client.trace"),
+        )
+        .output()
+        .await
+        .unwrap();
+    let trace = std::fs::read_to_string(proxy.dir.path().join("client.trace")).unwrap_or_default();
+    let diagnostics = format!(
+        "harness: {}\nclient:\n{trace}\nproxy:\n{}",
+        String::from_utf8_lossy(&run.stderr),
+        proxy
+            .log()
+            .lines()
+            .filter(|l| l.contains("onformance") || l.contains("WARN") || l.contains("ERROR"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    // 0: nothing failed; 1: this client failed a test, which is a result.
+    // 2 would be the suite unreachable or the run incomplete
+    assert!(
+        matches!(run.status.code(), Some(0 | 1)),
+        "{:?}\n{diagnostics}",
+        run.status
+    );
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&run.stdout)));
+    let totals = &report["totals"];
+    let judged = ["pass", "fail", "inconclusive"]
+        .iter()
+        .map(|k| totals[k].as_u64().unwrap())
+        .sum::<u64>();
+    let driven = report["results"].as_array().unwrap().len() as u64;
+    assert!(driven > 0 && judged > 0, "{diagnostics}\n{report}");
+    assert!(
+        totals["pass"].as_u64().unwrap() > 0,
+        "the client passes some: {report}"
+    );
+
+    // The suite's own pages, for a person, a README and a crawler
+    let session = report["session"].as_str().unwrap();
+    for (path, kind) in [
+        ("/".to_string(), "text/html"),
+        ("/catalog.json".to_string(), "application/json"),
+        ("/instrument.json".to_string(), "application/json"),
+        (format!("/report/{session}"), "text/html"),
+        (format!("/report/{session}.json"), "application/json"),
+        (format!("/badge/{session}.svg"), "image/svg+xml"),
+        ("/css/conformance.css".to_string(), "text/css"),
+        ("/js/bg.js".to_string(), "javascript"),
+        ("/robots.txt".to_string(), "text/plain"),
+        ("/sitemap.xml".to_string(), "xml"),
+    ] {
+        let (status, headers, _) = proxy.h3(&path, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let content_type = headers.get("content-type").unwrap().to_str().unwrap();
+        assert!(content_type.contains(kind), "{path}: {content_type}");
+    }
+    let (status, _, _) = proxy.h3("/report/no-such-session.json", &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
