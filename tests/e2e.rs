@@ -1604,6 +1604,7 @@ async fn conformance_client() {
             }
         }
     };
+    let started = Instant::now();
     trace("started");
     let uri: http::Uri = url.parse().unwrap();
     let host = uri.host().unwrap().to_string();
@@ -1652,9 +1653,15 @@ async fn conformance_client() {
     if let Some(conn) = conn {
         let _ = tokio::time::timeout(deadline, h3_exchange(conn.clone(), &url)).await;
         conn.close(quinn::VarInt::from_u32(0x100), b"");
-        trace(&format!("connected (resume={resume})"));
+        trace(&format!(
+            "connected (resume={resume}) in {:?}",
+            started.elapsed()
+        ));
     } else {
-        trace(&format!("no connection (resume={resume})"));
+        trace(&format!(
+            "no connection (resume={resume}) in {:?}",
+            started.elapsed()
+        ));
     }
     let _ = tokio::time::timeout(Duration::from_millis(500), endpoint.wait_idle()).await;
 }
@@ -1720,6 +1727,7 @@ async fn the_conformance_suite_measures_a_client() {
         "{:?}\n{diagnostics}",
         run.status
     );
+    eprintln!("{diagnostics}");
     let report: serde_json::Value = serde_json::from_slice(&run.stdout)
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&run.stdout)));
     let totals = &report["totals"];
