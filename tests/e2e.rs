@@ -3590,3 +3590,62 @@ async fn signed_admin_requests_prove_possession() {
     }
     assert!(held_off, "a client that keeps failing is held off");
 }
+
+/// SIGHUP, as `systemctl reload` sends it under `Type=notify-reload`: a
+/// changed configuration is applied without a restart, and one that does not
+/// load is refused while the proxy goes on serving the last that did
+#[tokio::test(flavor = "multi_thread")]
+async fn sighup_reloads_the_configuration_and_keeps_the_last_good_one() {
+    let (backend, _) = backend().await;
+    let mut proxy = Proxy::start(backend).await;
+    let pid =
+        nix::unistd::Pid::from_raw(i32::try_from(proxy.child.as_ref().unwrap().id()).unwrap());
+    assert_eq!(
+        proxy.tcp(true, "/hot", &[]).await.0,
+        StatusCode::NOT_FOUND,
+        "the backend's 404"
+    );
+
+    // A route added on disk is served once the proxy is told
+    let original = std::fs::read_to_string(proxy.config_path()).unwrap();
+    let added = original.clone()
+        + "\n[[routes]]\nname = \"hot\"\nhost = \"localhost\"\npath_exact = \"/hot\"\n\
+           backend = \"app\"\nredirect = \"/hot-new\"\nallow_http11 = true\npriority = 1\n";
+    std::fs::write(proxy.config_path(), &added).unwrap();
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, headers, _) = proxy.tcp(true, "/hot", &[]).await;
+        if status == StatusCode::TEMPORARY_REDIRECT {
+            assert_eq!(headers.get("location").unwrap(), "/hot-new");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the reload applied\n{}",
+            proxy.log()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // A configuration that does not load is refused, and the one in force stays
+    std::fs::write(proxy.config_path(), "this is [not toml").unwrap();
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !proxy.log().contains("SIGHUP configuration reload failed") {
+        assert!(
+            Instant::now() < deadline,
+            "the refusal is logged\n{}",
+            proxy.log()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        proxy.tcp(true, "/hot", &[]).await.0,
+        StatusCode::TEMPORARY_REDIRECT,
+        "the last good configuration is still served"
+    );
+    // And the process stops as it should
+    std::fs::write(proxy.config_path(), &added).unwrap();
+    assert!(proxy.stop().success());
+}
