@@ -972,7 +972,9 @@ auto_adjust = true                  # tighten each key's limits toward its own b
 min_samples = 1000                  # samples required before adaptive limiting acts
 std_dev_multiplier = 3.0            # requests > mean + N*stddev counts as an anomaly
 
-# Per-route limits are keyed by route name and carry their own [.limits] table.
+# A per-route limit holds the paths its pattern matches (a prefix, or a regex
+# starting with ^); without a pattern, the route its name names. Each carries
+# its own [.limits] table.
 [advanced_rate_limiting.route_limits.login]
 pattern = "/api/method/login"
 
@@ -2180,6 +2182,7 @@ domains = ["example.com", "api.example.com"]
 email = "admin@example.com"
 directory_url = "https://acme-v02.api.letsencrypt.org/directory"  # Production
 # directory_url = "https://acme-staging-v02.api.letsencrypt.org/directory"  # Staging
+# directory_ca = "/etc/pqcrypta/acme/private-ca.pem"  # a private ACME CA's root (step-ca)
 challenge_type = "http-01"
 certs_path = "/etc/pqcrypta/certs"
 account_path = "/etc/pqcrypta/acme/account.json"

@@ -99,6 +99,13 @@ pub struct AcmeConfig {
     #[serde(default = "default_directory_url")]
     pub directory_url: String,
 
+    /// PEM certificates the ACME server's own TLS certificate is verified
+    /// against, in place of the system's roots: a private or internally hosted
+    /// CA (step-ca, Pebble) whose directory a public root does not sign. Unset,
+    /// the system's roots.
+    #[serde(default)]
+    pub directory_ca: Option<PathBuf>,
+
     /// Email address for account registration (required by most CAs)
     pub email: Option<String>,
 
@@ -259,6 +266,7 @@ impl Default for AcmeConfig {
         Self {
             enabled: false,
             directory_url: default_directory_url(),
+            directory_ca: None,
             email: None,
             domains: Vec::new(),
             ip_addresses: BTreeMap::new(),
@@ -1190,6 +1198,17 @@ async fn renewal_plan(
     )
 }
 
+/// An ACME account client trusting what `acme.directory_ca` names for the
+/// server's TLS certificate, or the system's roots
+#[cfg(feature = "acme")]
+fn account_builder(config: &AcmeConfig) -> anyhow::Result<instant_acme::AccountBuilder> {
+    Ok(match &config.directory_ca {
+        Some(ca) => Account::builder_with_root(ca)
+            .map_err(|e| anyhow::anyhow!("acme.directory_ca {}: {e}", ca.display()))?,
+        None => Account::builder()?,
+    })
+}
+
 /// Why the CA refused an order: the order's own problem and each failed
 /// challenge's, whose detail says what the validators saw (a timeout, a wrong
 /// response, a CAA record, a DNS failure). Without it every refusal read the
@@ -1566,7 +1585,9 @@ async fn get_or_create_account(config: &AcmeConfig) -> anyhow::Result<Account> {
 
                 // Deserialize the credentials from the stored JSON
                 let credentials: AccountCredentials = serde_json::from_value(stored.credentials)?;
-                let account = Account::builder()?.from_credentials(credentials).await?;
+                let account = account_builder(config)?
+                    .from_credentials(credentials)
+                    .await?;
                 return Ok(account);
             }
             warn!(
@@ -1606,7 +1627,7 @@ async fn get_or_create_account(config: &AcmeConfig) -> anyhow::Result<Account> {
             None
         };
 
-    let (account, credentials) = Account::builder()?
+    let (account, credentials) = account_builder(config)?
         .create(
             &new_account,
             config.directory_url.clone(),

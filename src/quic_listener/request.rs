@@ -1038,60 +1038,54 @@ impl QuicListener {
         // negotiate h3, which browsers do by default off the Alt-Svc header.
         // The two listeners are separate implementations; a control added to one
         // is not a control until it is added to both.
-        if let Some(ref route_name) = route.name {
-            if config
-                .advanced_rate_limiting
-                .route_limits
-                .contains_key(route_name.as_str())
+        if let Some(limit) = config
+            .advanced_rate_limiting
+            .route_limit_for(route.name.as_deref(), &path)
+        {
+            let route_ctx = build_context_from_request(
+                ip,
+                request.headers(),
+                &path,
+                method,
+                fingerprint.ja3_hash.clone(),
+                fingerprint.ja4_hash.clone(),
+                Some(limit.to_string()),
+            );
+            if let RateLimitResult::Limited {
+                retry_after_ms,
+                limit,
+                ..
+            } = advanced_rate_limiter.check(&route_ctx).await
             {
-                let route_ctx = build_context_from_request(
-                    ip,
-                    request.headers(),
-                    &path,
+                warn!("HTTP/3 route limit {} exceeded for {}", limit, ip);
+                let response = http::Response::builder()
+                    .status(http::StatusCode::TOO_MANY_REQUESTS)
+                    .server_header(&config)
+                    .header(
+                        header::ALT_SVC,
+                        conn_headers.alt_svc(&config, host.as_deref()),
+                    )
+                    .header("retry-after", (retry_after_ms / 1000).to_string())
+                    .header("x-ratelimit-limit", limit.to_string())
+                    .header("x-ratelimit-remaining", "0")
+                    .body(())?;
+                respond_and_finish(&mut stream, response).await?;
+                log_h3_refusal(
+                    remote_addr,
                     method,
-                    fingerprint.ja3_hash.clone(),
-                    fingerprint.ja4_hash.clone(),
-                    Some(route_name.clone()),
+                    &path,
+                    host.as_deref(),
+                    referer,
+                    user_agent,
+                    fingerprint.ja3_hash.as_deref(),
+                    fingerprint.ja4_hash.as_deref(),
+                    start_time,
+                    429,
                 );
-                if let RateLimitResult::Limited {
-                    retry_after_ms,
-                    limit,
-                    ..
-                } = advanced_rate_limiter.check(&route_ctx).await
-                {
-                    warn!(
-                        "HTTP/3 per-route rate limit exceeded for {} on route {}",
-                        ip, route_name
-                    );
-                    let response = http::Response::builder()
-                        .status(http::StatusCode::TOO_MANY_REQUESTS)
-                        .server_header(&config)
-                        .header(
-                            header::ALT_SVC,
-                            conn_headers.alt_svc(&config, host.as_deref()),
-                        )
-                        .header("retry-after", (retry_after_ms / 1000).to_string())
-                        .header("x-ratelimit-limit", limit.to_string())
-                        .header("x-ratelimit-remaining", "0")
-                        .body(())?;
-                    respond_and_finish(&mut stream, response).await?;
-                    log_h3_refusal(
-                        remote_addr,
-                        method,
-                        &path,
-                        host.as_deref(),
-                        referer,
-                        user_agent,
-                        fingerprint.ja3_hash.as_deref(),
-                        fingerprint.ja4_hash.as_deref(),
-                        start_time,
-                        429,
-                    );
-                    metrics
-                        .requests
-                        .request_end_full(429, start_time.elapsed(), 0, 0, Some(&path));
-                    return Ok(());
-                }
+                metrics
+                    .requests
+                    .request_end_full(429, start_time.elapsed(), 0, 0, Some(&path));
+                return Ok(());
             }
         }
 

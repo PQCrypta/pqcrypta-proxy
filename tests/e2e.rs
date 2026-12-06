@@ -58,6 +58,20 @@ async fn backend() -> (SocketAddr, Arc<AtomicUsize>) {
                             if req.uri().path().ends_with("/slow") {
                                 tokio::time::sleep(Duration::from_secs(3)).await;
                             }
+                            // A body, counted
+                            if req.uri().path().ends_with("/upload") {
+                                let n = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map_or(0, |b| b.to_bytes().len());
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .header("content-type", "text/plain")
+                                        .body(Full::new(Bytes::from(format!("got {n} bytes"))))
+                                        .unwrap(),
+                                );
+                            }
                             // A WebSocket, asked for with Upgrade: accepted, then
                             // every message echoed
                             let upgrade_asked = req
@@ -483,6 +497,32 @@ impl Proxy {
             .unwrap()
     }
 
+    /// A TLS handshake asking for `name` that accepts only `cert`: whether
+    /// the listener serves that certificate under that name
+    async fn serves(&self, name: &str, cert: rustls::pki_types::CertificateDer<'static>) -> bool {
+        use tokio::io::AsyncWriteExt as _;
+        let provider = Arc::new(build_pqc_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Pinned { cert, provider }))
+            .with_no_client_auth();
+        let mut tcp = tokio::net::TcpStream::connect(self.https).await.unwrap();
+        let header = format!(
+            "PROXY TCP4 127.0.0.1 127.0.0.1 40000 {}\r\n",
+            self.https.port()
+        );
+        tcp.write_all(header.as_bytes()).await.unwrap();
+        tokio_rustls::TlsConnector::from(Arc::new(tls))
+            .connect(
+                rustls::pki_types::ServerName::try_from(name.to_string()).unwrap(),
+                tcp,
+            )
+            .await
+            .is_ok()
+    }
+
     /// A request over HTTP/1.1 or HTTP/2 (by ALPN), its status, headers and body
     async fn tcp(
         &self,
@@ -579,6 +619,17 @@ impl Proxy {
         path: &str,
         headers: &[(&str, &str)],
     ) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+        self.h3_send(method, path, headers, Bytes::new()).await
+    }
+
+    /// Any request over HTTP/3, `body` sent with it
+    async fn h3_send(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Bytes,
+    ) -> (StatusCode, http::HeaderMap, Vec<u8>) {
         let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
         endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
             quic_client_config(self.client_tls(b"h3")).unwrap(),
@@ -602,7 +653,11 @@ impl Proxy {
             request = request.header(*k, *v);
         }
         let mut stream = send.send_request(request.body(()).unwrap()).await.unwrap();
-        stream.finish().await.unwrap();
+        if !body.is_empty() {
+            // A refusal may come before the whole body is taken
+            let _ = stream.send_data(body).await;
+        }
+        let _ = stream.finish().await;
         let response = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
             .await
             .unwrap()
@@ -2597,4 +2652,275 @@ async fn the_admin_api_refreshes_purges_and_explains() {
         .admin_post_json("/waf/explain".to_string(), "{not json")
         .await;
     assert!(status.is_client_error());
+}
+
+/// What [`http3_carries_bodies_limits_and_hints`] adds: a request size
+/// limit, a route held to one request a second, and Early Hints for the
+/// home page
+const LIMITS: &str = r#"
+[http3]
+preconnect_origins = ["https://cdn.example"]
+
+[[http3.preload_resources]]
+path = "/"
+exact = true
+href = "/css/site.css"
+as_type = "style"
+
+[[routes]]
+name = "tight"
+host = "localhost"
+path_prefix = "/r/tight/"
+backend = "app"
+allow_http11 = true
+priority = 5
+
+[advanced_rate_limiting.route_limits.tight]
+pattern = "/r/tight/"
+
+[advanced_rate_limiting.route_limits.tight.limits]
+requests_per_second = 1
+burst_size = 1
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http3_carries_bodies_limits_and_hints() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start_with(backend, |config, _| {
+        config.replacen(
+            "[security]\n",
+            "[security]\ntrust_loopback = false\nmax_request_size = 65536\n",
+            1,
+        ) + LIMITS
+    })
+    .await;
+    let browser = [
+        ("user-agent", "Mozilla/5.0 (e2e)"),
+        ("accept", "text/html"),
+        ("sec-fetch-dest", "document"),
+        ("sec-fetch-mode", "navigate"),
+    ];
+    let client = [("user-agent", "Mozilla/5.0 (e2e)"), ("accept", "*/*")];
+
+    // A page load, its hints sent first
+    let (status, _, body) = proxy.h3("/", &browser).await;
+    assert_eq!(status, StatusCode::OK, "{}", proxy.log());
+    assert_eq!(&body[..], b"<p>hello from the backend</p>");
+
+    // A body reaches the backend whole, over HTTP/3 and HTTP/2
+    let payload = Bytes::from(vec![b'a'; 20_000]);
+    let (status, _, body) = proxy
+        .h3_send("POST", "/r/body/upload", &client, payload.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", proxy.log());
+    assert_eq!(&body[..], b"got 20000 bytes");
+    let (status, _, body) = proxy
+        .tcp_request(
+            Ipv4Addr::LOCALHOST,
+            true,
+            "POST",
+            "localhost",
+            "/r/body/upload",
+            &client,
+            payload,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"got 20000 bytes");
+
+    // One past the limit is refused on both
+    let big = Bytes::from(vec![b'a'; 100_000]);
+    let (status, _, _) = proxy
+        .h3_send("POST", "/r/body/upload", &client, big.clone())
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "over HTTP/3");
+    let (status, _, _) = proxy
+        .tcp_request(
+            Ipv4Addr::LOCALHOST,
+            true,
+            "POST",
+            "localhost",
+            "/r/body/upload",
+            &client,
+            big,
+        )
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "over HTTP/2");
+
+    // The route's own rate limit
+    let mut limited = false;
+    for _ in 0..6 {
+        let (status, headers, _) = proxy.h3("/r/tight/", &client).await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            assert!(headers.get("retry-after").is_some(), "when to come back");
+            limited = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert!(
+        limited,
+        "a route held to one request a second\n{}",
+        proxy.log()
+    );
+
+    // The speed test over HTTP/3: a download, and an upload metered by its test
+    let (status, _, body) = proxy
+        .h3("/speedtest/tcp-download.php?size=70000", &client)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.len(), 70_000);
+    let test = "0f1e2d3c4b5a69780f1e2d3c4b5a6978";
+    let (status, _, body) = proxy
+        .h3_send(
+            "POST",
+            &format!("/speedtest/tcp-upload-stream?test={test}"),
+            &client,
+            Bytes::from(vec![b'u'; 40_000]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+}
+
+/// A process killed when the test that started it ends
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Pebble, Let's Encrypt's test ACME server, from `PEBBLE_BIN`, serving its
+/// directory on loopback with a certificate from a CA of the test's own, and
+/// every challenge valid: the directory's URL and the CA's PEM
+async fn pebble(pebble_bin: &std::ffi::OsStr, dir: &Path) -> (Running, String, PathBuf) {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let mut leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    leaf_params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress(Ipv4Addr::LOCALHOST.into()));
+    let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+    let ca = dir.join("directory-ca.pem");
+    std::fs::write(&ca, ca_cert.pem()).unwrap();
+    std::fs::write(dir.join("pebble.pem"), leaf.pem()).unwrap();
+    std::fs::write(dir.join("pebble.key"), leaf_key.serialize_pem()).unwrap();
+    let (port, management) = (free_port(), free_port());
+    let config = serde_json::json!({
+        "pebble": {
+            "listenAddress": format!("127.0.0.1:{port}"),
+            "managementListenAddress": format!("127.0.0.1:{management}"),
+            "certificate": dir.join("pebble.pem"),
+            "privateKey": dir.join("pebble.key"),
+            "httpPort": free_port(),
+            "tlsPort": free_port(),
+            "ocspResponderURL": "",
+            "externalAccountBindingRequired": false,
+            "retryAfter": {"authz": 1, "order": 1},
+            "profiles": {
+                "default": {"description": "e2e", "validityPeriod": 7_776_000},
+                "shortlived": {"description": "e2e", "validityPeriod": 518_400},
+            },
+        }
+    });
+    let config_path = dir.join("pebble.json");
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let log = std::fs::File::create(dir.join("pebble.log")).unwrap();
+    let child = Command::new(pebble_bin)
+        .arg("-config")
+        .arg(&config_path)
+        .env("PEBBLE_VA_ALWAYS_VALID", "1")
+        .env("PEBBLE_VA_NOSLEEP", "1")
+        .env("PEBBLE_WFE_NONCEREJECT", "0")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let running = Running(child);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .is_err()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "Pebble did not come up:\n{}",
+            std::fs::read_to_string(dir.join("pebble.log")).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    (running, format!("https://127.0.0.1:{port}/dir"), ca)
+}
+
+/// The proxy as an ACME client of a CA whose directory a private root signs:
+/// it makes an account, orders, writes the certificate, and serves it
+#[tokio::test(flavor = "multi_thread")]
+async fn acme_obtains_a_certificate_and_serves_it() {
+    let Some(pebble_bin) = std::env::var_os("PEBBLE_BIN") else {
+        assert!(
+            std::env::var_os("E2E_REQUIRE_PEBBLE").is_none(),
+            "PEBBLE_BIN names the Pebble binary this run requires"
+        );
+        eprintln!("skipped: PEBBLE_BIN names no Pebble binary");
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let (_pebble, directory, ca) = pebble(&pebble_bin, work.path()).await;
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start_with(backend, |config, dir| {
+        let d = dir.display();
+        config
+            + &format!(
+                "\n[acme]\nenabled = true\ndirectory_url = \"{directory}\"\n\
+                 directory_ca = \"{}\"\ndomains = [\"e2e.test\"]\n\
+                 email = \"e2e@example.test\"\naccept_tos = true\n\
+                 account_path = \"{d}/acme/account.json\"\ncerts_path = \"{d}\"\n\
+                 certificate_transparency = false\nuse_ecdsa = true\n",
+                ca.display()
+            )
+    })
+    .await;
+    let issued = proxy.dir.path().join("e2e.test.crt");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !issued.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "no certificate\nproxy:\n{}\npebble:\n{}",
+            proxy.log(),
+            std::fs::read_to_string(work.path().join("pebble.log")).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        proxy.dir.path().join("acme/account.json").exists(),
+        "the account is kept"
+    );
+    let pem = std::fs::read(&issued).unwrap();
+    let leaf = {
+        use rustls::pki_types::pem::PemObject as _;
+        rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+            .next()
+            .unwrap()
+            .unwrap()
+    };
+    // Served under its name, at once, with no restart
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !proxy.serves("e2e.test", leaf.clone()).await {
+        assert!(Instant::now() < deadline, "served\n{}", proxy.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (status, body) = proxy.admin_get("/acme").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("e2e.test"));
 }

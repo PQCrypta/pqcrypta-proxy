@@ -19,6 +19,7 @@ build until this reference says so too.
 - [Media over QUIC](#media-over-quic)
 - [HTTP/3 Advanced Features](#http3-advanced-features)
 - [TLS Configuration](#tls-configuration)
+- [ACME](#acme)
 - [HTTP Redirect](#http-redirect)
 - [Security Headers](#security-headers)
 - [Post-Quantum Cryptography](#post-quantum-cryptography)
@@ -376,6 +377,62 @@ as_type = "style"
 
 ---
 
+## ACME
+
+```toml
+[acme]
+```
+
+Certificates from an ACME CA (RFC 8555), each domain its own pair in
+`certs_path`, renewed when the CA's renewal information says (ARI, RFC 9773)
+and served at once by every listener. README's
+[ACME Certificate Automation](../README.md#acme-certificate-automation) tells
+how it runs.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | bool | `false` | Obtain and renew certificates |
+| `directory_url` | string | `"https://acme-v02.api.letsencrypt.org/directory"` | The CA's ACME directory |
+| `directory_ca` | path? | `null` | PEM certificates the ACME server's own TLS certificate is verified against, in place of the system's roots: a private or internally hosted CA (step-ca, Pebble) |
+| `email` | string? | `null` | The account's contact address |
+| `domains` | array[string] | `[]` | One certificate each; a wildcard (`*.example.com`) is validated by DNS |
+| `ip_addresses` | map[string, array[IP]] | `{}` | Addresses a domain's certificate names beside it (RFC 8738), keyed by a domain in `domains` |
+| `ip_profile` | string | `"shortlived"` | The CA's profile for a certificate that names addresses |
+| `account_path` | path | `"/etc/pqcrypta/acme/account.json"` | Where the account's key and URL are kept |
+| `certs_path` | path | `"/etc/pqcrypta/certs"` | Where `{domain}.crt` and `{domain}.key` are written |
+| `renewal_days` | u32 | `30` | Without ARI: renew this long before expiry, or a third of the lifetime before if that is less |
+| `check_interval_hours` | u32 | `12` | How often the certificates are checked, sooner when a renewal falls due |
+| `staging` | bool | `false` | Let's Encrypt's staging directory in place of `directory_url` |
+| `accept_tos` | bool | `true` | Agree to the CA's terms of service when the account is made |
+| `challenge_type` | string | `"http-01"` | `http-01` (answered on the HTTP port) or `dns-01` (through `[acme.dns_update]`) |
+| `http_port` | u16 | `80` | The port HTTP-01 challenges are answered on |
+| `eab_kid` | string? | `null` | External Account Binding key ID (ZeroSSL; optional for Let's Encrypt) |
+| `eab_hmac_key` | secret? | `null` | Its HMAC key ([Secrets](#secrets)) |
+| `key_size` | u32 | `2048` | RSA key size, when `use_ecdsa` is false |
+| `use_ecdsa` | bool | `false` | ECDSA keys in place of RSA |
+| `ecdsa_curve` | string | `"P-384"` | `P-384` or `P-256` |
+| `certificate_transparency` | bool | `true` | Submit each new certificate to CT logs |
+| `ct_logs` | array[string] | `[]` | The logs to submit to; empty, chosen from `ct_log_list` |
+| `ct_log_list` | string | `"https://www.gstatic.com/ct/log_list/v3/log_list.json"` | The live CT log list |
+
+Where DNS-01 records are written, for `challenge_type = "dns-01"` and every
+wildcard domain; absent, there is no DNS-01:
+
+```toml
+[acme.dns_update]
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `server` | string | required | The server that takes the UPDATE (RFC 2136): the primary, or a secondary that forwards it |
+| `key_name` | string | required | The TSIG key's name, as that server knows it |
+| `algorithm` | string | `"hmac-sha256"` | `hmac-sha256` or `hmac-sha512` (RFC 8945) |
+| `secret_file` | path | required | The key's secret, base64, readable by the proxy alone |
+| `propagation_timeout_secs` | u64 | `120` | How long every authoritative server has to serve the record before the order is given up |
+| `ttl` | u32 | `60` | The record's TTL |
+
+---
+
 ## HTTP Redirect
 
 ```toml
@@ -386,7 +443,9 @@ as_type = "style"
 |--------|------|---------|-------------|
 | `enabled` | bool | `true` | Enable HTTP redirect server on port 80 |
 | `port` | u16 | `80` | HTTP port to listen on |
-| `redirect_to_https` | bool | `true` | Redirect all HTTP requests to HTTPS (301 permanent) |
+| `redirect_to_https` | bool | `true` | Redirect plain HTTP requests to HTTPS; false refuses them (ACME challenges are answered either way) |
+| `redirect_status` | u16 | `308` | The redirect's status: 301, 302, 307 or 308. 307 and 308 keep the method and body; 301 and 302 let a client turn a POST into a GET |
+| `allowed_domains` | array[string] | `[]` | The hosts a redirect may name; a request for any other gets 400 rather than a redirect to a host it chose. Empty: any |
 
 ---
 
@@ -707,17 +766,23 @@ ML-inspired anomaly detection that learns normal traffic patterns.
 ### Per-Route Rate Limits
 
 ```toml
-[advanced_rate_limiting.route_limits.ROUTE_NAME]
+[advanced_rate_limiting.route_limits.NAME]
 ```
+
+A limit applies to every request whose path its `pattern` matches, whatever
+route serves it (where several patterns match, the longest); a limit with no
+`pattern` applies to every request of the route `NAME` names, and a
+configuration whose `NAME` is then no route's is refused. Each limit counts its
+requests apart from the global limits and from every other limit.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `pattern` | string | required | Route pattern (path prefix or regex) |
+| `pattern` | string? | `null` | The paths the limit applies to: a prefix (`/api/login`), or a regular expression when it starts with `^` (`^/api/v[0-9]+/login$`), compiled at load and refused there if it is not one |
 | `key_override` | string? | `null` | Override key resolution for this route |
 | `exempt_keys` | array[string] | `[]` | Addresses or verified JWT subjects exempt from rate limiting. A value a client writes or can imitate earns no exemption, and such a `key_override` with `exempt_keys` is refused at load |
 
 ```toml
-[advanced_rate_limiting.route_limits.ROUTE_NAME.limits]
+[advanced_rate_limiting.route_limits.NAME.limits]
 ```
 
 | Option | Type | Default | Description |

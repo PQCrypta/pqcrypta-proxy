@@ -696,26 +696,23 @@ async fn connect_refusal(
 
     let route = route?;
     // The route's own rate limit, as an ordinary request on it is held to
-    if let Some(name) = &route.name {
-        if config
-            .advanced_rate_limiting
-            .route_limits
-            .contains_key(name.as_str())
+    if let Some(limit) = config
+        .advanced_rate_limiting
+        .route_limit_for(route.name.as_deref(), path)
+    {
+        let context = crate::rate_limiter::build_context_from_request(
+            ip,
+            request.headers(),
+            path,
+            request.method().as_str(),
+            fingerprint.ja3_hash.clone(),
+            fingerprint.ja4_hash.clone(),
+            Some(limit.to_string()),
+        );
+        if let crate::rate_limiter::RateLimitResult::Limited { .. } =
+            advanced_rate_limiter.check(&context).await
         {
-            let context = crate::rate_limiter::build_context_from_request(
-                ip,
-                request.headers(),
-                path,
-                request.method().as_str(),
-                fingerprint.ja3_hash.clone(),
-                fingerprint.ja4_hash.clone(),
-                Some(name.clone()),
-            );
-            if let crate::rate_limiter::RateLimitResult::Limited { .. } =
-                advanced_rate_limiter.check(&context).await
-            {
-                return refuse(http::StatusCode::TOO_MANY_REQUESTS);
-            }
+            return refuse(http::StatusCode::TOO_MANY_REQUESTS);
         }
     }
     // The route's gates: mTLS, HMAC proof-of-possession and the rest, over
