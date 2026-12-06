@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.32.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.31.2...v0.32.0) (2026-12-06)
+
+
+### Features
+
+* **challenge:** the interstitial in the browser's language, from operator translations (security.challenge.translations), with Vary: Accept-Language ([fe72525](https://github.com/PQCrypta/pqcrypta-proxy/commit/fe725255084fe11d085f1a28a683911e73cbe8d6))
+* **conformance:** h3-conformance --jobs drives tests at once, and --ca trusts a private CA for the suite's pages ([fe72525](https://github.com/PQCrypta/pqcrypta-proxy/commit/fe725255084fe11d085f1a28a683911e73cbe8d6))
+* **release:** each release attaches a CycloneDX bill of materials attested against its binary, is tagged with a signed tag, and is rebuilt independently to the same bytes ([3830e51](https://github.com/PQCrypta/pqcrypta-proxy/commit/3830e5129d89c90b1f3a4813505fb2ea2beb68ed))
+* **security:** crawler_ranges_cache names where the published crawler ranges are cached ([fe72525](https://github.com/PQCrypta/pqcrypta-proxy/commit/fe725255084fe11d085f1a28a683911e73cbe8d6))
+* **security:** trust_loopback; zero_trust_mode requires it off, and every listener's connection-limit exemption follows it ([fe72525](https://github.com/PQCrypta/pqcrypta-proxy/commit/fe725255084fe11d085f1a28a683911e73cbe8d6))
+
+
+### Bug Fixes
+
+* **admin:** /acme/renew and /ocsp/refresh answer a cooldown with 429 and Retry-After, and an unconfigured service with 503 ([fe72525](https://github.com/PQCrypta/pqcrypta-proxy/commit/fe725255084fe11d085f1a28a683911e73cbe8d6))
+* **admin:** every admin API request body refuses fields it does not define ([3830e51](https://github.com/PQCrypta/pqcrypta-proxy/commit/3830e5129d89c90b1f3a4813505fb2ea2beb68ed))
+* **cli:** --test-certificates creates its directory, readable by its owner alone ([fe72525](https://github.com/PQCrypta/pqcrypta-proxy/commit/fe725255084fe11d085f1a28a683911e73cbe8d6))
+* **conformance:** h3-conformance drives a suite whose pages are on a port of their own ([fe72525](https://github.com/PQCrypta/pqcrypta-proxy/commit/fe725255084fe11d085f1a28a683911e73cbe8d6))
+* **pentests:** every finding is recorded and counted, and the old-TLS, SSTI, file-upload, gRPC, SRI and timing tests test what they name ([fe72525](https://github.com/PQCrypta/pqcrypta-proxy/commit/fe725255084fe11d085f1a28a683911e73cbe8d6))
+* **proxy:** a backend's 101 to a request that asked for no upgrade is a 502, and its connection is not reused ([fe72525](https://github.com/PQCrypta/pqcrypta-proxy/commit/fe725255084fe11d085f1a28a683911e73cbe8d6))
+* **startup:** the attestation's probes send a PROXY v2 LOCAL header where loopback is a trusted PROXY source ([fe72525](https://github.com/PQCrypta/pqcrypta-proxy/commit/fe725255084fe11d085f1a28a683911e73cbe8d6))
+* **tls:** HTTP/3 and the rustls TCP listener serve the configured primary certificate whatever its files are named, under every name it carries ([fe72525](https://github.com/PQCrypta/pqcrypta-proxy/commit/fe725255084fe11d085f1a28a683911e73cbe8d6))
+
 ## [0.31.2](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.31.1...v0.31.2) (2026-12-06)
 
 
