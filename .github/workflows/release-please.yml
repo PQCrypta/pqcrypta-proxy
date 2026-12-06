@@ -79,11 +79,13 @@ jobs:
     if: always() && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     # Attaches the binary and its signed build provenance to the draft
-    # release and publishes it. The provenance is signed keylessly: Sigstore's
-    # Fulcio issues a short-lived certificate for this workflow's OIDC
-    # identity, and the signature goes into its public transparency log.
+    # release; `publish` publishes it. The provenance is signed keylessly:
+    # Sigstore's Fulcio issues a short-lived certificate for this workflow's
+    # OIDC identity, and the signature goes into its public transparency log.
+    outputs:
+      sha256: ${{ steps.digest.outputs.sha256 }}
     permissions:
-      contents: write  # upload to the draft release and publish it
+      contents: write  # upload to the draft release
       id-token: write  # the Sigstore identity the attestations are signed with
       attestations: write  # store the provenance and SBOM attestations
     env:
@@ -160,10 +162,9 @@ jobs:
           target/release/pqcrypta-proxy.intoto.jsonl
           target/release/pqcrypta-proxy.cdx.json
 
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$TAG" --draft=false
+      - name: The binary's digest, for the independent rebuild
+        id: digest
+        run: echo "sha256=$(sha256sum target/release/pqcrypta-proxy | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
   # The release's container image: built, run (its binary must name the
   # release's commit), then pushed to the GitHub Container Registry under the
@@ -228,16 +229,19 @@ jobs:
   # API, and this replaces it with an annotated tag on the same commit, signed
   # by gitsign with this workflow's Sigstore identity, the identity that signs
   # the provenance. `gitsign verify-tag` checks it (README, "Release binary").
+  # The release's tag, signed while the release is a draft: published, an
+  # immutable release's tag cannot be replaced, so the signed tag goes
+  # first and `publish` waits for it
   tag:
     name: Signed tag
-    needs: [release-please, binary]
-    if: needs.release-please.outputs.release_created == 'true'
+    needs: release-please
+    if: always() && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: write  # replace the release's tag with the signed one
       id-token: write  # the Sigstore identity gitsign signs with
     env:
-      TAG: ${{ needs.release-please.outputs.tag_name }}
+      TAG: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -259,16 +263,16 @@ jobs:
           git push --force "https://x-access-token:${GH_TOKEN}@github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG"
 
   # The release rebuilt on a fresh runner from the tag alone, and its digest
-  # compared with the binary the release published: a build anyone with the
+  # compared with the binary the release carries: a build anyone with the
   # tag and the toolchain it pins makes bit for bit, not one only this run
-  # could have made
+  # could have made. The release is published only when it is.
   rebuild:
     name: Rebuilt independently, compared
     needs: [release-please, binary]
     if: always() && needs.binary.result == 'success'
     runs-on: ubuntu-latest
     permissions:
-      contents: read  # check out the tag and download the release
+      contents: read  # check out the tag
     env:
       TAG: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
     steps:
@@ -289,19 +293,35 @@ jobs:
           OPENSSL_LIBS: "ssl:crypto:brotlienc:brotlidec:brotlicommon:zstd:z"
         run: cargo build --release --locked
 
-      - name: The same bytes as the published binary
+      - name: The same bytes as the release's binary
         env:
-          GH_TOKEN: ${{ github.token }}
+          RELEASED: ${{ needs.binary.outputs.sha256 }}
         run: |
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern pqcrypta-proxy --dir "$RUNNER_TEMP/published"
-          published=$(sha256sum "$RUNNER_TEMP/published/pqcrypta-proxy" | cut -d' ' -f1)
           rebuilt=$(sha256sum target/release/pqcrypta-proxy | cut -d' ' -f1)
           {
             echo "## Reproducible build of $TAG"
             echo
             echo "| Binary | SHA-256 |"
             echo "|--------|---------|"
-            echo "| Published | \`$published\` |"
+            echo "| The release's | \`$RELEASED\` |"
             echo "| Rebuilt here | \`$rebuilt\` |"
           } >> "$GITHUB_STEP_SUMMARY"
-          test "$published" = "$rebuilt"
+          test -n "$RELEASED" && test "$RELEASED" = "$rebuilt"
+
+  # Published last: once its tag is signed and its binary has been rebuilt
+  # to the same bytes elsewhere. Published, an immutable release changes no
+  # more, so nothing that could still fail comes after this.
+  publish:
+    name: Publish the release
+    needs: [release-please, binary, tag, rebuild]
+    if: always() && needs.binary.result == 'success' && needs.tag.result == 'success' && needs.rebuild.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # publish the draft release
+    env:
+      TAG: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
+    steps:
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
