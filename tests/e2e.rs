@@ -163,6 +163,9 @@ fn configuration(
 [server]
 bind_address = "127.0.0.1"
 request_id_header = "x-request-id"
+# Loopback is the load balancer: every connection says, in a PROXY header,
+# which client it carries, so a test can be a client from outside
+proxy_protocol_trusted = ["127.0.0.1/32"]
 udp_port = {https}
 additional_ports = []
 webtransport_port = {https}
@@ -204,6 +207,13 @@ crawler_ranges_cache = "{d}/crawler-ranges.json"
 enabled = true
 mode = "block"
 
+[security.challenge]
+enabled = true
+max_number = 2000
+
+[security.challenge.translations.de]
+title = "Ihr Browser wird geprüft"
+
 [cache]
 enabled = true
 
@@ -218,6 +228,18 @@ host = "localhost"
 path_prefix = "/"
 backend = "app"
 allow_http11 = true
+
+# Every page load asks for a pass
+[[routes]]
+name = "guarded"
+host = "localhost"
+path_prefix = "/guarded"
+backend = "app"
+allow_http11 = true
+priority = 10
+
+[routes.security]
+challenge = true
 
 # HTTP/2 and HTTP/3 only, the default: HTTP/1.1 is told to upgrade
 [[routes]]
@@ -303,11 +325,20 @@ impl Proxy {
         tls
     }
 
-    async fn tls_stream(
+    /// A TLS connection carrying a client at `client`, as a load balancer in
+    /// front says in a PROXY header
+    async fn tls_stream_from(
         &self,
+        client: Ipv4Addr,
         alpn: &[u8],
     ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
-        let tcp = tokio::net::TcpStream::connect(self.https).await.unwrap();
+        use tokio::io::AsyncWriteExt as _;
+        let mut tcp = tokio::net::TcpStream::connect(self.https).await.unwrap();
+        let header = format!(
+            "PROXY TCP4 {client} 127.0.0.1 40000 {}\r\n",
+            self.https.port()
+        );
+        tcp.write_all(header.as_bytes()).await.unwrap();
         tokio_rustls::TlsConnector::from(Arc::new(self.client_tls(alpn)))
             .connect(
                 rustls::pki_types::ServerName::try_from("localhost").unwrap(),
@@ -324,8 +355,20 @@ impl Proxy {
         path: &str,
         headers: &[(&str, &str)],
     ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+        self.tcp_from(Ipv4Addr::LOCALHOST, http2, path, headers)
+            .await
+    }
+
+    /// The same from a client at `client`
+    async fn tcp_from(
+        &self,
+        client: Ipv4Addr,
+        http2: bool,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
         let stream = TokioIo::new(
-            self.tls_stream(if http2 { b"h2" } else { b"http/1.1" })
+            self.tls_stream_from(client, if http2 { b"h2" } else { b"http/1.1" })
                 .await,
         );
         let mut builder = Request::builder().uri(if http2 {
@@ -854,4 +897,154 @@ async fn the_command_line_validates_and_reports() {
     assert!(std::fs::read_to_string(&unit)
         .unwrap()
         .contains(&proxy.https.port().to_string()));
+}
+
+/// A client from outside, not one of the addresses always trusted
+const OUTSIDE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_waf_blocks_an_injection_from_outside() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start(backend).await;
+    // A browser: a client from outside that does not look like one is
+    // refused as automated before the WAF reads its request
+    let browser = [("user-agent", "Mozilla/5.0 (e2e)"), ("accept", "text/html")];
+    assert_eq!(
+        proxy.tcp_from(OUTSIDE, true, "/?id=42", &browser).await.0,
+        StatusCode::OK,
+        "an ordinary query from outside passes\n{}",
+        proxy.log()
+    );
+    let attack = "/?id=1%27%20OR%20%271%27%3D%271";
+    for http2 in [false, true] {
+        let (status, headers, _) = proxy.tcp_from(OUTSIDE, http2, attack, &browser).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "http2={http2}\n{}",
+            proxy.log()
+        );
+        assert_eq!(
+            headers.get("x-waf-block").unwrap(),
+            "1",
+            "the WAF's refusal"
+        );
+    }
+    // The same request from the trusted load balancer's own address is not the WAF's
+    assert_eq!(proxy.tcp(true, attack, &browser).await.0, StatusCode::OK);
+}
+
+/// The interstitial's challenge, `data-challenge` unescaped and parsed
+fn challenge_of(page: &str) -> serde_json::Value {
+    let start = page.find("data-challenge=\"").unwrap() + "data-challenge=\"".len();
+    let end = start + page[start..].find('"').unwrap();
+    let json = page[start..end]
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    serde_json::from_str(&json).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_from_outside_solves_the_challenge_in_its_language_and_passes() {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start(backend).await;
+    let browser = [
+        ("accept", "text/html"),
+        ("sec-fetch-mode", "navigate"),
+        ("user-agent", "Mozilla/5.0 (e2e)"),
+    ];
+    let mut asking = browser.to_vec();
+    asking.push(("accept-language", "de-AT, en;q=0.5"));
+    let (status, headers, body) = proxy
+        .tcp_from(OUTSIDE, true, "/guarded/page", &asking)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{}", proxy.log());
+    let page = String::from_utf8_lossy(&body).to_string();
+    assert!(
+        page.contains("lang=\"de\""),
+        "the browser's language:\n{page}"
+    );
+    assert!(page.contains("Ihr Browser wird geprüft"));
+    assert!(
+        page.contains("This check needs JavaScript"),
+        "English where the translation is silent"
+    );
+    assert_eq!(headers.get("vary").unwrap(), "accept-language");
+    assert!(headers.get("content-security-policy").is_some());
+    // The proof of work, as the page's worker does it
+    let challenge = challenge_of(&page);
+    let salt = challenge["salt"].as_str().unwrap();
+    let target = challenge["challenge"].as_str().unwrap();
+    let number = (0..=challenge["maxnumber"].as_u64().unwrap())
+        .find(|n| hex::encode(sha2::Sha256::digest(format!("{salt}{n}"))) == target)
+        .unwrap();
+    let solution = serde_json::json!({
+        "algorithm": challenge["algorithm"],
+        "challenge": target,
+        "number": number,
+        "salt": salt,
+        "signature": challenge["signature"],
+    });
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(solution.to_string());
+    let pass =
+        format!("/.well-known/pqcrypta-challenge/pass?solution={encoded}&return=%2Fguarded%2Fpage");
+    let (status, headers, _) = proxy.tcp_from(OUTSIDE, true, &pass, &browser).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{}", proxy.log());
+    assert_eq!(headers.get("location").unwrap(), "/guarded/page");
+    let cookie = headers.get("set-cookie").unwrap().to_str().unwrap();
+    assert!(
+        cookie.contains("HttpOnly") && cookie.contains("Secure"),
+        "{cookie}"
+    );
+    let cookie = cookie.split(';').next().unwrap().to_string();
+    // With the pass, the backend's own answer; without it, the interstitial again
+    let mut passing = browser.to_vec();
+    passing.push(("cookie", &cookie));
+    let (status, _, body) = proxy
+        .tcp_from(OUTSIDE, true, "/guarded/page", &passing)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{}", proxy.log());
+    assert_eq!(&body[..], b"not here");
+    assert_eq!(
+        proxy
+            .tcp_from(OUTSIDE, true, "/guarded/page", &browser)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    // A pass is bound to its browser: another User-Agent with the same cookie is asked again
+    let other = [
+        ("accept", "text/html"),
+        ("sec-fetch-mode", "navigate"),
+        ("user-agent", "curl/8"),
+        ("cookie", cookie.as_str()),
+    ];
+    assert_eq!(
+        proxy
+            .tcp_from(OUTSIDE, true, "/guarded/page", &other)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    // The page's script is served beside it
+    let (status, headers, _) = proxy
+        .tcp_from(
+            OUTSIDE,
+            true,
+            "/.well-known/pqcrypta-challenge/challenge.js",
+            &browser,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("javascript"));
 }
