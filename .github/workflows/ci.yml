@@ -127,6 +127,7 @@ jobs:
       # Install OpenSSL on Windows using vcpkg for reliable paths
       - name: Install OpenSSL (Windows)
         if: matrix.os == 'windows-latest'
+        shell: pwsh
         run: |
           vcpkg install openssl:x64-windows-static-md
           echo "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md" >> $env:GITHUB_ENV
@@ -138,9 +139,11 @@ jobs:
         run: |
           brew install openssl@3
           OPENSSL_PREFIX=$(brew --prefix openssl@3)
-          echo "OPENSSL_DIR=$OPENSSL_PREFIX" >> $GITHUB_ENV
-          echo "OPENSSL_LIB_DIR=$OPENSSL_PREFIX/lib" >> $GITHUB_ENV
-          echo "OPENSSL_INCLUDE_DIR=$OPENSSL_PREFIX/include" >> $GITHUB_ENV
+          {
+            echo "OPENSSL_DIR=$OPENSSL_PREFIX"
+            echo "OPENSSL_LIB_DIR=$OPENSSL_PREFIX/lib"
+            echo "OPENSSL_INCLUDE_DIR=$OPENSSL_PREFIX/include"
+          } >> "$GITHUB_ENV"
 
       - name: Build
         shell: bash
@@ -183,9 +186,11 @@ jobs:
         run: |
           brew install openssl@3
           OPENSSL_PREFIX=$(brew --prefix openssl@3)
-          echo "OPENSSL_DIR=$OPENSSL_PREFIX" >> $GITHUB_ENV
-          echo "OPENSSL_LIB_DIR=$OPENSSL_PREFIX/lib" >> $GITHUB_ENV
-          echo "OPENSSL_INCLUDE_DIR=$OPENSSL_PREFIX/include" >> $GITHUB_ENV
+          {
+            echo "OPENSSL_DIR=$OPENSSL_PREFIX"
+            echo "OPENSSL_LIB_DIR=$OPENSSL_PREFIX/lib"
+            echo "OPENSSL_INCLUDE_DIR=$OPENSSL_PREFIX/include"
+          } >> "$GITHUB_ENV"
 
       - name: Setup OpenSSL (Linux)
         if: matrix.os == 'ubuntu-latest'
@@ -507,9 +512,11 @@ jobs:
   # Each commit a pull request brings is signed off by its author: the
   # Developer Certificate of Origin (CONTRIBUTING.md#sign-off). Bots' commits
   # (Release Please, Dependabot) are the project's own tooling.
+  # On a pull request, its commits; on a branch the release PR checks start
+  # (release-pr-checks.yml), the commits it adds to main.
   dco:
     name: Sign-off (DCO)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -519,8 +526,9 @@ jobs:
       - name: Every commit signed off by its author
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          [ -n "$BASE" ] || BASE=$(git merge-base origin/main "$HEAD")
           status=0
           while read -r sha; do
             email=$(git log -1 --format=%ae "$sha")

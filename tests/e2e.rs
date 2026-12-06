@@ -1088,8 +1088,9 @@ impl Proxy {
         wtransport::Connection,
     ) {
         let config = wtransport::ClientConfig::builder()
-            .with_bind_default()
+            .with_bind_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .with_custom_tls(self.client_tls(b"h3"))
+            .dns_resolver(ToProxy(self.https))
             .build();
         let endpoint = wtransport::Endpoint::client(config).unwrap();
         let url = format!("https://localhost:{}{path}", self.https.port());
@@ -1098,6 +1099,18 @@ impl Proxy {
             .expect("the session opens in time")
             .unwrap_or_else(|e| panic!("{path}: {e}\n{}", self.log()));
         (endpoint, conn)
+    }
+}
+
+/// A name resolver for which every name is the test proxy: `localhost` may
+/// resolve to `::1` first, where it does not listen
+#[derive(Debug)]
+struct ToProxy(SocketAddr);
+
+impl wtransport::config::DnsResolver for ToProxy {
+    fn resolve(&self, _host: &str) -> std::pin::Pin<Box<dyn wtransport::config::DnsLookupFuture>> {
+        let addr = self.0;
+        Box::pin(async move { Ok(Some(addr)) })
     }
 }
 
@@ -1307,6 +1320,7 @@ async fn the_telemetry_wall_streams_and_takes_its_commands() {
         .collect();
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap().await.unwrap();
+    let mut first = true;
     for (command, ok) in [
         (
             serde_json::json!({"cmd": "impair", "channel": "ch3", "type": "delay_ms", "intensity": 50.0}),
@@ -1332,6 +1346,14 @@ async fn the_telemetry_wall_streams_and_takes_its_commands() {
         (serde_json::json!({"cmd": "dance"}), false),
     ] {
         send.write_all(&wt_frame(&command)).await.unwrap();
+        if std::mem::take(&mut first) {
+            // The control stream opens with what the session is
+            let info = wt_read_frame(&mut recv).await;
+            assert_eq!(info["stream_type"], "session_info", "{info}");
+            assert_eq!(info["protocol"], "telemetry/2");
+            assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(info["channels"].as_array().unwrap().len(), 6);
+        }
         let ack = wt_read_frame(&mut recv).await;
         assert_eq!(ack["type"], "ack", "{command} → {ack}");
         assert_eq!(ack["ok"], ok, "{command} → {ack}");

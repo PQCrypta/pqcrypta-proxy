@@ -56,25 +56,22 @@ jobs:
   # The release PR is opened and updated with this workflow's GITHUB_TOKEN,
   # and GitHub starts no workflow for a push made with that token, so its
   # commit would merge with none of the checks main requires behind it. A
-  # workflow_dispatch made with the same token does start one: CI, CodeQL,
-  # the dependency audit and the secret scan run on the release branch, and
-  # their checks are on the commit the PR merges.
+  # workflow_dispatch made with the same token does start one:
+  # release-pr-checks.yml runs the required checks on the release branch and
+  # reports them on the commit the PR merges.
   release-pr-checks:
     name: The required checks on the release PR
     needs: release-please
     if: needs.release-please.outputs.prs_created == 'true'
     runs-on: ubuntu-latest
     permissions:
-      actions: write  # start the required checks' workflows on the release branch
+      actions: write  # start release-pr-checks.yml on the release branch
     steps:
       - name: Start them on the release branch
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ fromJSON(needs.release-please.outputs.pr).headBranchName }}
-        run: |
-          for workflow in ci.yml codeql.yml cargo-deny.yml secret-scan.yml; do
-            gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
-          done
+        run: gh workflow run release-pr-checks.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
 
   binary:
     name: Release binary
