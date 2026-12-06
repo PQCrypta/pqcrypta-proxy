@@ -137,9 +137,25 @@ struct Proxy {
     cert_der: rustls::pki_types::CertificateDer<'static>,
 }
 
+/// A test that ends without stopping its proxy stops it here the same way:
+/// SIGTERM, so it shuts down as it does in service (and an instrumented build
+/// writes its profile), and SIGKILL only if it has not exited in 30 s
 impl Drop for Proxy {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
+            if let Ok(id) = i32::try_from(child.id()) {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(id),
+                    nix::sys::signal::Signal::SIGTERM,
+                );
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < deadline {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
