@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2025-2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# The challenge interstitial's English text, the template for a translation:
+# copy it to <tag>.toml (a BCP 47 tag: de, fr, pt-BR, zh-Hant), translate
+# each value, and keep {percent} and {seconds} as they are. An operator copies
+# a file's keys into the proxy's configuration under
+# [security.challenge.translations.<tag>]; a key left out is the English one.
+
+dir = "ltr"
+title = "Checking your browser"
+explanation = "Traffic from your network looked automated, so this site asks your browser for about a second of work before it continues. Nothing is installed or kept."
+working = "Working…"
+progress = "Working… {percent}%"
+done = "Done in {seconds} s. Continuing…"
+no_script = "This check needs JavaScript. Turn it on and reload the page."
+could_not_start = "The check could not start. Reload the page to try again."
+did_not_finish = "The check did not finish. Reload the page to try again."
+could_not_run = "The check could not run in this browser. Reload the page to try again."

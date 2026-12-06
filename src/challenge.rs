@@ -1045,6 +1045,53 @@ mod tests {
         assert!(page(&issued, None).contains("<html lang=\"en\" dir=\"ltr\">"));
     }
 
+    /// docs/challenge-translations/en.toml is the English the page shows, key
+    /// for key, and every translation beside it loads and could be served
+    #[test]
+    fn the_translation_template_is_the_english_text() {
+        let template: Messages =
+            toml::from_str(include_str!("../docs/challenge-translations/en.toml")).unwrap();
+        let english = Text::of(None);
+        for (key, ours, template) in [
+            ("dir", english.dir, &template.dir),
+            ("title", english.title, &template.title),
+            ("explanation", english.explanation, &template.explanation),
+            ("working", english.working, &template.working),
+            ("progress", english.progress, &template.progress),
+            ("done", english.done, &template.done),
+            ("no_script", english.no_script, &template.no_script),
+            (
+                "could_not_start",
+                english.could_not_start,
+                &template.could_not_start,
+            ),
+            (
+                "did_not_finish",
+                english.did_not_finish,
+                &template.did_not_finish,
+            ),
+            (
+                "could_not_run",
+                english.could_not_run,
+                &template.could_not_run,
+            ),
+        ] {
+            assert_eq!(template.as_deref(), Some(ours), "{key}");
+        }
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/challenge-translations");
+        let mut translations = BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                let tag = path.file_stem().unwrap().to_string_lossy().into_owned();
+                let messages: Messages = toml::from_str(&std::fs::read_to_string(&path).unwrap())
+                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                translations.insert(tag, messages);
+            }
+        }
+        validate_translations(&translations).unwrap();
+    }
+
     #[test]
     fn a_translation_that_could_not_be_served_is_refused() {
         assert!(validate_translations(&translations()).is_ok());
