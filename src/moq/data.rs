@@ -763,6 +763,26 @@ impl From<std::io::Error> for DataError {
     }
 }
 
+impl std::fmt::Display for DataError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "the stream: {e}"),
+            Self::Session(e) => e.fmt(f),
+            Self::TooLarge => f.write_str("an object larger than this relay holds"),
+        }
+    }
+}
+
+impl std::error::Error for DataError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Session(e) => Some(e),
+            Self::TooLarge => None,
+        }
+    }
+}
+
 fn truncated(e: std::io::Error) -> DataError {
     DataError::from(e)
 }

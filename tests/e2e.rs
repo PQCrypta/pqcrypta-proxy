@@ -238,11 +238,34 @@ fn answer(req: &Request<hyper::body::Incoming>, hits: &AtomicUsize) -> Response<
 static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// The ports test proxies are given: below the kernel's ephemeral range
+/// (`ip_local_port_range`), from which it picks a port for every socket bound
+/// to port 0. A port found free there could be taken by any such socket, a
+/// test's own backend or client among them, before the proxy bound it; below
+/// the range, only a socket that names the port can take it.
+fn test_ports() -> std::ops::Range<u16> {
+    static RANGE: std::sync::OnceLock<std::ops::Range<u16>> = std::sync::OnceLock::new();
+    RANGE
+        .get_or_init(|| {
+            let ephemeral_low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+                .ok()
+                .and_then(|r| r.split_whitespace().next()?.parse::<u16>().ok())
+                .unwrap_or(32768);
+            10_000..ephemeral_low.max(10_001)
+        })
+        .clone()
+}
+
+/// A port no test proxy has, chosen at random below the ephemeral range,
+/// that TCP and UDP can both bind now
 fn free_port() -> u16 {
+    let ports = test_ports();
+    let span = u64::from(ports.end - ports.start);
     loop {
-        let tcp = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+        let offset = u16::try_from(pqcrypta_proxy::secure_random::up_to(span - 1)).unwrap();
+        let port = ports.start + offset;
+        if StdTcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+            && UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
             && HANDED_OUT.lock().unwrap().insert(port)
         {
             return port;
@@ -401,6 +424,17 @@ impl Proxy {
     /// A proxy whose configuration is the tests' own, as `edit` changes it
     /// (given the directory the proxy's files are in)
     async fn start_with(backend: SocketAddr, edit: impl FnOnce(String, &Path) -> String) -> Self {
+        Self::launch(backend, edit, |_| Vec::new()).await
+    }
+
+    /// [`Self::start_with`], the proxy run through the command `launcher`
+    /// makes from its configuration file (a program and its arguments, the
+    /// proxy and its own after them); none, the proxy alone
+    async fn launch(
+        backend: SocketAddr,
+        edit: impl FnOnce(String, &Path) -> String,
+        launcher: impl FnOnce(&Path) -> Vec<std::ffi::OsString>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         std::fs::write(dir.path().join("cert.pem"), certified.cert.pem()).unwrap();
@@ -419,7 +453,10 @@ impl Proxy {
         )
         .unwrap();
         let log = std::fs::File::create(dir.path().join("proxy.log")).unwrap();
-        let child = Command::new(BIN)
+        let mut command = launcher(&config);
+        command.push(BIN.into());
+        let child = Command::new(&command[0])
+            .args(&command[1..])
             .arg("--config")
             .arg(&config)
             .arg("--watch-config=false")
@@ -1714,12 +1751,10 @@ fn claim(ports: std::ops::Range<u16>) -> bool {
 
 /// `len` consecutive UDP ports free on loopback, the first of them returned
 fn free_udp_range(len: u16) -> u16 {
+    let ports = test_ports();
+    let span = u64::from(ports.end - ports.start - len);
     loop {
-        let base = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let base = ports.start + u16::try_from(pqcrypta_proxy::secure_random::up_to(span)).unwrap();
         let Some(end) = base.checked_add(len) else {
             continue;
         };
@@ -3677,4 +3712,123 @@ async fn sighup_reloads_the_configuration_and_keeps_the_last_good_one() {
     // And the process stops as it should
     std::fs::write(proxy.config_path(), &added).unwrap();
     assert!(proxy.stop().success());
+}
+
+/// `systemd-socket-activate`, where the host has it
+fn socket_activator() -> Option<PathBuf> {
+    [
+        "/usr/bin/systemd-socket-activate",
+        "/bin/systemd-socket-activate",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.exists())
+}
+
+/// Socket activation, as the `.socket` unit `--socket-unit` writes runs the
+/// proxy: every socket that unit lists is made before the proxy starts, the
+/// proxy takes each one rather than binding its own, and serves on them
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proxy_serves_on_the_sockets_its_socket_unit_names() {
+    let Some(activate) = socket_activator() else {
+        eprintln!("skipped: no systemd-socket-activate on this host");
+        return;
+    };
+    let (backend, _) = backend().await;
+    let proxy = Proxy::launch(
+        backend,
+        |config, _| config,
+        |config| {
+            // The unit the proxy writes for this configuration
+            let unit = config.with_file_name("pqcrypta-proxy.socket");
+            let made = Command::new(BIN)
+                .arg("--config")
+                .arg(config)
+                .arg("--socket-unit")
+                .arg(&unit)
+                .output()
+                .unwrap();
+            assert!(
+                made.status.success(),
+                "{}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+            let unit = std::fs::read_to_string(&unit).unwrap();
+            let listed = |key: &str| -> Vec<String> {
+                unit.lines()
+                    .filter_map(|l| l.strip_prefix(key))
+                    .map(str::to_string)
+                    .collect()
+            };
+            let (streams, datagrams) = (listed("ListenStream="), listed("ListenDatagram="));
+            assert!(!streams.is_empty() && !datagrams.is_empty(), "{unit}");
+            // An activator starts its command at the first communication
+            // attempt on its sockets: a datagram starts the second activator,
+            // and a connection, once that one holds its sockets, the proxy
+            let first = |addresses: &[String]| -> SocketAddr { addresses[0].parse().unwrap() };
+            let (datagram, stream) = (first(&datagrams), first(&streams));
+            std::thread::spawn(move || {
+                let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while std::time::Instant::now() < deadline {
+                    // A byte no QUIC endpoint reads as a packet
+                    let _ = udp.send_to(&[0], datagram);
+                    if std::net::TcpStream::connect_timeout(&stream, Duration::from_millis(200))
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            // The datagram sockets from one activator, the stream sockets from
+            // a second it starts, which passes the first's through. An
+            // activator starts its command with a clean environment, as a
+            // service manager does: each passes this test's on by name, so the
+            // proxy runs as it would started directly (the library path of the
+            // OpenSSL it links, the coverage profile it writes)
+            // (only the names it takes: one it refuses stops it starting
+            // anything, and a shell's exported functions are named BASH_FUNC_f%%)
+            let environment: Vec<std::ffi::OsString> = std::env::vars_os()
+                .filter(|(name, _)| {
+                    name.to_str().is_some_and(|n| {
+                        !n.starts_with(|c: char| c.is_ascii_digit())
+                            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                })
+                .flat_map(|(name, _)| ["-E".into(), name])
+                .collect();
+            let mut command: Vec<std::ffi::OsString> =
+                vec![activate.clone().into(), "--datagram".into()];
+            command.extend(environment.iter().cloned());
+            for address in &datagrams {
+                command.extend(["-l".into(), address.into()]);
+            }
+            command.push(activate.into());
+            command.extend(environment);
+            for address in &streams {
+                command.extend(["-l".into(), address.into()]);
+            }
+            command
+        },
+    )
+    .await;
+    let log = proxy.log();
+    assert!(log.contains("Socket activation:"), "{log}");
+    assert!(
+        log.contains("through the socket the service manager holds"),
+        "a listener took a passed socket\n{log}"
+    );
+    for http2 in [false, true] {
+        assert_eq!(
+            proxy.tcp(http2, "/", &[]).await.0,
+            StatusCode::OK,
+            "http2={http2}"
+        );
+    }
+    assert_eq!(
+        proxy.h3("/", &[]).await.0,
+        StatusCode::OK,
+        "over a passed UDP socket"
+    );
 }

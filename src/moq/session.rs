@@ -1186,8 +1186,10 @@ impl<T: Transport> Session<T> {
     ///
     /// FILL_PARAMETERS' own filters too, which the fill fetch takes over the
     /// subscription's: they went unchecked, so a fill ran with filters a
-    /// request would have refused. Its Location Filter is evaluated as a
-    /// FETCH's (section 3.4), where a relative one has no meaning.
+    /// request would have refused. Its Location Filter may be relative, unlike
+    /// a FETCH's: joining a track at its current group is FILL_PARAMETERS
+    /// with Relative Start 1 (section 3.5), the range resolved against
+    /// Largest Object when the fill opens (section 3.4.1, `spawn_fill`).
     fn filter_refusal(&self, params: &Params) -> Option<&'static str> {
         if let Some(why) = params.filter_error {
             return Some(why);
@@ -1196,9 +1198,6 @@ impl<T: Transport> Session<T> {
             return Some("more Ranges than MAX_FILTER_RANGES");
         }
         if let Some(fill) = params.fill.as_deref() {
-            if fill.location_filter.is_some_and(|f| f.is_relative()) {
-                return Some("a relative Location Filter in FILL_PARAMETERS");
-            }
             return self.filter_refusal(fill);
         }
         None
