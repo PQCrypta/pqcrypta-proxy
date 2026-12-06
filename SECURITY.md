@@ -21,6 +21,23 @@ against hosts you do not operate.
   affected and fixed versions and credits the reporter (unless they would
   rather not be named).
 
+## Advisories
+
+Every vulnerability fixed is published as a
+[GitHub security advisory](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories)
+that names the affected and fixed versions, with a CVE requested through
+GitHub. The fixing release's notes, on its
+[release page](https://github.com/PQCrypta/pqcrypta-proxy/releases) and in
+[CHANGELOG.md](CHANGELOG.md), list it under **Security**.
+
+## How the proxy is built to be secure
+
+[docs/SECURE-DESIGN.md](docs/SECURE-DESIGN.md) sets out the design principles
+and, for each kind of mistake a reverse proxy is known for, what counters it;
+[docs/CRYPTOGRAPHY.md](docs/CRYPTOGRAPHY.md) the algorithms, libraries,
+defaults and key lengths; [docs/SECURITY.md](docs/SECURITY.md) how to run it
+hardened.
+
 ## Supported versions
 
 Fixes are made on `main` and released as the next version; the latest release

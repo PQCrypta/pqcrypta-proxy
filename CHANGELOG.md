@@ -135,6 +135,11 @@
 ## [0.26.3](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.26.2...v0.26.3) (2026-11-29)
 
 
+### Security
+
+* [GHSA-v682-4ff3-5pjm](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories/GHSA-v682-4ff3-5pjm): The response cache stored a 304 Not Modified and served it to requests that held no copy (all versions before 0.26.3).
+* [GHSA-xfc5-32cw-xrqq](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories/GHSA-xfc5-32cw-xrqq): CRS skipped the body of a request without a Content-Length once it reached max_body_scan_bytes (all versions before 0.26.3).
+
 ### Bug Fixes
 
 * **cache:** a 304 is never stored ([bce8c55](https://github.com/PQCrypta/pqcrypta-proxy/commit/bce8c553525a77b7aa4f2fe65e9384b02044ea13))
@@ -142,6 +147,12 @@
 
 ## [0.26.2](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.26.1...v0.26.2) (2026-11-29)
 
+
+### Security
+
+* [GHSA-572v-6rjh-r9j9](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories/GHSA-572v-6rjh-r9j9): Forwarding headers a client sent about itself were passed to backends (all versions before 0.26.2).
+* [GHSA-8gjp-crm8-qg5w](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories/GHSA-8gjp-crm8-qg5w): 0-RTT replay protection could be skipped by a ClientHello split across TCP segments (all versions before 0.26.2).
+* [GHSA-86jw-h76p-26gg](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories/GHSA-86jw-h76p-26gg): A percent-encoded spelling of a path could be routed past the guard of the route that names it (all versions before 0.26.2).
 
 ### Bug Fixes
 
@@ -156,6 +167,10 @@
 
 ## [0.26.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.25.0...v0.26.0) (2026-11-28)
 
+
+### Security
+
+* [GHSA-c6c9-wxf2-mh63](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories/GHSA-c6c9-wxf2-mh63): Over TCP, a signed route's request body reached the backend before its Content-Digest was checked (versions 0.18.0 to 0.25.0).
 
 ### Features
 
@@ -408,6 +423,12 @@ WebTransport over HTTP/3 as draft-ietf-webtrans-http3-17 has it, on the QUIC lis
 ## [0.17.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.16.0...v0.17.0) (2026-11-18)
 
 
+### Security
+
+* [GHSA-xp2j-wp95-2j2f](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories/GHSA-xp2j-wp95-2j2f): A generated admin API token was written to standard error and the log (versions 0.3.0 to 0.16.0).
+* [GHSA-p42p-5q6x-h4h9](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories/GHSA-p42p-5q6x-h4h9): Extended CONNECT requests on HTTP/3 and WebTransport sessions bypassed route gates, per-route limits and route policy (versions 0.3.0 to 0.16.0).
+* [GHSA-96wm-f558-px7v](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories/GHSA-96wm-f558-px7v): A signed request could be accepted again after its HMAC nonce was forgotten (versions 0.3.0 to 0.16.0).
+
 ### Features
 
 * `--admin METHOD PATH`, a signed request to this node's admin API ([772ae8c](https://github.com/PQCrypta/pqcrypta-proxy/commit/772ae8c39b85a8b9a8462ffbe3cea8188e97d563))
@@ -448,6 +469,10 @@ WebTransport over HTTP/3 as draft-ietf-webtrans-http3-17 has it, on the QUIC lis
 
 ## [0.14.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.13.3...v0.14.0) (2026-11-16)
 
+
+### Security
+
+* [GHSA-6vmf-v85f-vxrc](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories/GHSA-6vmf-v85f-vxrc): WebTransport streams that withheld their end grew the proxy's memory until it was killed (versions 0.2.1 to 0.13.3); reported in #223.
 
 ### Features
 
@@ -515,6 +540,10 @@ WebTransport over HTTP/3 as draft-ietf-webtrans-http3-17 has it, on the QUIC lis
 
 ## [0.11.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.11.0...v0.11.1) (2026-11-13)
 
+
+### Security
+
+* [GHSA-2x5f-g7rf-883h](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories/GHSA-2x5f-g7rf-883h): Tables keyed by client-chosen values grew without bound or cost a full pass per new key (all versions before 0.11.1).
 
 ### Bug Fixes
 
@@ -621,6 +650,10 @@ WebTransport over HTTP/3 as draft-ietf-webtrans-http3-17 has it, on the QUIC lis
 
 ## [0.7.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.6.0...v0.7.0) (2026-11-12)
 
+
+### Security
+
+* [GHSA-932f-949c-8mmf](https://github.com/PQCrypta/pqcrypta-proxy/security/advisories/GHSA-932f-949c-8mmf): Unique failing HTTP/3 paths grew the per-endpoint error table without bound (versions 0.3.0 to 0.6.0); reported in #184.
 
 ### Features
 

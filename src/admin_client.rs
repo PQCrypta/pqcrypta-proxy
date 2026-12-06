@@ -97,7 +97,7 @@ pub async fn send(
             .unwrap_or_default()
             .as_secs()
             .to_string();
-        let nonce = hex::encode(rand::random::<[u8; 16]>());
+        let nonce = crate::secure_random::hex::<16>();
         let signature = crate::route_gate::admin_request_signature(
             secret,
             method.as_str(),

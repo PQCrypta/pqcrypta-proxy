@@ -3943,7 +3943,7 @@ mod connect_parity_tests {
         let ws = route(&format!(
             "name = \"ws\"\nbackend = \"b\"\nsupports_websocket = true\npath_prefix = \"/ws\"\n\
              [security]\nhmac_secret = \"{}\"\n",
-            hex::encode(rand::random::<[u8; 32]>())
+            crate::secure_random::hex::<32>()
         ));
         let config = proxy_config(vec![ws.clone()]);
         assert_eq!(

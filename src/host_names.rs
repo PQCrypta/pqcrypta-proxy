@@ -147,7 +147,7 @@ async fn resolve(resolver: SocketAddr, name: &str) -> anyhow::Result<Vec<IpAddr>
 /// A recursive query that asks for the resolver's validation (AD, RFC 6840 §5.7)
 fn query(name: &str, rtype: u16) -> anyhow::Result<Vec<u8>> {
     let mut msg = Vec::with_capacity(HEADER_LEN + name.len() + 6);
-    msg.extend_from_slice(&rand::random::<u16>().to_be_bytes());
+    msg.extend_from_slice(&crate::secure_random::bytes::<2>());
     msg.extend_from_slice(&(FLAG_RD | FLAG_AD).to_be_bytes());
     msg.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
     msg.extend(encode_name(name).ok_or_else(|| anyhow::anyhow!("{name} is not a domain name"))?);

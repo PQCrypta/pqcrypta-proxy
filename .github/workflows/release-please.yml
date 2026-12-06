@@ -29,6 +29,8 @@ jobs:
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      prs_created: ${{ steps.release.outputs.prs_created }}
+      pr: ${{ steps.release.outputs.pr }}
     steps:
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
@@ -45,6 +47,28 @@ jobs:
   # binary runs without either installed. release-please creates the release as a
   # draft (release-please-config.json): the asset goes up, then the release is
   # published, as immutable releases require.
+  # The release PR is opened and updated with this workflow's GITHUB_TOKEN,
+  # and GitHub starts no workflow for a push made with that token, so its
+  # commit would merge with neither CI nor CodeQL behind it. A
+  # workflow_dispatch made with the same token does start one: both run on the
+  # release branch, and their checks are on the commit the PR merges.
+  release-pr-checks:
+    name: CI and CodeQL on the release PR
+    needs: release-please
+    if: needs.release-please.outputs.prs_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Start them on the release branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ fromJSON(needs.release-please.outputs.pr).headBranchName }}
+        run: |
+          for workflow in ci.yml codeql.yml; do
+            gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          done
+
   binary:
     name: Release binary
     needs: release-please

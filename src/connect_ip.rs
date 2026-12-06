@@ -269,7 +269,7 @@ pub struct Assigned {
 /// This process's IPv6 unique local prefix (RFC 4193): fd00::/8 and a
 /// random 40-bit global ID, subnet 0
 static ULA: LazyLock<[u8; 8]> = LazyLock::new(|| {
-    let id: [u8; 5] = rand::random();
+    let id: [u8; 5] = crate::secure_random::bytes();
     [0xfd, id[0], id[1], id[2], id[3], id[4], 0, 0]
 });
 static NEXT_SESSION: AtomicU32 = AtomicU32::new(0);

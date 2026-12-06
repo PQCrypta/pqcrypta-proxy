@@ -4418,7 +4418,7 @@ mod redis_limit_tests {
             let dir = std::env::temp_dir().join(format!(
                 "pqcp-redis-{}-{}",
                 std::process::id(),
-                rand::random::<u32>()
+                crate::secure_random::hex::<4>()
             ));
             std::fs::create_dir_all(&dir).unwrap();
             let socket = dir.join("redis.sock");

@@ -21,3 +21,12 @@ await-holding-invalid-types = [
     { path = "dashmap::setref::multiple::RefMulti", reason = "a DashSet shard read lock taken while iterating; collect before awaiting" },
     { path = "dashmap::iter_set::Iter", reason = "holds a DashSet shard read lock; collect before awaiting" },
 ]
+
+# A key, nonce or token is drawn from crate::secure_random (AWS-LC's DRBG, the
+# generator the TLS stack draws its own secrets from). `rand` is kept for
+# choices that protect nothing, through `rand::random_range`; these two are
+# how its generator hands out raw values, the shape a secret takes.
+disallowed-methods = [
+    { path = "rand::random", reason = "a key, nonce or token comes from crate::secure_random; a choice that protects nothing is rand::random_range" },
+    { path = "rand::fill", reason = "a key, nonce or token comes from crate::secure_random; a choice that protects nothing is rand::random_range" },
+]

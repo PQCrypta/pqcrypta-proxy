@@ -1370,7 +1370,7 @@ impl BackendPool {
         let Some(factor) = chosen.ramp_factor() else {
             return chosen;
         };
-        if rand::random::<f64>() < factor {
+        if rand::random_range(0.0..1.0) < factor {
             return chosen;
         }
         self.get_healthy_servers()

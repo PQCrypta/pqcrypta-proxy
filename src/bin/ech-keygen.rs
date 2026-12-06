@@ -229,7 +229,7 @@ fn pick_unused_config_id(out_dir: &std::path::Path) -> u8 {
         .collect();
 
     loop {
-        let candidate: u8 = rand::random();
+        let candidate = rand::random_range(0..=u8::MAX);
         if !used.contains(&candidate) {
             return candidate;
         }
