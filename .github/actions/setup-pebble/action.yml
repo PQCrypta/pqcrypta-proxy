@@ -18,6 +18,8 @@ runs:
           "https://github.com/letsencrypt/pebble/releases/download/$PEBBLE_VERSION/pebble-linux-amd64.tar.gz"
         echo "$PEBBLE_SHA256  $RUNNER_TEMP/pebble.tar.gz" | sha256sum -c -
         tar -xzf "$RUNNER_TEMP/pebble.tar.gz" -C "$RUNNER_TEMP"
+        # The archive keeps no execute bit on the binary
+        chmod +x "$RUNNER_TEMP/pebble-linux-amd64/linux/amd64/pebble"
         {
           echo "PEBBLE_BIN=$RUNNER_TEMP/pebble-linux-amd64/linux/amd64/pebble"
           echo "E2E_REQUIRE_PEBBLE=1"
