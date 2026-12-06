@@ -424,6 +424,17 @@ impl Proxy {
     /// A proxy whose configuration is the tests' own, as `edit` changes it
     /// (given the directory the proxy's files are in)
     async fn start_with(backend: SocketAddr, edit: impl FnOnce(String, &Path) -> String) -> Self {
+        Self::launch(backend, edit, |_| Vec::new()).await
+    }
+
+    /// [`Self::start_with`], the proxy run through the command `launcher`
+    /// makes from its configuration file (a program and its arguments, the
+    /// proxy and its own after them); none, the proxy alone
+    async fn launch(
+        backend: SocketAddr,
+        edit: impl FnOnce(String, &Path) -> String,
+        launcher: impl FnOnce(&Path) -> Vec<std::ffi::OsString>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         std::fs::write(dir.path().join("cert.pem"), certified.cert.pem()).unwrap();
@@ -442,7 +453,10 @@ impl Proxy {
         )
         .unwrap();
         let log = std::fs::File::create(dir.path().join("proxy.log")).unwrap();
-        let child = Command::new(BIN)
+        let mut command = launcher(&config);
+        command.push(BIN.into());
+        let child = Command::new(&command[0])
+            .args(&command[1..])
             .arg("--config")
             .arg(&config)
             .arg("--watch-config=false")
@@ -3698,4 +3712,87 @@ async fn sighup_reloads_the_configuration_and_keeps_the_last_good_one() {
     // And the process stops as it should
     std::fs::write(proxy.config_path(), &added).unwrap();
     assert!(proxy.stop().success());
+}
+
+/// `systemd-socket-activate`, where the host has it
+fn socket_activator() -> Option<PathBuf> {
+    [
+        "/usr/bin/systemd-socket-activate",
+        "/bin/systemd-socket-activate",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.exists())
+}
+
+/// Socket activation, as the `.socket` unit `--socket-unit` writes runs the
+/// proxy: every socket that unit lists is made before the proxy starts, the
+/// proxy takes each one rather than binding its own, and serves on them
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proxy_serves_on_the_sockets_its_socket_unit_names() {
+    let Some(activate) = socket_activator() else {
+        eprintln!("skipped: no systemd-socket-activate on this host");
+        return;
+    };
+    let (backend, _) = backend().await;
+    let proxy = Proxy::launch(
+        backend,
+        |config, _| config,
+        |config| {
+            // The unit the proxy writes for this configuration
+            let unit = config.with_file_name("pqcrypta-proxy.socket");
+            let made = Command::new(BIN)
+                .arg("--config")
+                .arg(config)
+                .arg("--socket-unit")
+                .arg(&unit)
+                .output()
+                .unwrap();
+            assert!(
+                made.status.success(),
+                "{}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+            let unit = std::fs::read_to_string(&unit).unwrap();
+            let listed = |key: &str| -> Vec<String> {
+                unit.lines()
+                    .filter_map(|l| l.strip_prefix(key))
+                    .map(str::to_string)
+                    .collect()
+            };
+            let (streams, datagrams) = (listed("ListenStream="), listed("ListenDatagram="));
+            assert!(!streams.is_empty() && !datagrams.is_empty(), "{unit}");
+            // The datagram sockets from one activator, the stream sockets from
+            // a second it starts, which passes the first's through
+            let mut command: Vec<std::ffi::OsString> =
+                vec![activate.clone().into(), "--datagram".into()];
+            for address in &datagrams {
+                command.extend(["-l".into(), address.into()]);
+            }
+            command.push(activate.into());
+            for address in &streams {
+                command.extend(["-l".into(), address.into()]);
+            }
+            command
+        },
+    )
+    .await;
+    let log = proxy.log();
+    assert!(log.contains("Socket activation:"), "{log}");
+    assert!(
+        log.contains("through the socket the service manager holds"),
+        "a listener took a passed socket\n{log}"
+    );
+    for http2 in [false, true] {
+        assert_eq!(
+            proxy.tcp(http2, "/", &[]).await.0,
+            StatusCode::OK,
+            "http2={http2}"
+        );
+    }
+    assert_eq!(
+        proxy.h3("/", &[]).await.0,
+        StatusCode::OK,
+        "over a passed UDP socket"
+    );
 }
