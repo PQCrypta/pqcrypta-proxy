@@ -23,7 +23,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/openssl-${{ inputs.version }}
-        key: openssl-${{ inputs.version }}-${{ inputs.sha256 }}-${{ runner.os }}-${{ runner.arch }}-v2
+        key: openssl-${{ inputs.version }}-${{ inputs.sha256 }}-${{ runner.os }}-${{ runner.arch }}-v3
 
     # libssl links the compression libraries; on a cache hit nothing else
     # installs their runtimes
@@ -57,6 +57,11 @@ runs:
         echo "${SHA256}  openssl.tar.gz" | sha256sum -c -
         tar xf openssl.tar.gz
         cd "openssl-${V}"
+        # "built on", which libcrypto carries into every binary it is linked
+        # into, as the release tarball dates its own files rather than as the
+        # clock reads now: two builds of one release are the same bytes
+        SOURCE_DATE_EPOCH="$(stat -c %Y VERSION.dat)"
+        export SOURCE_DATE_EPOCH
         # The configuration directory is the distribution's, where a downloaded
         # binary finds the host's CA certificates, not this runner's prefix
         ./Configure --prefix="$HOME/openssl-${V}" --openssldir=/usr/lib/ssl --libdir=lib \

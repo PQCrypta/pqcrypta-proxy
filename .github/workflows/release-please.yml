@@ -109,7 +109,13 @@ jobs:
           # order: certificate compression (brotli, zstd, zlib) needs nothing
           # on the host
           OPENSSL_LIBS: "ssl:crypto:brotlienc:brotlidec:brotlicommon:zstd:z"
-        run: cargo build --release --locked
+        # The commit's own time for every __DATE__ and __TIME__ the C code
+        # embeds (mimalloc's banner among them), which GCC and Clang take
+        # from SOURCE_DATE_EPOCH: two builds of a commit are the same bytes
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          cargo build --release --locked
 
       # SLSA build provenance for the binary (its SHA-256, this workflow, the
       # commit and the run), signed and recorded in GitHub's attestation store,
@@ -291,7 +297,13 @@ jobs:
         env:
           OPENSSL_STATIC: "1"
           OPENSSL_LIBS: "ssl:crypto:brotlienc:brotlidec:brotlicommon:zstd:z"
-        run: cargo build --release --locked
+        # The commit's own time for every __DATE__ and __TIME__ the C code
+        # embeds (mimalloc's banner among them), which GCC and Clang take
+        # from SOURCE_DATE_EPOCH: two builds of a commit are the same bytes
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          cargo build --release --locked
 
       - name: The same bytes as the release's binary
         env:
