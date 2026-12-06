@@ -2138,17 +2138,22 @@ async fn a_publisher_s_notify_and_done_reach_the_relay_s_subscribers() {
 }
 
 /// A SUBSCRIBE with FILL_PARAMETERS gets what the relay already holds on a
-/// fill fetch stream beside the live subscription (sections 3.4, 3.4.1)
+/// fill fetch stream beside the live subscription (sections 3.4, 3.4.1): an
+/// absolute range, and the relative one that joins a track at its current
+/// group (Relative Start 1, section 3.5), the form /music/ sends, resolved
+/// against Largest Object
 #[tokio::test]
 async fn a_subscription_with_a_fill_gets_what_is_cached() {
     let (server, _moq, _accept, cert) = relay().await;
     let v = Version::Draft23;
     let t = track();
     let (publisher, _publishing) = publisher_of(&server, &cert, v, &t, 10).await;
-    let objects = [object(0, 0, b"zero"), object(0, 1, b"one")];
-    send_subgroup(&publisher.conn, 10, 0, &objects).await;
+    let past = [object(0, 0, b"zero"), object(0, 1, b"one")];
+    let current = [object(1, 0, b"two"), object(1, 1, b"three")];
+    send_subgroup(&publisher.conn, 10, 0, &past).await;
+    send_subgroup(&publisher.conn, 10, 1, &current).await;
     let mut subscriber = Client::connect(&server, &cert, v, Setup::default()).await;
-    // Until the relay holds both, a TRACK_STATUS says how far it has
+    // Until the relay holds them all, a TRACK_STATUS says how far it has
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         let id = subscriber.id();
@@ -2159,57 +2164,86 @@ async fn a_subscription_with_a_fill_gets_what_is_cached() {
                 params: Params::default(),
             }))
             .await;
-        if matches!(ok, Message::RequestOk { ref params, .. } if params.largest_object == Some(Location::new(0, 1)))
+        if matches!(ok, Message::RequestOk { ref params, .. } if params.largest_object == Some(Location::new(1, 1)))
         {
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "cached");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let id = subscriber.id();
-    let (_s, _r, kind, _) = subscriber
-        .request(Message::Subscribe(TrackRequest {
-            request_id: id,
-            track: t.clone(),
-            params: Params {
-                fill: Some(Box::new(Params {
-                    location_filter: Some(LocationFilter::AbsoluteStart {
-                        start: Location::new(0, 0),
-                    }),
-                    ..Params::default()
-                })),
-                ..Params::default()
+    let payloads = |objects: &[_]| -> Vec<Bytes> {
+        objects.iter().map(|o: &Object| o.payload.clone()).collect()
+    };
+    for (filter, subscription, expected, case) in [
+        (
+            LocationFilter::AbsoluteStart {
+                start: Location::new(0, 0),
             },
-        }))
-        .await;
-    assert_eq!(kind, message::SUBSCRIBE_OK);
-    let recv = tokio::time::timeout(WAIT, subscriber.conn.accept_uni())
-        .await
-        .expect("a fill stream")
-        .unwrap();
-    let mut r = BufReader::new(recv);
-    assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
-    assert_eq!(
-        read_vi64(&mut r).await.unwrap(),
-        Some(id),
-        "the subscription's own"
-    );
-    let mut state = FetchState::default();
-    let mut filled = Vec::new();
-    while let Some(e) = state
-        .read(&mut r, GroupOrder::Ascending, v, 1 << 20)
-        .await
-        .unwrap()
-    {
-        if let FetchEntry::Object(o) = e {
-            filled.push(o.payload);
+            None,
+            [past.as_slice(), current.as_slice()].concat(),
+            "from the track's start",
+        ),
+        (
+            LocationFilter::RelativeStart { start_group: 1 },
+            None,
+            current.to_vec(),
+            "the current group, the subscription unfiltered",
+        ),
+        (
+            LocationFilter::RelativeStart { start_group: 1 },
+            Some(LocationFilter::NextObject),
+            current.to_vec(),
+            "the current group, the subscription from the Next Object",
+        ),
+        (
+            LocationFilter::RelativeStart { start_group: 2 },
+            Some(LocationFilter::NextObject),
+            [past.as_slice(), current.as_slice()].concat(),
+            "one group before the current one",
+        ),
+    ] {
+        let id = subscriber.id();
+        let (_s, _r, kind, _) = subscriber
+            .request(Message::Subscribe(TrackRequest {
+                request_id: id,
+                track: t.clone(),
+                params: Params {
+                    location_filter: subscription,
+                    fill: Some(Box::new(Params {
+                        location_filter: Some(filter),
+                        ..Params::default()
+                    })),
+                    ..Params::default()
+                },
+            }))
+            .await;
+        assert_eq!(kind, message::SUBSCRIBE_OK, "{case}");
+        let recv = tokio::time::timeout(WAIT, subscriber.conn.accept_uni())
+            .await
+            .unwrap_or_else(|_| panic!("a fill stream: {case}"))
+            .unwrap();
+        let mut r = BufReader::new(recv);
+        assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
+        assert_eq!(
+            read_vi64(&mut r).await.unwrap(),
+            Some(id),
+            "the subscription's own: {case}"
+        );
+        let mut state = FetchState::default();
+        let mut filled = Vec::new();
+        while let Some(e) = state
+            .read(&mut r, GroupOrder::Ascending, v, 1 << 20)
+            .await
+            .unwrap()
+        {
+            if let FetchEntry::Object(o) = e {
+                filled.push(o.payload);
+            }
         }
+        assert_eq!(filled, payloads(&expected), "{case}");
     }
-    assert_eq!(
-        filled,
-        objects
-            .iter()
-            .map(|o| o.payload.clone())
-            .collect::<Vec<_>>()
+    assert!(
+        subscriber.conn.close_reason().is_none(),
+        "the session goes on"
     );
 }

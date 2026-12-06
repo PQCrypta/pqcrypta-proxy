@@ -3762,6 +3762,25 @@ async fn the_proxy_serves_on_the_sockets_its_socket_unit_names() {
             };
             let (streams, datagrams) = (listed("ListenStream="), listed("ListenDatagram="));
             assert!(!streams.is_empty() && !datagrams.is_empty(), "{unit}");
+            // An activator starts its command at the first communication
+            // attempt on its sockets: a datagram starts the second activator,
+            // and a connection, once that one holds its sockets, the proxy
+            let first = |addresses: &[String]| -> SocketAddr { addresses[0].parse().unwrap() };
+            let (datagram, stream) = (first(&datagrams), first(&streams));
+            std::thread::spawn(move || {
+                let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while std::time::Instant::now() < deadline {
+                    // A byte no QUIC endpoint reads as a packet
+                    let _ = udp.send_to(&[0], datagram);
+                    if std::net::TcpStream::connect_timeout(&stream, Duration::from_millis(200))
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
             // The datagram sockets from one activator, the stream sockets from
             // a second it starts, which passes the first's through
             let mut command: Vec<std::ffi::OsString> =
