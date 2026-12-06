@@ -2924,3 +2924,208 @@ async fn acme_obtains_a_certificate_and_serves_it() {
     assert_eq!(status, StatusCode::OK);
     assert!(String::from_utf8_lossy(&body).contains("e2e.test"));
 }
+
+/// A QUIC variable-length integer (RFC 9000 section 16)
+fn put_varint(out: &mut Vec<u8>, v: u64) {
+    if let Ok(b) = u8::try_from(v)
+        .map(|b| b & 0x3f)
+        .ok()
+        .filter(|_| v < 64)
+        .ok_or(())
+    {
+        out.push(b);
+    } else if let Ok(w) = u16::try_from(v).ok().filter(|_| v < 1 << 14).ok_or(()) {
+        out.extend_from_slice(&(w | 0x4000).to_be_bytes());
+    } else if let Ok(w) = u32::try_from(v).ok().filter(|_| v < 1 << 30).ok_or(()) {
+        out.extend_from_slice(&(w | 0x8000_0000).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes());
+    }
+}
+
+/// A QUIC variable-length integer at the start of `b`, and its length
+fn get_varint(b: &[u8]) -> Option<(u64, usize)> {
+    let len = 1usize << (b.first()? >> 6);
+    let bytes = b.get(..len)?;
+    let mut v = u64::from(bytes[0] & 0x3f);
+    for byte in &bytes[1..] {
+        v = (v << 8) | u64::from(*byte);
+    }
+    Some((v, len))
+}
+
+/// An Extended CONNECT session over HTTP/3, its connection held open: h3's
+/// client closes a connection once no handle that sends requests is left
+struct Session {
+    conn: quinn::Connection,
+    stream: h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    status: StatusCode,
+    _send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    _endpoint: quinn::Endpoint,
+}
+
+/// An HTTP/3 connection to the proxy with datagrams and extended CONNECT
+/// negotiated, and an Extended CONNECT of `protocol` to `path` on it
+async fn extended_connect(proxy: &Proxy, protocol: h3::ext::Protocol, path: &str) -> Session {
+    let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        quic_client_config(proxy.client_tls(b"h3")).unwrap(),
+    )));
+    let conn = endpoint
+        .connect(proxy.https, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut driver, mut send) = h3::client::builder()
+        .enable_datagram(true)
+        .enable_extended_connect(true)
+        .build::<_, _, Bytes>(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    let mut request = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("https://localhost{path}"))
+        .header("capsule-protocol", "?1")
+        .header("sec-websocket-version", "13")
+        .body(())
+        .unwrap();
+    request.extensions_mut().insert(protocol);
+    let mut stream = send.send_request(request).await.unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
+        .await
+        .expect("an answer in time")
+        .unwrap()
+        .status();
+    Session {
+        conn,
+        stream,
+        status,
+        _send: send,
+        _endpoint: endpoint,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_udp_relays_datagrams_to_an_allowed_target() {
+    // A UDP echo on loopback, the relay's target
+    let target = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = target.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        while let Ok((n, from)) = target.recv_from(&mut buf).await {
+            let _ = target.send_to(&buf[..n], from).await;
+        }
+    });
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start_with(backend, |config, _| {
+        config
+            + &format!(
+                "\n[masque]\nenabled = true\nallowed_targets = [\"127.0.0.1:{port}\"]\n\
+                 private_target_clients = [\"127.0.0.1\"]\n"
+            )
+    })
+    .await;
+    let session = extended_connect(
+        &proxy,
+        h3::ext::Protocol::CONNECT_UDP,
+        &format!("/.well-known/masque/udp/127.0.0.1/{port}/"),
+    )
+    .await;
+    assert_eq!(session.status, StatusCode::OK, "{}", proxy.log());
+    let conn = &session.conn;
+    let quarter = session.stream.id().into_inner() / 4;
+    let mut datagram = Vec::new();
+    put_varint(&mut datagram, quarter);
+    put_varint(&mut datagram, 0);
+    datagram.extend_from_slice(b"ping over CONNECT-UDP");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let echoed = loop {
+        conn.send_datagram(Bytes::from(datagram.clone())).unwrap();
+        if let Ok(Ok(d)) =
+            tokio::time::timeout(Duration::from_millis(300), conn.read_datagram()).await
+        {
+            let (q, a) = get_varint(&d).unwrap();
+            let (context, b) = get_varint(&d[a..]).unwrap();
+            if q == quarter && context == 0 {
+                break d[a + b..].to_vec();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the datagram came back\n{}",
+            proxy.log()
+        );
+    };
+    assert_eq!(echoed, b"ping over CONNECT-UDP");
+    drop(session);
+
+    // A target the allowlist does not name is refused before any datagram
+    let refused = extended_connect(
+        &proxy,
+        h3::ext::Protocol::CONNECT_UDP,
+        "/.well-known/masque/udp/127.0.0.1/9/",
+    )
+    .await;
+    assert!(refused.status.is_client_error(), "{}", refused.status);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websockets_are_tunnelled_over_http3_and_http2() {
+    let (proxy, _) = routed_proxy().await;
+    // HTTP/3: an Extended CONNECT with :protocol websocket (RFC 9220)
+    let mut session = extended_connect(&proxy, h3::ext::Protocol::WEBSOCKET, "/r/ws/").await;
+    assert_eq!(session.status, StatusCode::OK, "{}", proxy.log());
+    let stream = &mut session.stream;
+    stream
+        .send_data(Bytes::from_static(&WS_HELLO))
+        .await
+        .unwrap();
+    let mut echo = Vec::new();
+    while echo.len() < WS_HELLO_ECHOED.len() {
+        let mut chunk = tokio::time::timeout(Duration::from_secs(10), stream.recv_data())
+            .await
+            .expect("the echo in time")
+            .unwrap()
+            .expect("the tunnel stays open");
+        while chunk.has_remaining() {
+            let slice = chunk.chunk();
+            echo.extend_from_slice(slice);
+            chunk.advance(slice.len());
+        }
+    }
+    assert_eq!(echo, WS_HELLO_ECHOED);
+
+    // HTTP/2: an Extended CONNECT too (RFC 8441)
+    let stream = TokioIo::new(proxy.tls_stream_from(Ipv4Addr::LOCALHOST, b"h2").await);
+    let (mut send, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), stream)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let mut request = Request::builder()
+        .method("CONNECT")
+        .uri("https://localhost/r/ws/")
+        .header("sec-websocket-version", "13")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    let response = send.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{}", proxy.log());
+    let mut io = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        io.write_all(&WS_HELLO).await.unwrap();
+        let mut echo = vec![0u8; WS_HELLO_ECHOED.len()];
+        tokio::time::timeout(Duration::from_secs(10), io.read_exact(&mut echo))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echo, WS_HELLO_ECHOED);
+    }
+}
