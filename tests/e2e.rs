@@ -497,6 +497,32 @@ impl Proxy {
             .unwrap()
     }
 
+    /// A TLS handshake asking for `name` that accepts only `cert`: whether
+    /// the listener serves that certificate under that name
+    async fn serves(&self, name: &str, cert: rustls::pki_types::CertificateDer<'static>) -> bool {
+        use tokio::io::AsyncWriteExt as _;
+        let provider = Arc::new(build_pqc_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Pinned { cert, provider }))
+            .with_no_client_auth();
+        let mut tcp = tokio::net::TcpStream::connect(self.https).await.unwrap();
+        let header = format!(
+            "PROXY TCP4 127.0.0.1 127.0.0.1 40000 {}\r\n",
+            self.https.port()
+        );
+        tcp.write_all(header.as_bytes()).await.unwrap();
+        tokio_rustls::TlsConnector::from(Arc::new(tls))
+            .connect(
+                rustls::pki_types::ServerName::try_from(name.to_string()).unwrap(),
+                tcp,
+            )
+            .await
+            .is_ok()
+    }
+
     /// A request over HTTP/1.1 or HTTP/2 (by ALPN), its status, headers and body
     async fn tcp(
         &self,
@@ -2754,4 +2780,147 @@ async fn http3_carries_bodies_limits_and_hints() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+}
+
+/// A process killed when the test that started it ends
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Pebble, Let's Encrypt's test ACME server, from `PEBBLE_BIN`, serving its
+/// directory on loopback with a certificate from a CA of the test's own, and
+/// every challenge valid: the directory's URL and the CA's PEM
+async fn pebble(pebble_bin: &std::ffi::OsStr, dir: &Path) -> (Running, String, PathBuf) {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let mut leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    leaf_params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress(Ipv4Addr::LOCALHOST.into()));
+    let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+    let ca = dir.join("directory-ca.pem");
+    std::fs::write(&ca, ca_cert.pem()).unwrap();
+    std::fs::write(dir.join("pebble.pem"), leaf.pem()).unwrap();
+    std::fs::write(dir.join("pebble.key"), leaf_key.serialize_pem()).unwrap();
+    let (port, management) = (free_port(), free_port());
+    let config = serde_json::json!({
+        "pebble": {
+            "listenAddress": format!("127.0.0.1:{port}"),
+            "managementListenAddress": format!("127.0.0.1:{management}"),
+            "certificate": dir.join("pebble.pem"),
+            "privateKey": dir.join("pebble.key"),
+            "httpPort": free_port(),
+            "tlsPort": free_port(),
+            "ocspResponderURL": "",
+            "externalAccountBindingRequired": false,
+            "retryAfter": {"authz": 1, "order": 1},
+            "profiles": {
+                "default": {"description": "e2e", "validityPeriod": 7_776_000},
+                "shortlived": {"description": "e2e", "validityPeriod": 518_400},
+            },
+        }
+    });
+    let config_path = dir.join("pebble.json");
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let log = std::fs::File::create(dir.join("pebble.log")).unwrap();
+    let child = Command::new(pebble_bin)
+        .arg("-config")
+        .arg(&config_path)
+        .env("PEBBLE_VA_ALWAYS_VALID", "1")
+        .env("PEBBLE_VA_NOSLEEP", "1")
+        .env("PEBBLE_WFE_NONCEREJECT", "0")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let running = Running(child);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .is_err()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "Pebble did not come up:\n{}",
+            std::fs::read_to_string(dir.join("pebble.log")).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    (running, format!("https://127.0.0.1:{port}/dir"), ca)
+}
+
+/// The proxy as an ACME client of a CA whose directory a private root signs:
+/// it makes an account, orders, writes the certificate, and serves it
+#[tokio::test(flavor = "multi_thread")]
+async fn acme_obtains_a_certificate_and_serves_it() {
+    let Some(pebble_bin) = std::env::var_os("PEBBLE_BIN") else {
+        assert!(
+            std::env::var_os("E2E_REQUIRE_PEBBLE").is_none(),
+            "PEBBLE_BIN names the Pebble binary this run requires"
+        );
+        eprintln!("skipped: PEBBLE_BIN names no Pebble binary");
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let (_pebble, directory, ca) = pebble(&pebble_bin, work.path()).await;
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start_with(backend, |config, dir| {
+        let d = dir.display();
+        config
+            + &format!(
+                "\n[acme]\nenabled = true\ndirectory_url = \"{directory}\"\n\
+                 directory_ca = \"{}\"\ndomains = [\"e2e.test\"]\n\
+                 email = \"e2e@example.test\"\naccept_tos = true\n\
+                 account_path = \"{d}/acme/account.json\"\ncerts_path = \"{d}\"\n\
+                 certificate_transparency = false\nuse_ecdsa = true\n",
+                ca.display()
+            )
+    })
+    .await;
+    let issued = proxy.dir.path().join("e2e.test.crt");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !issued.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "no certificate\nproxy:\n{}\npebble:\n{}",
+            proxy.log(),
+            std::fs::read_to_string(work.path().join("pebble.log")).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        proxy.dir.path().join("acme/account.json").exists(),
+        "the account is kept"
+    );
+    let pem = std::fs::read(&issued).unwrap();
+    let leaf = {
+        use rustls::pki_types::pem::PemObject as _;
+        rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+            .next()
+            .unwrap()
+            .unwrap()
+    };
+    // Served under its name, at once, with no restart
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !proxy.serves("e2e.test", leaf.clone()).await {
+        assert!(Instant::now() < deadline, "served\n{}", proxy.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (status, body) = proxy.admin_get("/acme").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("e2e.test"));
 }

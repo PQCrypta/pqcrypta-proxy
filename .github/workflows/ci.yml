@@ -204,6 +204,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends redis-server
           sudo systemctl stop redis-server || true
 
+      # The ACME end-to-end test's CA
+      - name: Pebble (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        uses: $/.github/actions/setup-pebble
+
       # Run tests - use default features on macOS (pqc-signatures requires Go for FIPS)
       - name: Run unit tests (Linux)
         if: matrix.os == 'ubuntu-latest'
@@ -645,6 +650,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends redis-server
           sudo systemctl stop redis-server || true
+
+      - name: Pebble, the ACME end-to-end test's CA
+        uses: $/.github/actions/setup-pebble
 
       - name: Tests under coverage
         env:

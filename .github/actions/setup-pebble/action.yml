@@ -1,0 +1,24 @@
+name: Pebble
+description: >-
+  Let's Encrypt's test ACME server, the pinned release checked against its
+  published digest, for the end-to-end ACME test (tests/e2e.rs): PEBBLE_BIN
+  names it, and E2E_REQUIRE_PEBBLE makes the test fail rather than skip
+  without it.
+
+runs:
+  using: composite
+  steps:
+    - name: Pebble, the pinned release
+      shell: bash
+      env:
+        PEBBLE_VERSION: v2.10.3
+        PEBBLE_SHA256: 7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2
+      run: |
+        curl -fsSL -o "$RUNNER_TEMP/pebble.tar.gz" \
+          "https://github.com/letsencrypt/pebble/releases/download/$PEBBLE_VERSION/pebble-linux-amd64.tar.gz"
+        echo "$PEBBLE_SHA256  $RUNNER_TEMP/pebble.tar.gz" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/pebble.tar.gz" -C "$RUNNER_TEMP"
+        {
+          echo "PEBBLE_BIN=$RUNNER_TEMP/pebble-linux-amd64/linux/amd64/pebble"
+          echo "E2E_REQUIRE_PEBBLE=1"
+        } >> "$GITHUB_ENV"
