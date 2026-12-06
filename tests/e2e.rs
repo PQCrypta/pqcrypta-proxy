@@ -729,6 +729,23 @@ impl Proxy {
         (status, body)
     }
 
+    /// A POST to the admin API with a JSON body, its status and body
+    async fn admin_post_json(
+        &self,
+        path: impl AsRef<str>,
+        body: &'static str,
+    ) -> (StatusCode, String) {
+        let auth = format!("Bearer {}", self.token);
+        let headers = [
+            ("authorization", auth.as_str()),
+            ("content-type", "application/json"),
+        ];
+        let (status, _, body) = self
+            .plain_with_body(self.admin, path.as_ref(), &headers, body)
+            .await;
+        (status, String::from_utf8_lossy(&body).to_string())
+    }
+
     /// SIGTERM, and the exit status once it has drained
     fn stop(&mut self) -> std::process::ExitStatus {
         let mut child = self.child.take().unwrap();
@@ -2453,20 +2470,6 @@ async fn the_admin_api_runs_a_pool_and_its_canary() {
     let servers = pool["servers"].as_array().unwrap();
     assert_eq!(servers.len(), 2, "{pool}");
     let id = servers[1]["id"].as_str().unwrap().to_string();
-    let auth = format!("Bearer {}", proxy.token);
-    let post_json = |path: String, body: &'static str| {
-        let (proxy, auth) = (&proxy, auth.clone());
-        async move {
-            let headers = [
-                ("authorization", auth.as_str()),
-                ("content-type", "application/json"),
-            ];
-            let (status, _, body) = proxy
-                .plain_with_body(proxy.admin, &path, &headers, body)
-                .await;
-            (status, String::from_utf8_lossy(&body).to_string())
-        }
-    };
 
     // A member drained and back, marked down and up
     for action in ["drain", "undrain", "unhealthy", "healthy"] {
@@ -2497,11 +2500,12 @@ async fn the_admin_api_runs_a_pool_and_its_canary() {
 
     // Made the canary at a share, its share changed, suspended, resumed and
     // promoted to a stable member
-    let (status, body) = post_json(
-        format!("/pools/pool/servers/{id}/canary"),
-        r#"{"weight": 10}"#,
-    )
-    .await;
+    let (status, body) = proxy
+        .admin_post_json(
+            format!("/pools/pool/servers/{id}/canary"),
+            r#"{"weight": 10}"#,
+        )
+        .await;
     assert!(status.is_success(), "{status} {body}");
     let (status, canaries) = proxy.admin_get("/canary").await;
     assert_eq!(status, StatusCode::OK);
@@ -2510,26 +2514,32 @@ async fn the_admin_api_runs_a_pool_and_its_canary() {
         "{}",
         String::from_utf8_lossy(&canaries)
     );
-    let (status, body) = post_json(
-        format!("/canary/weight/{id}"),
-        r#"{"pool": "pool", "percent": 20}"#,
-    )
-    .await;
+    let (status, body) = proxy
+        .admin_post_json(
+            format!("/canary/weight/{id}"),
+            r#"{"pool": "pool", "percent": 20}"#,
+        )
+        .await;
     assert!(status.is_success(), "{status} {body}");
-    let (status, body) = post_json(
-        format!("/canary/weight/{id}"),
-        r#"{"pool": "pool", "percent": 101}"#,
-    )
-    .await;
+    let (status, body) = proxy
+        .admin_post_json(
+            format!("/canary/weight/{id}"),
+            r#"{"pool": "pool", "percent": 101}"#,
+        )
+        .await;
     assert!(
         status.is_client_error(),
         "a share past 100: {status} {body}"
     );
     for step in ["suspend", "resume"] {
-        let (status, body) = post_json(format!("/canary/{step}/{id}"), r#"{"pool": "pool"}"#).await;
+        let (status, body) = proxy
+            .admin_post_json(format!("/canary/{step}/{id}"), r#"{"pool": "pool"}"#)
+            .await;
         assert!(status.is_success(), "{step}: {status} {body}");
     }
-    let (status, _) = post_json("/canary/suspend/no-such".to_string(), r#"{"pool": "pool"}"#).await;
+    let (status, _) = proxy
+        .admin_post_json("/canary/suspend/no-such".to_string(), r#"{"pool": "pool"}"#)
+        .await;
     assert!(status.is_client_error());
     let (status, body) = proxy
         .admin_post(&format!("/pools/pool/servers/{id}/promote"))
@@ -2541,14 +2551,23 @@ async fn the_admin_api_runs_a_pool_and_its_canary() {
     );
     // Requests are still served through it all
     assert_eq!(proxy.tcp(true, "/r/pool/", &[]).await.0, StatusCode::OK);
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_admin_api_refreshes_purges_and_explains() {
+    let (proxy, _) = routed_proxy().await;
     // What is not configured says so, and asking again within the cooldown
     // is refused before anything is tried
     for path in ["/ocsp/refresh", "/acme/renew"] {
         let (status, _) = proxy.admin_post(path).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
-        let (status, _) = proxy.admin_post(path).await;
+        let auth = format!("Bearer {}", proxy.token);
+        let (status, headers, _) = proxy
+            .plain(proxy.admin, "POST", path, &[("authorization", &auth)])
+            .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path} again");
+        let retry_after: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+        assert!(retry_after > 0, "{path}: when to ask again");
     }
 
     // The cache purged whole, by host and prefix, and by one URL
@@ -2567,12 +2586,14 @@ async fn the_admin_api_runs_a_pool_and_its_canary() {
 
     // The WAF explains a request with its headers and body, and refuses one
     // it cannot read
-    let (status, body) = post_json(
+    let (status, body) = proxy.admin_post_json(
         "/waf/explain".to_string(),
-        r#"{"method": "POST", "path": "/login", "headers": {"user-agent": "sqlmap/1.7"}, "body": "user=admin'--"}"#,
+        r#"{"method": "POST", "path": "/login", "headers": {"user-agent": "sqlmap/1.7"}, "body_base64": "dXNlcj1hZG1pbictLQ=="}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, _) = post_json("/waf/explain".to_string(), "{not json").await;
+    let (status, _) = proxy
+        .admin_post_json("/waf/explain".to_string(), "{not json")
+        .await;
     assert!(status.is_client_error());
 }
