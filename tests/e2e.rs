@@ -1474,10 +1474,10 @@ fn free_udp_range(len: u16) -> u16 {
         let Some(end) = base.checked_add(len) else {
             continue;
         };
-        let held: Vec<_> = (base..end)
-            .map_while(|port| UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).ok())
-            .collect();
-        if held.len() == usize::from(len) {
+        let free = (base..end)
+            .take_while(|&port| UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok())
+            .count();
+        if free == usize::from(len) {
             return base;
         }
     }
@@ -1699,6 +1699,8 @@ async fn the_conformance_suite_measures_a_client() {
             "15",
             "--retries",
             "0",
+            "--jobs",
+            "8",
         ])
         .env("SSL_CERT_FILE", &cert)
         .env("E2E_CONFORMANCE_CA", &cert)
@@ -1727,7 +1729,6 @@ async fn the_conformance_suite_measures_a_client() {
         "{:?}\n{diagnostics}",
         run.status
     );
-    eprintln!("{diagnostics}");
     let report: serde_json::Value = serde_json::from_slice(&run.stdout)
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&run.stdout)));
     let totals = &report["totals"];

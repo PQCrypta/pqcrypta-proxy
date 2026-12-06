@@ -22,6 +22,7 @@
 //! h3-conformance                                        # drive curl
 //! h3-conformance --client 'my-client --url {url}'       # drive your own
 //! h3-conformance --json                                 # raw report, for tooling
+//! h3-conformance --host localhost:8443 --jobs 8         # a suite of your own
 //! ```
 //!
 //! # Exit status
@@ -35,7 +36,7 @@
 //!   Deliberately distinct from a test failure, so "the service was down" never
 //!   looks like "your client regressed".
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use clap::Parser;
@@ -92,6 +93,12 @@ struct Args {
     /// listener never lets an inconclusive attempt overwrite a conclusive one.
     #[arg(long, default_value_t = 1)]
     retries: u32,
+
+    /// Tests to drive at once. Each test has a port of its own, so runs at
+    /// once do not meet; a client that carries state from one run to the next
+    /// (a shared ticket store, a pool) wants the default, one at a time.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=64))]
+    jobs: u16,
 }
 
 /// How long to keep asking for a verdict that has not landed yet.
@@ -375,9 +382,7 @@ async fn run(args: &Args) -> i32 {
     }
 
     // ── Drive the client, once per test ─────────────────────────────────
-    for (i, test) in selected.iter().enumerate() {
-        drive(args, &http, &target, test, i + 1, selected.len()).await;
-    }
+    drive_all(args, &http, &target, &selected).await;
 
     // ── Let the server finish deciding ──────────────────────────────────
     //
@@ -477,9 +482,7 @@ async fn retry_inconclusive(
                 again.len()
             );
         }
-        for (i, test) in again.iter().enumerate() {
-            drive(args, http, target, test, i + 1, again.len()).await;
-        }
+        drive_all(args, http, target, &again).await;
         let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
         body = collect_report(http, url, driven, deadline).await?;
     }
@@ -488,6 +491,21 @@ async fn retry_inconclusive(
 
 /// Drive the client at one test's port, and tell the server when and how the
 /// process ended.
+/// Every test in `tests`, `--jobs` of them at a time
+async fn drive_all(
+    args: &Args,
+    http: &reqwest::Client,
+    target: &Target<'_>,
+    tests: &[&CatalogEntry],
+) {
+    use futures::StreamExt as _;
+    futures::stream::iter(tests.iter().enumerate())
+        .for_each_concurrent(usize::from(args.jobs), |(i, test)| {
+            drive(args, http, target, test, i + 1, tests.len())
+        })
+        .await;
+}
+
 async fn drive(
     args: &Args,
     http: &reqwest::Client,
@@ -526,7 +544,7 @@ async fn drive(
     // Advisory: a failure to post leaves every verdict as it would have been,
     // with a less specific sentence explaining it.
     if let ClientEnd::Exited(ms, status) =
-        invoke_client(&args.client, &url, port, args.timeout, resume)
+        invoke_client(&args.client, &url, port, args.timeout, resume).await
     {
         // Reported rather than discarded. A diagnostic that quietly fails
         // is indistinguishable from one that was never wired up, which is
@@ -573,7 +591,7 @@ enum ClientEnd {
     NotRun,
 }
 
-fn invoke_client(
+async fn invoke_client(
     template: &str,
     url: &str,
     port: u16,
@@ -601,11 +619,12 @@ fn invoke_client(
         return ClientEnd::NotRun;
     };
 
-    let mut command = Command::new(program);
+    let mut command = tokio::process::Command::new(program);
     command
         .args(rest)
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     // Always set, never unset, so a wrapper reading it sees "0" rather than a
     // variable that is sometimes absent -- inherited environments have caused
     // enough confusion in this runner already.
@@ -621,28 +640,14 @@ fn invoke_client(
     // Bounded: a client that hangs on a test must not hang the whole run. The
     // server's own liveness timeout will have decided the verdict regardless.
     let started = std::time::Instant::now();
-    let deadline = started + Duration::from_secs(timeout_secs);
-    loop {
-        match child.try_wait() {
-            // Exited, or we cannot tell -- either way this invocation is done.
-            Ok(Some(status)) => {
-                return ClientEnd::Exited(
-                    started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-                    status.code(),
-                )
-            }
-            Err(_) => {
-                return ClientEnd::Exited(
-                    started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-                    None,
-                )
-            }
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return ClientEnd::Killed;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+    let elapsed = || started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
+        Ok(Ok(status)) => ClientEnd::Exited(elapsed(), status.code()),
+        // Exited, or we cannot tell -- either way this invocation is done.
+        Ok(Err(_)) => ClientEnd::Exited(elapsed(), None),
+        Err(_) => {
+            let _ = child.kill().await;
+            ClientEnd::Killed
         }
     }
 }
@@ -808,11 +813,11 @@ async fn test_host(http: &reqwest::Client, args: &Args, session: &Session) -> St
     let Some(name) = session.sni.as_deref() else {
         return suite.to_string();
     };
-    let catalog = match port {
-        Some(port) => format!("https://{}:{port}/catalog.json", url_host(name)),
-        None => format!("https://{}/catalog.json", url_host(name)),
-    };
-    match get_json::<Catalog>(http, &catalog).await {
+    let authority = port.map_or_else(
+        || url_host(name).into_owned(),
+        |port| format!("{}:{port}", url_host(name)),
+    );
+    match get_json::<Catalog>(http, &format!("https://{authority}/catalog.json")).await {
         Ok(_) => name.to_string(),
         Err(e) => {
             eprintln!(
