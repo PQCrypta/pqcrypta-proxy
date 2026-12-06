@@ -3457,3 +3457,136 @@ mod ocsp_stapling {
         assert!(String::from_utf8_lossy(&body).contains("\"success\":true"));
     }
 }
+
+/// The admin API's signing key in [`signed_admin_requests_prove_possession`]
+const ADMIN_HMAC: &str = "an-admin-signing-key-of-forty-characters";
+
+impl Proxy {
+    /// A request to the admin API with its bearer token and a signature over
+    /// `signed_body` (sent with `body`), at `timestamp`, under `nonce`
+    async fn admin_signed(
+        &self,
+        method: &str,
+        path: &str,
+        timestamp: u64,
+        nonce: &str,
+        signed_body: &'static str,
+        body: &'static str,
+    ) -> StatusCode {
+        let ts = timestamp.to_string();
+        let signature = pqcrypta_proxy::route_gate::admin_request_signature(
+            ADMIN_HMAC,
+            method,
+            path,
+            &ts,
+            nonce,
+            signed_body.as_bytes(),
+        );
+        let auth = format!("Bearer {}", self.token);
+        let headers = [
+            ("authorization", auth.as_str()),
+            ("x-admin-signature", signature.as_str()),
+            ("x-admin-timestamp", ts.as_str()),
+            ("x-admin-nonce", nonce),
+        ];
+        if method == "POST" {
+            self.plain_with_body(self.admin, path, &headers, body)
+                .await
+                .0
+        } else {
+            self.plain(self.admin, method, path, &headers).await.0
+        }
+    }
+}
+
+/// With `admin.hmac_secret`, every admin request proves it holds the key: a
+/// signed request is served; one replayed, unsigned, stale or with its body
+/// changed is refused; and a client that keeps failing is held off
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_admin_requests_prove_possession() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start_with(backend, |config, _| {
+        config.replacen(
+            "[admin]\n",
+            &format!("[admin]\nhmac_secret = \"{ADMIN_HMAC}\"\n"),
+            1,
+        )
+    })
+    .await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    assert_eq!(
+        proxy
+            .admin_signed("GET", "/pools", now, "nonce-0000-first", "", "")
+            .await,
+        StatusCode::OK,
+        "{}",
+        proxy.log()
+    );
+    assert_eq!(
+        proxy
+            .admin_signed("POST", "/cache/purge", now, "nonce-0000-purge", "", "")
+            .await,
+        StatusCode::OK
+    );
+    // The same nonce again is a replay
+    assert_eq!(
+        proxy
+            .admin_signed("GET", "/pools", now, "nonce-0000-first", "", "")
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    // The token alone is not enough
+    assert_eq!(proxy.admin_get("/pools").await.0, StatusCode::UNAUTHORIZED);
+    // A signature from outside the five-minute window
+    assert_eq!(
+        proxy
+            .admin_signed("GET", "/pools", now - 1000, "nonce-0000-stale", "", "")
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    // A body other than the one signed
+    assert_eq!(
+        proxy
+            .admin_signed(
+                "POST",
+                "/cache/purge",
+                now,
+                "nonce-0000-body",
+                "{}",
+                "{\"all\":true}"
+            )
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    // A nonce too short to be one
+    assert_eq!(
+        proxy
+            .admin_signed("GET", "/pools", now, "short", "", "")
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    // Past ten failures in a minute, a failing client is answered 429
+    let mut held_off = false;
+    for i in 0..12 {
+        let status = proxy
+            .admin_signed(
+                "GET",
+                "/pools",
+                now - 1000,
+                &format!("nonce-stale-{i:04}"),
+                "",
+                "",
+            )
+            .await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            held_off = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    assert!(held_off, "a client that keeps failing is held off");
+}
