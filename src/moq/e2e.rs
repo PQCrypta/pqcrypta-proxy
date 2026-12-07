@@ -1997,7 +1997,8 @@ fn request_ok() -> Message {
 /// A SUBSCRIBE_TRACKS that asks to join at the current group (a Location
 /// Filter and FILL_PARAMETERS, section 3.6.2) has each offered track's
 /// PUBLISH carry them, and the fill opened once the subscriber accepts: it
-/// joined at the next group until 2026-12-07
+/// joined at the next group until 2026-12-07. Its AUTHORIZATION_TOKEN is not
+/// copied into the PUBLISH (section 9.19.2).
 #[tokio::test]
 async fn subscribe_tracks_with_a_fill_joins_each_track_at_its_current_group() {
     let (server, _moq, _accept, cert) = relay().await;
@@ -2017,6 +2018,7 @@ async fn subscribe_tracks_with_a_fill_joins_each_track_at_its_current_group() {
             request_id: id,
             prefix: ns(&[b"music"]),
             params: Params {
+                auth_tokens: vec![token_for(&ns(&[b"music"]))],
                 location_filter: Some(LocationFilter::NextObject),
                 fill: Some(Box::new(Params {
                     location_filter: Some(join),
@@ -2047,6 +2049,10 @@ async fn subscribe_tracks_with_a_fill_joins_each_track_at_its_current_group() {
         "the PUBLISH carries the fill"
     );
     assert_eq!(offer.params.largest_object, Some(Location::new(1, 1)));
+    assert!(
+        offer.params.auth_tokens.is_empty(),
+        "the request's token is not copied"
+    );
     send.write_all(&request_ok().encode(v)).await.unwrap();
 
     let fill = tokio::time::timeout(WAIT, subscriber.conn.accept_uni())

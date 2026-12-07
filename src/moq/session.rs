@@ -1571,7 +1571,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// A relay computes the Largest Object only from an upstream
-    /// subscription that is unpaused (section 7.2): where every one the
+    /// subscription that is unpaused (section 7.5): where every one the
     /// track has is paused, one is resumed for this request, and its answer
     /// waited for.
     async fn live_upstream(&self, track: &Arc<Track>) -> Result<(), (RequestCode, String)> {
@@ -2041,7 +2041,7 @@ impl<T: Transport> Session<T> {
         // paused again `pause_after` after the last stops (section 7.7);
         // one that arrives unpaused stays so, its cache warm for the first
         // subscriber. Only while it is unpaused does the Largest Object
-        // count from it (section 7.2): from a resume, once the
+        // count from it (section 7.5): from a resume, once the
         // REQUEST_UPDATE_OK, and the LARGEST_OBJECT in it, has come.
         let managed = p.params.paused == Some(true);
         let mut paused = managed;
@@ -2557,7 +2557,7 @@ impl<T: Transport> Session<T> {
         if let Some(why) = self.filter_refusal(&r.params) {
             return self.refuse(&send, RequestCode::InvalidFilter, why, 0).await;
         }
-        let (watch_id, now, mut arrivals) = self.relay.watch_tracks(r.prefix.clone());
+        let (watch_id, now, mut arrivals) = self.relay.watch_tracks(&r.prefix);
         let _unwatch = OnDrop(Some({
             let relay = Arc::clone(&self.relay);
             move || relay.unwatch_tracks(watch_id)
@@ -2612,7 +2612,7 @@ impl<T: Transport> Session<T> {
                         }
                         if let Some(p) = params.track_namespace_prefix {
                             prefix = p;
-                            self.relay.update_track_watch(watch_id, prefix.clone());
+                            self.relay.update_track_watch(watch_id, &prefix);
                         }
                         if let Some(paused) = params.paused {
                             template.paused = Some(paused);
@@ -2681,7 +2681,7 @@ impl<T: Transport> Session<T> {
         let (send, recv) = self.t.open_bi().await.map_err(|_| Abort::Gone)?;
         let send: Shared<T::Send> = Arc::new(tokio::sync::Mutex::new(send));
         let mut recv = FrameReader::new(recv);
-        // Its LARGEST_OBJECT from an unpaused upstream (section 7.2)
+        // Its LARGEST_OBJECT from an unpaused upstream (section 7.5)
         if self.live_upstream(&track).await.is_err() {
             return Ok(());
         }
@@ -2893,7 +2893,7 @@ impl<T: Transport> Session<T> {
         });
         track.attach_publisher(upstream);
         // Unpaused for as long as it is held: the Largest Object counts
-        // from it (section 7.2)
+        // from it (section 7.5)
         let live = LiveUpstream::new(&track, true);
         // Where the track's requests for a new group go while it is held
         let (updates_tx, mut updates) = mpsc::channel::<u64>(8);

@@ -118,7 +118,7 @@ pub struct Track {
     /// paused upstream PUBLISH is resumed while one is (section 7.7)
     demand: watch::Sender<bool>,
     /// Woken when an upstream subscription becomes unpaused, the only kind
-    /// the Largest Object is computed from (section 7.2)
+    /// the Largest Object is computed from (section 7.5)
     pub upstream_resumed: Notify,
     /// The relay's count of the bytes it caches, which what leaves this
     /// track's cache leaves too: cleared (a malformed track) or with the
@@ -339,7 +339,7 @@ impl Track {
     }
 
     /// Whether an upstream subscription to the track is unpaused: a relay
-    /// computes the Largest Object only from one (section 7.2)
+    /// computes the Largest Object only from one (section 7.5)
     pub fn upstream_live(&self) -> bool {
         self.lock().live_upstreams > 0
     }
@@ -1209,7 +1209,7 @@ impl Relay {
     /// publisher now, and a channel of tracks that gain one.
     pub fn watch_tracks(
         &self,
-        prefix: Namespace,
+        prefix: &Namespace,
     ) -> (u64, Vec<Arc<Track>>, mpsc::UnboundedReceiver<TrackArrived>) {
         let now = self
             .tracks()
@@ -1222,11 +1222,11 @@ impl Relay {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((id, prefix.clone(), tx));
-        self.forward_track_watch(id, &prefix);
+        self.forward_track_watch(id, prefix);
         (id, now, rx)
     }
 
-    pub fn update_track_watch(&self, id: u64, prefix: Namespace) {
+    pub fn update_track_watch(&self, id: u64, prefix: &Namespace) {
         {
             let mut w = self
                 .track_watchers
@@ -1237,7 +1237,7 @@ impl Relay {
             }
         }
         self.release_track_watch(id);
-        self.forward_track_watch(id, &prefix);
+        self.forward_track_watch(id, prefix);
     }
 
     pub fn unwatch_tracks(&self, id: u64) {

@@ -167,7 +167,7 @@ REQUEST_UPDATE while a subscriber here is sent the track, and pauses it again
 that arrives unpaused is kept so, its cache warm for the first subscriber.
 
 The relay computes LARGEST_OBJECT only from an upstream subscription that is
-unpaused (section 7.2). A SUBSCRIBE, FETCH or TRACK_STATUS, or an offer to a
+unpaused (section 7.5). A SUBSCRIBE, FETCH or TRACK_STATUS, or an offer to a
 SUBSCRIBE_TRACKS, that finds every upstream of its track paused resumes one
 and answers with the LARGEST_OBJECT of the resume's REQUEST_UPDATE_OK.
 
