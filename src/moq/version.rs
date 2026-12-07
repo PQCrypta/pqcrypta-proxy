@@ -102,6 +102,13 @@ impl Version {
         matches!(self, Self::Draft23)
     }
 
+    /// From draft 23: a relative Location Filter in FETCH is INVALID_RANGE
+    /// (section 3.2); in draft 22 it selects from the Largest Object's group
+    /// as a subscription's does (section 9.20.9).
+    pub const fn relative_fetch_refused(self) -> bool {
+        matches!(self, Self::Draft23)
+    }
+
     /// From draft 23: session errors have codes of their own (0x200-0x401
     /// and MALFORMED_KEY_VALUE's siblings); draft 22 closes with
     /// PROTOCOL_VIOLATION for most of them.
