@@ -1323,7 +1323,7 @@ impl<T: Transport> Session<T> {
         };
         if let Some(fill) = fill {
             if !state_tx.borrow().paused {
-                delivery.spawn_fill(&r.params, &fill);
+                delivery.spawn_fill(&r.params, &fill, largest);
             }
         }
         let update_ctx = Context {
@@ -1433,18 +1433,21 @@ impl<T: Transport> Session<T> {
                             fills.track.request_new_group(v);
                         }
                     }
-                    let was_paused = state.borrow().paused;
-                    state.send_modify(|s| s.update(&params, &fills.track));
+                    // One Largest Object for the update: its Location Filter
+                    // is read against it, its fill ends at it and its
+                    // REQUEST_UPDATE_OK names it, so an object arriving
+                    // meanwhile is delivered once, by the subscription
+                    let largest = fills.track.largest();
+                    state.send_modify(|s| s.update(&params, largest));
                     let now_paused = state.borrow().paused;
                     if let Some(fill) = &params.fill {
                         if !now_paused {
-                            fills.spawn_update_fill(request_id, fill, &state.borrow());
+                            fills.spawn_update_fill(request_id, fill, &state.borrow(), largest);
                         }
                     }
-                    let _ = was_paused;
                     let ok = Message::RequestOk {
                         params: Params {
-                            largest_object: fills.track.largest(),
+                            largest_object: largest,
                             ..Params::default()
                         },
                         properties: Bytes::new(),
@@ -2754,7 +2757,7 @@ impl<T: Transport> Session<T> {
         // subscriber joins at the group it named, not at the next one
         if let Some(fill) = template.fill.as_deref() {
             if !state_tx.borrow().paused {
-                delivery.spawn_fill(&template, fill);
+                delivery.spawn_fill(&template, fill, largest);
             }
         }
         let update_ctx = Context {
@@ -3305,13 +3308,15 @@ impl SubState {
         }
     }
 
-    /// Apply a REQUEST_UPDATE: what it carries replaces, what it omits stays.
-    fn update(&mut self, p: &Params, track: &Track) {
+    /// Apply a REQUEST_UPDATE: what it carries replaces, what it omits
+    /// stays; a Location Filter is read against `largest`, the Largest
+    /// Object its REQUEST_UPDATE_OK names.
+    fn update(&mut self, p: &Params, largest: Option<Location>) {
         if let Some(paused) = p.paused {
             self.paused = paused;
         }
         if let Some(f) = p.location_filter {
-            let (start, end) = f.bounds(track.largest());
+            let (start, end) = f.bounds(largest);
             self.start = start;
             self.end = end;
         }
@@ -3454,8 +3459,14 @@ struct FillSpawner<T: Transport> {
 
 impl<T: Transport> FillSpawner<T> {
     /// A REQUEST_UPDATE's FILL_PARAMETERS: a fill fetch stream with the
-    /// update's Request ID (section 3.4).
-    fn spawn_update_fill(&self, request_id: u64, fill: &Params, state: &SubState) {
+    /// update's Request ID (section 3.4), up to `largest`.
+    fn spawn_update_fill(
+        &self,
+        request_id: u64,
+        fill: &Params,
+        state: &SubState,
+        largest: Option<Location>,
+    ) {
         let mut base = self.base.clone();
         base.subscriber_priority = Some(state.priority);
         spawn_fill(
@@ -3464,6 +3475,7 @@ impl<T: Transport> FillSpawner<T> {
             request_id,
             &base,
             fill,
+            largest,
             &self.streams_opened,
         );
     }
@@ -3471,16 +3483,22 @@ impl<T: Transport> FillSpawner<T> {
 
 /// Open a fill fetch stream for a subscription (sections 3.4, 3.4.1): the
 /// fill range is FILL_PARAMETERS' Location Filter evaluated as for a FETCH,
-/// or the subscription's own; nothing past Largest Object.
+/// or the subscription's own; nothing past `largest`, the Largest Object
+/// the subscription was answered with (SUBSCRIBE_OK, PUBLISH,
+/// REQUEST_UPDATE_OK) and its Location Filter was read against. An object
+/// published since is the subscription's to deliver: a Next Object
+/// subscription with an open-ended fill gets each object once (section
+/// 3.4.1).
 fn spawn_fill<T: Transport>(
     session: &Arc<Session<T>>,
     track: &Arc<Track>,
     request_id: u64,
     sub: &Params,
     fill: &Params,
+    largest: Option<Location>,
     opened: &Arc<AtomicU64>,
 ) {
-    let Some(largest) = track.largest() else {
+    let Some(largest) = largest else {
         return;
     };
     let filter = fill
@@ -3519,13 +3537,16 @@ fn spawn_fill<T: Transport>(
 }
 
 impl<T: Transport> Delivery_<T> {
-    fn spawn_fill(&self, sub: &Params, fill: &Params) {
+    /// The subscription's own fill, up to `largest`, the Largest Object it
+    /// was answered with
+    fn spawn_fill(&self, sub: &Params, fill: &Params, largest: Option<Location>) {
         spawn_fill(
             &self.session,
             &self.track,
             self.request_id,
             sub,
             fill,
+            largest,
             &self.streams_opened,
         );
     }
