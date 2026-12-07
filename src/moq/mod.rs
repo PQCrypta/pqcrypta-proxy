@@ -265,6 +265,15 @@ impl Moq {
             authorities: config.authorities.clone(),
             publish_auth,
             goaway_timeout: Duration::from_millis(config.goaway_timeout_ms),
+            open_namespace: (!config.open_namespace.is_empty()).then(|| {
+                codec::Namespace(
+                    config
+                        .open_namespace
+                        .iter()
+                        .map(|f| bytes::Bytes::from(f.clone().into_bytes()))
+                        .collect(),
+                )
+            }),
             limiter: std::sync::OnceLock::new(),
         };
         let limits = Limits {
@@ -272,6 +281,7 @@ impl Moq {
             max_object: config.max_object_kb.saturating_mul(1 << 10),
             rendezvous_max: Duration::from_millis(config.rendezvous_max_ms),
             fill_timeout: Duration::from_millis(config.fill_timeout_ms),
+            pause_after: Duration::from_millis(config.pause_after_ms),
             max_tracks: config.max_tracks,
             ..Limits::default()
         };

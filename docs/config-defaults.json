@@ -344,7 +344,9 @@
     "max_object_kb": 4096,
     "max_request_updates": 16,
     "max_tracks": 100000,
+    "open_namespace": [],
     "path": "/moq",
+    "pause_after_ms": 30000,
     "publish_key": null,
     "rendezvous_max_ms": 30000,
     "upstream": ""

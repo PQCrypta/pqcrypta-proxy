@@ -15,11 +15,10 @@
 //! on the decoded [`Params`] for the session to answer.
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncRead;
 
 use super::codec::{
-    put_kvps, put_prefixed, put_reason, put_vi64, read_vi64, Kvp, Location, Namespace, Reader,
-    TrackName,
+    put_kvps, put_prefixed, put_reason, put_vi64, Kvp, Location, Namespace, Reader, TrackName,
 };
 use super::error::{fail, SessionCode as C, SessionError, SessionResult};
 use super::version::Version;
@@ -1354,44 +1353,193 @@ pub fn messages_buffered(buf: &[u8], version: Version, kind: u64) -> usize {
     whole
 }
 
-/// Read one framed message's type and body from a stream; `None` at a clean
-/// end of stream before the type. `limit` is this endpoint's
-/// MAX_CONTROL_MESSAGE_SIZE.
-pub async fn read_frame<R: AsyncRead + Unpin>(
-    r: &mut R,
-    version: Version,
-    limit: u64,
-) -> Result<Option<(u64, Vec<u8>)>, FrameError> {
-    let Some(kind) = read_vi64(r).await? else {
-        return Ok(None);
-    };
-    let len = if version.varint_message_length() {
-        read_vi64(r).await?.ok_or_else(|| {
+/// The receiving half of a control or request stream, buffered so that
+/// reading a message is cancel-safe.
+///
+/// A request's loop races its next message against other events (an
+/// update's deadline, a track arriving, the session closing) in
+/// `tokio::select!`, which drops the losing branch's future. A message
+/// read with sequential `read_exact`s loses the bytes it has consumed when
+/// that happens between its type and its body, and the stream is then out
+/// of step with every message after: the bytes read so far stay here
+/// instead, and the next read takes the message up where it stopped. Bytes
+/// past a message stay too, so [`Self::buffer`] is everything received and
+/// not yet read (MAX_REQUEST_UPDATES' outstanding updates, section 9.1.7).
+///
+/// It reads like the stream it wraps, through what it holds first, for
+/// whatever a stream carries before or between messages (SETUP's length,
+/// a data stream's header).
+pub struct FrameReader<R> {
+    inner: R,
+    buf: bytes::BytesMut,
+}
+
+/// How much a read asks the stream for at least
+const FRAME_READ_CHUNK: usize = 4096;
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: bytes::BytesMut::new(),
+        }
+    }
+
+    /// What has been received and not yet read.
+    pub fn buffer(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
+    pub fn get_ref(&self) -> &R {
+        &self.inner
+    }
+
+    /// One framed message's type and body; `None` at a clean end of stream
+    /// before the type. `limit` is this endpoint's MAX_CONTROL_MESSAGE_SIZE.
+    /// Cancel-safe: dropped before it returns, it has consumed nothing.
+    pub async fn read_frame(
+        &mut self,
+        version: Version,
+        limit: u64,
+    ) -> Result<Option<(u64, Vec<u8>)>, FrameError> {
+        loop {
+            match self.take_frame(version, limit)? {
+                Taken::Frame(kind, body) => return Ok(Some((kind, body))),
+                Taken::Short(need) => self.buf.reserve(need.max(FRAME_READ_CHUNK)),
+            }
+            // `poll_read_buf` appends what arrives, or nothing if cancelled
+            let n = std::future::poll_fn(|cx| {
+                tokio_util::io::poll_read_buf(
+                    std::pin::Pin::new(&mut self.inner),
+                    cx,
+                    &mut self.buf,
+                )
+            })
+            .await?;
+            if n == 0 {
+                return match self.take_frame(version, limit)? {
+                    Taken::Frame(kind, body) => Ok(Some((kind, body))),
+                    Taken::Short(_) if self.buf.is_empty() => Ok(None),
+                    Taken::Short(_) => Err(self.ended_inside(version)),
+                };
+            }
+        }
+    }
+
+    /// The message at the front of what is held, if all of it is here;
+    /// otherwise how many more bytes it needs at least.
+    fn take_frame(&mut self, version: Version, limit: u64) -> Result<Taken, FrameError> {
+        use bytes::Buf;
+        let held = &self.buf[..];
+        let Some((kind, at)) = peek_vi64(held) else {
+            return Ok(Taken::Short(1));
+        };
+        let (len, at) = if version.varint_message_length() {
+            let Some((len, n)) = peek_vi64(&held[at..]) else {
+                return Ok(Taken::Short(1));
+            };
+            (len, at + n)
+        } else {
+            let Some(b) = held.get(at..at + 2) else {
+                return Ok(Taken::Short(at + 2 - held.len()));
+            };
+            (u64::from(u16::from_be_bytes([b[0], b[1]])), at + 2)
+        };
+        if len > limit {
+            return Err(FrameError::Session(SessionError::new(
+                C::FieldLengthExceeded,
+                "a control message longer than MAX_CONTROL_MESSAGE_SIZE",
+            )));
+        }
+        let len = usize::try_from(len).map_err(|_| {
+            FrameError::Session(SessionError::new(
+                C::FieldLengthExceeded,
+                "a control message longer than this host can hold",
+            ))
+        })?;
+        let whole = at.saturating_add(len);
+        if held.len() < whole {
+            return Ok(Taken::Short(whole - held.len()));
+        }
+        self.buf.advance(at);
+        let body = self.buf.split_to(len).to_vec();
+        Ok(Taken::Frame(kind, body))
+    }
+
+    /// The stream ended inside a message: in its header's variable-length
+    /// length, a malformed message; anywhere else (its type, draft 22's
+    /// two-byte length, its body), the stream's end
+    fn ended_inside(&self, version: Version) -> FrameError {
+        let in_length = version.varint_message_length()
+            && peek_vi64(&self.buf).is_some_and(|(_, at)| peek_vi64(&self.buf[at..]).is_none());
+        if in_length {
             FrameError::Session(SessionError::new(
                 C::MalformedMessage,
                 "a stream ended inside a message header",
             ))
-        })?
-    } else {
-        let mut b = [0u8; 2];
-        r.read_exact(&mut b).await?;
-        u64::from(u16::from_be_bytes(b))
-    };
-    if len > limit {
-        return Err(FrameError::Session(SessionError::new(
-            C::FieldLengthExceeded,
-            "a control message longer than MAX_CONTROL_MESSAGE_SIZE",
-        )));
+        } else {
+            FrameError::Io(std::io::ErrorKind::UnexpectedEof.into())
+        }
     }
-    let len = usize::try_from(len).map_err(|_| {
-        FrameError::Session(SessionError::new(
-            C::FieldLengthExceeded,
-            "a control message longer than this host can hold",
-        ))
-    })?;
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).await?;
-    Ok(Some((kind, body)))
+}
+
+enum Taken {
+    Frame(u64, Vec<u8>),
+    Short(usize),
+}
+
+/// A variable-length integer at the front of `b`, and its length; `None`
+/// if not all of it is there.
+fn peek_vi64(b: &[u8]) -> Option<(u64, usize)> {
+    let first = *b.first()?;
+    let n = crate::moq::codec::vi64_len_from_first(first);
+    let bytes = b.get(..n)?;
+    let mut r = crate::moq::codec::Reader::new(bytes, C::MalformedMessage);
+    Some((r.vi64().ok()?, n))
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for FrameReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        out: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use bytes::Buf;
+        if self.buf.is_empty() {
+            return std::pin::Pin::new(&mut self.inner).poll_read(cx, out);
+        }
+        let n = self.buf.len().min(out.remaining());
+        out.put_slice(&self.buf[..n]);
+        self.buf.advance(n);
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl<R: AsyncRead + Unpin> tokio::io::AsyncBufRead for FrameReader<R> {
+    fn poll_fill_buf(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<&[u8]>> {
+        let me = self.get_mut();
+        if me.buf.is_empty() {
+            me.buf.reserve(FRAME_READ_CHUNK);
+            std::task::ready!(tokio_util::io::poll_read_buf(
+                std::pin::Pin::new(&mut me.inner),
+                cx,
+                &mut me.buf
+            ))?;
+        }
+        std::task::Poll::Ready(Ok(&me.buf))
+    }
+
+    fn consume(self: std::pin::Pin<&mut Self>, amt: usize) {
+        use bytes::Buf;
+        self.get_mut().buf.advance(amt);
+    }
 }
 
 /// Why a frame could not be read.
@@ -1428,6 +1576,97 @@ impl std::error::Error for FrameError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    fn ok_with(properties: &'static [u8]) -> Vec<u8> {
+        Message::RequestOk {
+            params: Params::default(),
+            properties: Bytes::from_static(properties),
+        }
+        .encode(Version::Draft23)
+    }
+
+    /// A message read that is cancelled part way, as `tokio::select!` drops
+    /// a branch that loses, consumes nothing: the next read takes the
+    /// message up where it stopped, and what follows it stays in order
+    #[tokio::test]
+    async fn a_frame_read_cancelled_part_way_loses_nothing() {
+        use tokio::io::AsyncWriteExt;
+        let v = Version::Draft23;
+        let (mut tx, rx) = tokio::io::duplex(256);
+        let mut r = FrameReader::new(rx);
+        let (first, second) = (ok_with(b"first"), ok_with(b"second"));
+        for cut in 1..first.len() {
+            tx.write_all(&first[..cut]).await.unwrap();
+            let read = tokio::time::timeout(Duration::from_millis(20), r.read_frame(v, 1 << 16));
+            assert!(read.await.is_err(), "nothing whole yet, cut at {cut}");
+            assert_eq!(r.buffer(), &first[..cut], "held, cut at {cut}");
+            tx.write_all(&first[cut..]).await.unwrap();
+            tx.write_all(&second).await.unwrap();
+            // Each a one-byte type and a one-byte length, then its body
+            for (want, case) in [(&first, "the message cut"), (&second, "the next")] {
+                let (kind, body) = r.read_frame(v, 1 << 16).await.unwrap().unwrap();
+                assert_eq!(kind, REQUEST_OK, "{case}, cut at {cut}");
+                assert_eq!(body, want[2..], "{case}, cut at {cut}");
+            }
+            assert_eq!(r.buffer(), b"", "nothing held, cut at {cut}");
+        }
+        drop(tx);
+        assert!(
+            r.read_frame(v, 1 << 16).await.unwrap().is_none(),
+            "a clean end"
+        );
+    }
+
+    /// Where a stream ends inside a message, and a message longer than the
+    /// limit, are what the sequential read reported: in the header's length
+    /// a malformed message, in the type or body the stream's end, and the
+    /// limit as soon as the length is read. A variable-length integer's
+    /// leading 1 bits give its length (`0x80` opens a two-byte one; 65537
+    /// is `C1 00 01`)
+    #[tokio::test]
+    async fn a_frame_read_reports_ends_and_lengths_as_before() {
+        use tokio::io::AsyncWriteExt;
+        let m = ok_with(b"properties");
+        for (bytes, v, want) in [
+            (vec![0x07], Version::Draft23, "malformed"),
+            (m[..m.len() - 1].to_vec(), Version::Draft23, "eof"),
+            (vec![0x80], Version::Draft23, "eof"),
+            (vec![0x07, 0x00], Version::Draft22, "eof"),
+            (vec![0x07, 0xC1, 0x00, 0x01], Version::Draft23, "too long"),
+        ] {
+            let (mut tx, rx) = tokio::io::duplex(256);
+            tx.write_all(&bytes).await.unwrap();
+            drop(tx);
+            let got = FrameReader::new(rx).read_frame(v, 1 << 16).await;
+            let what = match got {
+                Err(FrameError::Session(e)) if e.code == C::MalformedMessage => "malformed",
+                Err(FrameError::Session(e)) if e.code == C::FieldLengthExceeded => "too long",
+                Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => "eof",
+                _ => "something else",
+            };
+            assert_eq!(what, want, "{bytes:02x?} in {v:?}");
+        }
+    }
+
+    /// Read as a stream, it gives what it holds first, then the stream's
+    #[tokio::test]
+    async fn a_frame_reader_reads_through_what_it_holds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut tx, rx) = tokio::io::duplex(256);
+        let mut r = FrameReader::new(rx);
+        tx.write_all(&[0x07]).await.unwrap();
+        let read = tokio::time::timeout(
+            Duration::from_millis(20),
+            r.read_frame(Version::Draft23, 1 << 16),
+        );
+        assert!(read.await.is_err());
+        tx.write_all(b"rest").await.unwrap();
+        drop(tx);
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, b"\x07rest");
+    }
 
     /// The REQUEST_UPDATEs a buffer holds whole, one after another, in either
     /// draft's framing

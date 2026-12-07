@@ -26,14 +26,13 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use clap::Parser;
 use serde_json::json;
-use tokio::io::BufReader;
 use wtransport::endpoint::ConnectOptions;
 use wtransport::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 
 use pqcrypta_proxy::moq::codec::{read_vi64, Location, Namespace, TrackName};
 use pqcrypta_proxy::moq::data::{FetchEntry, FetchState, STREAM_FETCH_HEADER};
 use pqcrypta_proxy::moq::message::{
-    self, allowed, read_frame, Context, GroupOrder, LocationFilter, Message, Params, Setup,
+    self, allowed, Context, FrameReader, GroupOrder, LocationFilter, Message, Params, Setup,
     TrackRequest,
 };
 use pqcrypta_proxy::moq::version::Version;
@@ -100,7 +99,7 @@ async fn session(args: &Args) -> Result<Connection, String> {
 
 /// SETUP each way, each on its own unidirectional control stream; both stay
 /// open for the session
-async fn setup(session: &Connection) -> Result<(SendStream, BufReader<RecvStream>), String> {
+async fn setup(session: &Connection) -> Result<(SendStream, FrameReader<RecvStream>), String> {
     let mut control = session
         .open_uni()
         .await
@@ -111,8 +110,8 @@ async fn setup(session: &Connection) -> Result<(SendStream, BufReader<RecvStream
         .write_all(&Message::Setup(Setup::default()).encode(VERSION))
         .await
         .map_err(|e| e.to_string())?;
-    let mut server = BufReader::new(session.accept_uni().await.map_err(|e| e.to_string())?);
-    match read_frame(&mut server, VERSION, MAX_MESSAGE).await {
+    let mut server = FrameReader::new(session.accept_uni().await.map_err(|e| e.to_string())?);
+    match server.read_frame(VERSION, MAX_MESSAGE).await {
         Ok(Some((message::SETUP, _))) => Ok((control, server)),
         Ok(Some((kind, _))) => Err(format!("message {kind:#x} before SETUP")),
         Ok(None) => Err("the control stream ended".into()),
@@ -161,8 +160,9 @@ async fn subscribe(
     send.write_all(&request.encode(VERSION))
         .await
         .map_err(|e| e.to_string())?;
-    let mut recv = BufReader::new(recv);
-    let (kind, body) = read_frame(&mut recv, VERSION, MAX_MESSAGE)
+    let mut recv = FrameReader::new(recv);
+    let (kind, body) = recv
+        .read_frame(VERSION, MAX_MESSAGE)
         .await
         .map_err(|e| e.to_string())?
         .ok_or("the request stream ended unanswered")?;
@@ -181,7 +181,7 @@ async fn subscribe(
 /// The fill fetch stream: `FETCH_HEADER` with the subscription's request ID,
 /// then the current group's objects; how many, and their bytes
 async fn fill(session: &Connection) -> Result<(u64, usize), String> {
-    let mut r = BufReader::new(session.accept_uni().await.map_err(|e| e.to_string())?);
+    let mut r = FrameReader::new(session.accept_uni().await.map_err(|e| e.to_string())?);
     if read_vi64(&mut r).await.map_err(|e| e.to_string())? != Some(STREAM_FETCH_HEADER) {
         return Err("the first stream is no fetch stream".into());
     }

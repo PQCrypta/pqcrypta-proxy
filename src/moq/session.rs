@@ -14,7 +14,7 @@
 //! [`Relay`]; the relay's requests to the peer (an upstream SUBSCRIBE or
 //! FETCH to a publisher) go out on streams this session opens.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::StreamExt as _;
-use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -36,11 +36,12 @@ use super::data::{
 };
 use super::error::{DoneCode, RequestCode, ResetCode, SessionCode as C, SessionError};
 use super::message::{
-    self, allowed, read_frame, Context, FrameError, GroupOrder, LocationFilter, Message, Params,
+    self, allowed, Context, FrameError, FrameReader, GroupOrder, LocationFilter, Message, Params,
     PrefixRequest, Publish, RangeFilter, RequestError, Setup, TrackRequest,
 };
 use super::relay::{
-    Advertisement, Event, Lookup, NamespaceEvent, NamespacePublisher, Relay, Track, Upstream,
+    Advertisement, Demand, Event, LiveUpstream, Lookup, NamespaceEvent, NamespacePublisher, Relay,
+    Track, Upstream,
 };
 use super::transport::{RecvHalf, SendHalf, Transport};
 use super::version::Version;
@@ -79,10 +80,28 @@ pub struct Settings {
     pub authorities: Vec<String>,
     pub publish_auth: Option<PublishAuth>,
     pub goaway_timeout: Duration,
+    /// Where anyone may PUBLISH without a token (`[moq] open_namespace`)
+    pub open_namespace: Option<Namespace>,
     /// The per-address rate limits the HTTP routes use, set when the first
     /// listener starts; every request is held to them
     pub limiter: std::sync::OnceLock<Arc<crate::rate_limiter::AdvancedRateLimiter>>,
 }
+
+impl Settings {
+    /// Whether a track in `namespace` is in the open namespace: a field of
+    /// its own past the prefix, so each publisher's tracks are apart
+    pub fn is_open(&self, namespace: &Namespace) -> bool {
+        self.open_namespace
+            .as_ref()
+            .is_some_and(|o| o.is_prefix_of(namespace) && namespace.0.len() > o.0.len())
+    }
+}
+
+/// What the open namespace takes: tracks one session publishes there at
+/// once, the largest object, and the objects one track holds
+const OPEN_TRACKS_PER_SESSION: usize = 4;
+const OPEN_MAX_OBJECT: usize = 1024;
+const OPEN_MAX_OBJECTS: usize = 64;
 
 /// The peer's SETUP, and the session's identity, for the admin view.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -168,6 +187,12 @@ pub struct Session<T: Transport> {
     /// they are used: where a track's NEW_GROUP_REQUEST goes, as a
     /// REQUEST_UPDATE on its subscription (section 9.19.19)
     upstream_updates: Mutex<HashMap<TrackName, mpsc::Sender<u64>>>,
+    /// The relay's own SUBSCRIBE_TRACKS through this session, by Request
+    /// ID, each with what cancels it: a PUBLISH that names one answers it
+    /// (section 3.6)
+    track_watches_out: Mutex<HashMap<u64, CancellationToken>>,
+    /// Tracks this session publishes in the open namespace now
+    open_publishes: Arc<std::sync::atomic::AtomicUsize>,
     goaway_received: AtomicBool,
     goaway_sent: AtomicBool,
     control: tokio::sync::Mutex<Option<T::Send>>,
@@ -279,6 +304,8 @@ impl<T: Transport> Session<T> {
             next_alias: AtomicU64::new(1),
             fetches_out: Mutex::new(HashMap::new()),
             upstream_updates: Mutex::new(HashMap::new()),
+            track_watches_out: Mutex::new(HashMap::new()),
+            open_publishes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             goaway_received: AtomicBool::new(false),
             goaway_sent: AtomicBool::new(false),
             control: tokio::sync::Mutex::new(None),
@@ -601,7 +628,7 @@ impl<T: Transport> Session<T> {
         recv: T::Recv,
         control_seen: &AtomicBool,
     ) -> Result<(), SessionError> {
-        let mut r = BufReader::new(recv);
+        let mut r = FrameReader::new(recv);
         let kind = match tokio::time::timeout(SETUP_TIMEOUT, read_vi64(&mut r)).await {
             Ok(Ok(Some(k))) => k,
             Ok(_) => return Ok(()),
@@ -640,7 +667,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// The peer's control stream: SETUP (its type already read), then GOAWAY.
-    async fn control_stream(&self, mut r: BufReader<T::Recv>) -> Result<(), SessionError> {
+    async fn control_stream(&self, mut r: FrameReader<T::Recv>) -> Result<(), SessionError> {
         // The rest of SETUP: its length and options, under the default limit
         // until the peer's own is known (section 9.1.8)
         let len = if self.version.varint_message_length() {
@@ -685,7 +712,7 @@ impl<T: Transport> Session<T> {
         let limit = self.settings.max_control_message;
         let mut goaways = 0u32;
         loop {
-            let frame = read_frame(&mut r, self.version, limit).await;
+            let frame = r.read_frame(self.version, limit).await;
             match frame {
                 Ok(Some((message::GOAWAY, body))) => {
                     let Message::Goaway { uri, .. } =
@@ -826,7 +853,7 @@ impl<T: Transport> Session<T> {
     async fn subgroup_stream_in(
         &self,
         flags: u64,
-        mut r: BufReader<T::Recv>,
+        mut r: FrameReader<T::Recv>,
     ) -> Result<(), SessionError> {
         let header = match SubgroupHeader::read(flags, &mut r).await {
             Ok(h) => h,
@@ -845,9 +872,26 @@ impl<T: Transport> Session<T> {
             SubgroupIdMode::Explicit(id) => Some(id),
             SubgroupIdMode::FirstObjectId => None,
         };
-        let max = self.relay.limits.max_object;
+        // The open namespace's tracks take small objects, and few
+        let open = self.settings.is_open(&track.name.namespace);
+        let max = if open {
+            OPEN_MAX_OBJECT.min(self.relay.limits.max_object)
+        } else {
+            self.relay.limits.max_object
+        };
         loop {
             match data::read_subgroup_object(&mut r, &header, prior, max).await {
+                Ok(Some(_)) if open && track.cached_objects() >= OPEN_MAX_OBJECTS => {
+                    r.get_mut().stop(ResetCode::ExcessiveLoad as u32);
+                    self.relay.subgroup_ended(
+                        &track,
+                        stream_id,
+                        header.group,
+                        subgroup.unwrap_or(0),
+                        false,
+                    );
+                    return Ok(());
+                }
                 Ok(Some((id, status, properties, payload))) => {
                     let sub = *subgroup.get_or_insert(id);
                     let first = prior.is_none() && header.first_object;
@@ -917,7 +961,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// A FETCH response the relay asked a publisher for.
-    async fn fetch_stream_in(&self, mut r: BufReader<T::Recv>) -> Result<(), SessionError> {
+    async fn fetch_stream_in(&self, mut r: FrameReader<T::Recv>) -> Result<(), SessionError> {
         let Ok(Some(request_id)) = read_vi64(&mut r).await else {
             return Ok(());
         };
@@ -973,7 +1017,12 @@ impl<T: Transport> Session<T> {
                 .get(&d.track_alias)
                 .cloned();
             let Some(track) = track else { continue };
-            if d.payload.len() > self.relay.limits.max_object {
+            let open = self.settings.is_open(&track.name.namespace);
+            if d.payload.len() > self.relay.limits.max_object
+                || (open
+                    && (d.payload.len() > OPEN_MAX_OBJECT
+                        || track.cached_objects() >= OPEN_MAX_OBJECTS))
+            {
                 continue;
             }
             if d.end_of_group {
@@ -1020,9 +1069,9 @@ impl<T: Transport> Session<T> {
     /// One request stream: its first message, its Request ID, then the
     /// request's own exchange.
     async fn request(self: Arc<Self>, send: T::Send, recv: T::Recv) -> Result<(), Abort> {
-        let mut recv = BufReader::new(recv);
+        let mut recv = FrameReader::new(recv);
         let limit = self.settings.max_control_message;
-        let Some((kind, body)) = read_frame(&mut recv, self.version, limit).await? else {
+        let Some((kind, body)) = recv.read_frame(self.version, limit).await? else {
             return Ok(());
         };
         let Some(slot) = message::REQUEST_TYPES.iter().position(|k| *k == kind) else {
@@ -1208,7 +1257,7 @@ impl<T: Transport> Session<T> {
     async fn serve_subscribe(
         self: Arc<Self>,
         send: Shared<T::Send>,
-        mut recv: BufReader<T::Recv>,
+        mut recv: FrameReader<T::Recv>,
         r: TrackRequest,
     ) -> Result<(), Abort> {
         self.relay.stats.subscribes.fetch_add(1, Ordering::Relaxed);
@@ -1327,14 +1376,14 @@ impl<T: Transport> Session<T> {
     async fn subscription_updates(
         self: Arc<Self>,
         send: Shared<T::Send>,
-        recv: &mut BufReader<T::Recv>,
+        recv: &mut FrameReader<T::Recv>,
         ctx: Context,
         state: watch::Sender<SubState>,
         fills: FillSpawner<T>,
     ) -> Result<(), Abort> {
         let limit = self.settings.max_control_message;
         loop {
-            let frame = match read_frame(recv, self.version, limit).await {
+            let frame = match recv.read_frame(self.version, limit).await {
                 Ok(Some(f)) => f,
                 // A FIN only ends the subscriber's direction (6.4.2.2):
                 // delivery goes on until the stream is stopped
@@ -1516,6 +1565,44 @@ impl<T: Transport> Session<T> {
         rendezvous_ms: Option<u64>,
         new_group: Option<u64>,
     ) -> Result<(), (RequestCode, String)> {
+        self.attach_publisher(track, rendezvous_ms, new_group)
+            .await?;
+        self.live_upstream(track).await
+    }
+
+    /// A relay computes the Largest Object only from an upstream
+    /// subscription that is unpaused (section 7.5): where every one the
+    /// track has is paused, one is resumed for this request, and its answer
+    /// waited for.
+    async fn live_upstream(&self, track: &Arc<Track>) -> Result<(), (RequestCode, String)> {
+        if track.upstream_live() {
+            return Ok(());
+        }
+        let _wanted = Demand::new(track, true);
+        let deadline = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
+        loop {
+            let resumed = track.upstream_resumed.notified();
+            if track.upstream_live() {
+                return Ok(());
+            }
+            if !track.has_publisher() {
+                return Err((RequestCode::DoesNotExist, "the publisher left".into()));
+            }
+            if tokio::time::timeout_at(deadline, resumed).await.is_err() {
+                return Err((
+                    RequestCode::Timeout,
+                    "the paused publisher did not resume in time".into(),
+                ));
+            }
+        }
+    }
+
+    async fn attach_publisher(
+        &self,
+        track: &Arc<Track>,
+        rendezvous_ms: Option<u64>,
+        new_group: Option<u64>,
+    ) -> Result<(), (RequestCode, String)> {
         if track.has_publisher() {
             return Ok(());
         }
@@ -1584,7 +1671,7 @@ impl<T: Transport> Session<T> {
     async fn serve_fetch(
         self: Arc<Self>,
         send: Shared<T::Send>,
-        mut recv: BufReader<T::Recv>,
+        mut recv: FrameReader<T::Recv>,
         r: TrackRequest,
     ) -> Result<(), Abort> {
         self.relay.stats.fetches.fetch_add(1, Ordering::Relaxed);
@@ -1847,7 +1934,7 @@ impl<T: Transport> Session<T> {
     async fn serve_publish(
         self: Arc<Self>,
         send: Shared<T::Send>,
-        mut recv: BufReader<T::Recv>,
+        mut recv: FrameReader<T::Recv>,
         p: Publish,
     ) -> Result<(), Abort> {
         let tokens = self.tokens_for(&p.params)?;
@@ -1856,11 +1943,43 @@ impl<T: Transport> Session<T> {
                 .refuse(&send, RequestCode::DoesNotExist, "a reserved namespace", 0)
                 .await;
         }
-        if let Err(code) = self.publish_allowed(&tokens, &p.track.namespace) {
-            return self
-                .refuse(&send, code, "not authorized to publish this track", 0)
-                .await;
+        // What answers the relay's own SUBSCRIBE_TRACKS to its upstream
+        // relay (this end the client) is authorized by that request; any
+        // other PUBLISH by the publisher's token
+        let watch = p.params.subscribe_tracks_id.and_then(|id| {
+            self.track_watches_out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&id)
+                .cloned()
+        });
+        let ours = watch.is_some() && !self.peer_is_client();
+        // In the open namespace a track takes no token, within its limits
+        let open = self.settings.is_open(&p.track.namespace);
+        if !ours && !open {
+            if let Err(code) = self.publish_allowed(&tokens, &p.track.namespace) {
+                return self
+                    .refuse(&send, code, "not authorized to publish this track", 0)
+                    .await;
+            }
         }
+        let _open_slot = if open {
+            match self.open_slot(&p.track) {
+                Some(slot) => Some(slot),
+                None => {
+                    return self
+                        .refuse(
+                            &send,
+                            RequestCode::ExcessiveLoad,
+                            "the open namespace takes no more tracks now",
+                            5000,
+                        )
+                        .await;
+                }
+            }
+        } else {
+            None
+        };
         {
             let aliases = self
                 .aliases_in
@@ -1917,9 +2036,18 @@ impl<T: Transport> Session<T> {
             id: self.id,
         });
         track.attach_publisher(Arc::clone(&upstream));
+        // A PUBLISH that arrives paused, as the relay's own SUBSCRIBE_TRACKS
+        // asks for, is resumed while a subscriber here is sent the track and
+        // paused again `pause_after` after the last stops (section 7.7);
+        // one that arrives unpaused stays so, its cache warm for the first
+        // subscriber. Only while it is unpaused does the Largest Object
+        // count from it (section 7.5): from a resume, once the
+        // REQUEST_UPDATE_OK, and the LARGEST_OBJECT in it, has come.
+        let managed = p.params.paused == Some(true);
+        let mut paused = managed;
+        let mut live = LiveUpstream::new(&track, !paused);
+        let mut demand = track.demand();
         self.relay.track_published(&track);
-        // PUBLISH_OK: the relay keeps the subscription unpaused, so its cache
-        // is warm for the first subscriber (section 7.2)
         self.write(
             &send,
             &Message::RequestOk {
@@ -1930,38 +2058,110 @@ impl<T: Transport> Session<T> {
         .await?;
         let limit = self.settings.max_control_message;
         let ctx = Context::default();
+        let ok_ctx = Context {
+            ok_allows: allowed::ok_with_largest(),
+            ..Context::default()
+        };
+        // The PAUSED of each REQUEST_UPDATE sent, answered in order (9.5)
+        let mut updates: VecDeque<bool> = VecDeque::new();
+        let mut idle_since: Option<tokio::time::Instant> = None;
+        if managed && *demand.borrow_and_update() {
+            self.update_paused(&send, false).await?;
+            paused = false;
+            updates.push_back(false);
+        }
         let end = loop {
-            match read_frame(&mut recv, self.version, limit).await {
-                Ok(Some((message::PUBLISH_DONE, body))) => {
-                    let _ = Message::decode(message::PUBLISH_DONE, &body, self.version, &ctx)?;
-                    break Ok(());
-                }
-                Ok(Some((message::PUBLISH_STATE_NOTIFY, body))) => {
-                    if let Message::PublishStateNotify(params) =
-                        Message::decode(message::PUBLISH_STATE_NOTIFY, &body, self.version, &ctx)?
-                    {
-                        if let Some(l) = params.largest_object {
-                            track.note_largest(l);
+            let linger = idle_since.map(|at| at + self.relay.limits.pause_after);
+            tokio::select! {
+                frame = recv.read_frame(self.version, limit) => match frame {
+                    Ok(Some((message::PUBLISH_DONE, body))) => {
+                        let _ = Message::decode(message::PUBLISH_DONE, &body, self.version, &ctx)?;
+                        break Ok(());
+                    }
+                    Ok(Some((message::PUBLISH_STATE_NOTIFY, body))) => {
+                        if let Message::PublishStateNotify(params) =
+                            Message::decode(message::PUBLISH_STATE_NOTIFY, &body, self.version, &ctx)?
+                        {
+                            if let Some(l) = params.largest_object {
+                                track.note_largest(l);
+                            }
                         }
                     }
+                    // An update's answer: a resume counts once it is OK
+                    Ok(Some((message::REQUEST_OK, body))) if !updates.is_empty() => {
+                        if let Message::RequestOk { params, .. } =
+                            Message::decode(message::REQUEST_OK, &body, self.version, &ok_ctx)?
+                        {
+                            if let Some(l) = params.largest_object {
+                                track.note_largest(l);
+                            }
+                        }
+                        if updates.pop_front() == Some(false) && !paused {
+                            live.set(true);
+                        }
+                    }
+                    // A failed update ends the subscription: PUBLISH_DONE
+                    // (UPDATE_FAILED) follows (section 9.5.1)
+                    Ok(Some((message::REQUEST_ERROR, _))) if !updates.is_empty() => {
+                        updates.pop_front();
+                    }
+                    Ok(Some((message::GOAWAY, _))) => {
+                        break Err(Abort::Session(SessionError::new(
+                            C::ProtocolViolation,
+                            "GOAWAY from the sender of a request",
+                        )));
+                    }
+                    Ok(Some(_)) => {
+                        break Err(Abort::Session(SessionError::new(
+                            C::UnexpectedMessage,
+                            "an unexpected message on a PUBLISH",
+                        )))
+                    }
+                    Ok(None) | Err(FrameError::Io(_)) => break Ok(()),
+                    Err(FrameError::Session(e)) => break Err(Abort::Session(e)),
+                },
+                changed = demand.changed(), if managed => {
+                    if changed.is_err() {
+                        continue;
+                    }
+                    if *demand.borrow_and_update() {
+                        idle_since = None;
+                        if paused {
+                            self.update_paused(&send, false).await?;
+                            paused = false;
+                            updates.push_back(false);
+                        }
+                    } else if !paused {
+                        idle_since.get_or_insert_with(tokio::time::Instant::now);
+                    }
                 }
-                Ok(Some((message::GOAWAY, _))) => {
-                    break Err(Abort::Session(SessionError::new(
-                        C::ProtocolViolation,
-                        "GOAWAY from the sender of a request",
-                    )));
+                () = tokio::time::sleep_until(linger.unwrap_or_else(tokio::time::Instant::now)), if linger.is_some() => {
+                    idle_since = None;
+                    if !*demand.borrow() && !paused {
+                        self.update_paused(&send, true).await?;
+                        paused = true;
+                        live.set(false);
+                        updates.push_back(true);
+                    }
                 }
-                Ok(Some(_)) => {
-                    break Err(Abort::Session(SessionError::new(
-                        C::UnexpectedMessage,
-                        "an unexpected message on a PUBLISH",
-                    )))
+                // What answered the relay's SUBSCRIBE_TRACKS outlives it
+                // (section 3.6), until nobody here wants it: then it is
+                // cancelled (section 6.4.2.2), so a watch asked again does
+                // not leave the last one's subscriptions behind
+                () = async {
+                    match &watch {
+                        Some(w) => w.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                }, if paused && watch.is_some() => {
+                    send.lock().await.reset(ResetCode::Cancelled as u32);
+                    recv.get_mut().stop(ResetCode::Cancelled as u32);
+                    break Ok(());
                 }
-                Ok(None) | Err(FrameError::Io(_)) => break Ok(()),
-                Err(FrameError::Session(e)) => break Err(Abort::Session(e)),
             }
         };
-        // Objects in flight may still arrive briefly after PUBLISH_DONE
+        // Objects in flight may still arrive briefly after PUBLISH_DONE; the
+        // subscription counts as the track's upstream until it is detached
         let me = Arc::clone(&self);
         let alias = p.track_alias;
         tokio::spawn(async move {
@@ -1971,15 +2171,165 @@ impl<T: Transport> Session<T> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&alias);
             track.detach_publisher(me.id);
+            drop(live);
         });
         let _ = send.lock().await.shutdown().await;
         end
     }
 
+    /// A place for `track` in the open namespace: one of this session's
+    /// few, and of the relay's, held until the PUBLISH ends
+    fn open_slot(&self, track: &TrackName) -> Option<OpenSlot> {
+        let mine = Arc::clone(&self.open_publishes);
+        if mine.fetch_add(1, Ordering::AcqRel) >= OPEN_TRACKS_PER_SESSION {
+            mine.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        if !self.relay.open_track(track) {
+            mine.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(OpenSlot {
+            relay: Arc::clone(&self.relay),
+            track: track.clone(),
+            mine,
+        })
+    }
+
+    /// Pause or resume a subscription the publisher started with PUBLISH:
+    /// a REQUEST_UPDATE on its stream (section 9.5).
+    async fn update_paused(&self, send: &Shared<T::Send>, paused: bool) -> Result<(), Abort> {
+        let m = Message::RequestUpdate {
+            request_id: self.next_request_id.fetch_add(2, Ordering::Relaxed),
+            params: Params {
+                paused: Some(paused),
+                ..Params::default()
+            },
+        };
+        self.write(send, &m).await
+    }
+
+    /// The relay's SUBSCRIBE_TRACKS to this (publisher's) session: each
+    /// track under `prefix` that it publishes comes as a PUBLISH, paused
+    /// until a subscriber here wants it (sections 3.6, 7.7). Held until
+    /// `cancel` (RESET_STREAM and STOP_SENDING, section 6.4.2.2), or until
+    /// the publisher ends it.
+    pub(crate) async fn watch_tracks_upstream(
+        self: Arc<Self>,
+        prefix: Namespace,
+        cancel: CancellationToken,
+    ) {
+        if self.goaway_received.load(Ordering::Acquire) || !self.setup_complete().await {
+            return;
+        }
+        let Ok((mut send, recv)) = self.t.open_bi().await else {
+            return;
+        };
+        let mut recv = FrameReader::new(recv);
+        let request_id = self.next_request_id.fetch_add(2, Ordering::Relaxed);
+        self.track_watches_out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(request_id, cancel.clone());
+        let _forget = OnDrop(Some({
+            let me = Arc::clone(&self);
+            move || {
+                me.track_watches_out
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&request_id);
+            }
+        }));
+        let m = Message::SubscribeTracks(PrefixRequest {
+            request_id,
+            prefix,
+            params: Params {
+                paused: Some(true),
+                ..Params::default()
+            },
+        });
+        if send.write_all(&m.encode(self.version)).await.is_err() {
+            return;
+        }
+        let limit = self.settings.max_control_message;
+        let ok_ctx = Context {
+            ok_allows: allowed::ok_expires(),
+            ..Context::default()
+        };
+        let first = tokio::select! {
+            f = tokio::time::timeout(RESPONSE_TIMEOUT, recv.read_frame(self.version, limit)) => f,
+            () = cancel.cancelled() => {
+                send.reset(ResetCode::Cancelled as u32);
+                recv.get_mut().stop(ResetCode::Cancelled as u32);
+                return;
+            }
+            () = self.closing.cancelled() => return,
+        };
+        match first {
+            Ok(Ok(Some((message::REQUEST_OK, body)))) => {
+                if let Err(e) = Message::decode(message::REQUEST_OK, &body, self.version, &ok_ctx) {
+                    self.fail(&e);
+                    return;
+                }
+            }
+            Ok(Ok(Some((message::REQUEST_ERROR, _)))) => return,
+            // Anything else first closes the session (section 3.6)
+            Ok(Ok(Some(_))) => {
+                self.fail(&SessionError::new(
+                    C::UnexpectedMessage,
+                    "SUBSCRIBE_TRACKS answered with neither OK nor ERROR",
+                ));
+                return;
+            }
+            Ok(Err(FrameError::Session(e))) => {
+                self.fail(&e);
+                return;
+            }
+            Err(_) => {
+                send.reset(ResetCode::Cancelled as u32);
+                recv.get_mut().stop(ResetCode::Cancelled as u32);
+                return;
+            }
+            Ok(Ok(None) | Err(FrameError::Io(_))) => return,
+        }
+        let ctx = Context::default();
+        loop {
+            tokio::select! {
+                frame = recv.read_frame(self.version, limit) => match frame {
+                    // A track it could not publish to this relay (3.6.3)
+                    Ok(Some((message::PUBLISH_SKIPPED, body))) => {
+                        if let Err(e) = Message::decode(message::PUBLISH_SKIPPED, &body, self.version, &ctx) {
+                            self.fail(&e);
+                            return;
+                        }
+                    }
+                    Ok(Some(_)) => {
+                        self.fail(&SessionError::new(
+                            C::UnexpectedMessage,
+                            "an unexpected message on a SUBSCRIBE_TRACKS",
+                        ));
+                        return;
+                    }
+                    Ok(None) | Err(FrameError::Io(_)) => return,
+                    Err(FrameError::Session(e)) => {
+                        self.fail(&e);
+                        return;
+                    }
+                },
+                () = cancel.cancelled() => {
+                    send.reset(ResetCode::Cancelled as u32);
+                    recv.get_mut().stop(ResetCode::Cancelled as u32);
+                    return;
+                }
+                () = self.closing.cancelled() => return,
+            }
+        }
+    }
+
     async fn serve_publish_namespace(
         self: Arc<Self>,
         send: Shared<T::Send>,
-        mut recv: BufReader<T::Recv>,
+        mut recv: FrameReader<T::Recv>,
         r: PrefixRequest,
     ) -> Result<(), Abort> {
         let tokens = self.tokens_for(&r.params)?;
@@ -2017,7 +2367,7 @@ impl<T: Transport> Session<T> {
         };
         let limit = self.settings.max_control_message;
         let result = loop {
-            match read_frame(&mut recv, self.version, limit).await {
+            match recv.read_frame(self.version, limit).await {
                 Ok(Some((message::REQUEST_UPDATE, body))) => {
                     let Message::RequestUpdate { request_id, params } =
                         Message::decode(message::REQUEST_UPDATE, &body, self.version, &ctx)?
@@ -2081,7 +2431,7 @@ impl<T: Transport> Session<T> {
     async fn serve_subscribe_namespace(
         self: Arc<Self>,
         send: Shared<T::Send>,
-        mut recv: BufReader<T::Recv>,
+        mut recv: FrameReader<T::Recv>,
         r: PrefixRequest,
     ) -> Result<(), Abort> {
         let _ = self.tokens_for(&r.params)?;
@@ -2148,7 +2498,7 @@ impl<T: Transport> Session<T> {
                     }
                     None => return Ok(()),
                 },
-                frame = read_frame(&mut recv, self.version, limit), if recv_open => match frame {
+                frame = recv.read_frame(self.version, limit), if recv_open => match frame {
                     Ok(Some((message::REQUEST_UPDATE, body))) => {
                         let Message::RequestUpdate { request_id, params } = Message::decode(message::REQUEST_UPDATE, &body, self.version, &ctx)? else { unreachable!() };
                         self.check_update_id(request_id, recv.buffer())?;
@@ -2195,7 +2545,7 @@ impl<T: Transport> Session<T> {
     async fn serve_subscribe_tracks(
         self: Arc<Self>,
         send: Shared<T::Send>,
-        mut recv: BufReader<T::Recv>,
+        mut recv: FrameReader<T::Recv>,
         r: PrefixRequest,
     ) -> Result<(), Abort> {
         let _ = self.tokens_for(&r.params)?;
@@ -2207,7 +2557,7 @@ impl<T: Transport> Session<T> {
         if let Some(why) = self.filter_refusal(&r.params) {
             return self.refuse(&send, RequestCode::InvalidFilter, why, 0).await;
         }
-        let (watch_id, now, mut arrivals) = self.relay.watch_tracks(r.prefix.clone());
+        let (watch_id, now, mut arrivals) = self.relay.watch_tracks(&r.prefix);
         let _unwatch = OnDrop(Some({
             let relay = Arc::clone(&self.relay);
             move || relay.unwatch_tracks(watch_id)
@@ -2244,7 +2594,7 @@ impl<T: Transport> Session<T> {
                     }
                     None => return Ok(()),
                 },
-                frame = read_frame(&mut recv, self.version, limit), if recv_open => match frame {
+                frame = recv.read_frame(self.version, limit), if recv_open => match frame {
                     Ok(Some((message::REQUEST_UPDATE, body))) => {
                         let Message::RequestUpdate { request_id, params } = Message::decode(message::REQUEST_UPDATE, &body, self.version, &ctx)? else { unreachable!() };
                         self.check_update_id(request_id, recv.buffer())?;
@@ -2262,7 +2612,7 @@ impl<T: Transport> Session<T> {
                         }
                         if let Some(p) = params.track_namespace_prefix {
                             prefix = p;
-                            self.relay.update_track_watch(watch_id, prefix.clone());
+                            self.relay.update_track_watch(watch_id, &prefix);
                         }
                         if let Some(paused) = params.paused {
                             template.paused = Some(paused);
@@ -2330,7 +2680,11 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), Abort> {
         let (send, recv) = self.t.open_bi().await.map_err(|_| Abort::Gone)?;
         let send: Shared<T::Send> = Arc::new(tokio::sync::Mutex::new(send));
-        let mut recv = BufReader::new(recv);
+        let mut recv = FrameReader::new(recv);
+        // Its LARGEST_OBJECT from an unpaused upstream (section 7.5)
+        if self.live_upstream(&track).await.is_err() {
+            return Ok(());
+        }
         let request_id = self.next_request_id.fetch_add(2, Ordering::Relaxed);
         let alias = self.next_alias.fetch_add(1, Ordering::Relaxed);
         let events = track.subscribe();
@@ -2343,6 +2697,9 @@ impl<T: Transport> Session<T> {
             subscriber_priority: template.subscriber_priority,
             group_order: template.group_order,
             location_filter: template.location_filter,
+            // How the subscriber joins: the fill it asked for in its
+            // SUBSCRIBE_TRACKS, opened once it accepts (section 3.6.2)
+            fill: template.fill.clone(),
             object_delivery_timeout: template.object_delivery_timeout,
             subgroup_delivery_timeout: template.subgroup_delivery_timeout,
             ..Params::default()
@@ -2365,7 +2722,7 @@ impl<T: Transport> Session<T> {
         };
         let first = tokio::time::timeout(
             RESPONSE_TIMEOUT,
-            read_frame(&mut recv, self.version, self.settings.max_control_message),
+            recv.read_frame(self.version, self.settings.max_control_message),
         )
         .await;
         match first {
@@ -2392,6 +2749,13 @@ impl<T: Transport> Session<T> {
             state: state_rx,
             streams_opened: Arc::new(AtomicU64::new(0)),
         };
+        // The fill a SUBSCRIBE_TRACKS asked for, as a SUBSCRIBE's is: the
+        // subscriber joins at the group it named, not at the next one
+        if let Some(fill) = template.fill.as_deref() {
+            if !state_tx.borrow().paused {
+                delivery.spawn_fill(&template, fill);
+            }
+        }
         let update_ctx = Context {
             update_allows: allowed::update_subscription(),
             ..Context::default()
@@ -2447,7 +2811,7 @@ impl<T: Transport> Session<T> {
             .await
             .map_err(|e| (RequestCode::InternalError as u64, e.0))?;
         let mut send = send;
-        let mut recv = BufReader::new(recv);
+        let mut recv = FrameReader::new(recv);
         let request_id = self.next_request_id.fetch_add(2, Ordering::Relaxed);
         let m = Message::Subscribe(TrackRequest {
             request_id,
@@ -2463,7 +2827,7 @@ impl<T: Transport> Session<T> {
         let ctx = Context::default();
         let first = tokio::time::timeout(
             RESPONSE_TIMEOUT,
-            read_frame(&mut recv, self.version, self.settings.max_control_message),
+            recv.read_frame(self.version, self.settings.max_control_message),
         )
         .await
         .map_err(|_| (RequestCode::Timeout as u64, "no answer in time".to_string()))?;
@@ -2528,6 +2892,9 @@ impl<T: Transport> Session<T> {
             id: self.id,
         });
         track.attach_publisher(upstream);
+        // Unpaused for as long as it is held: the Largest Object counts
+        // from it (section 7.5)
+        let live = LiveUpstream::new(&track, true);
         // Where the track's requests for a new group go while it is held
         let (updates_tx, mut updates) = mpsc::channel::<u64>(8);
         self.upstream_updates
@@ -2554,7 +2921,7 @@ impl<T: Transport> Session<T> {
                             break;
                         }
                     }
-                    frame = read_frame(&mut recv, me.version, limit) => match frame {
+                    frame = recv.read_frame(me.version, limit) => match frame {
                         Ok(Some((message::PUBLISH_DONE, _)) | None) | Err(_) => break,
                         Ok(Some((message::PUBLISH_STATE_NOTIFY, body))) => {
                             if let Ok(Message::PublishStateNotify(p)) = Message::decode(message::PUBLISH_STATE_NOTIFY, &body, me.version, &Context::default()) {
@@ -2607,6 +2974,7 @@ impl<T: Transport> Session<T> {
                 }
             }
             track.detach_publisher(me.id);
+            drop(live);
         });
         Ok(())
     }
@@ -2658,7 +3026,7 @@ impl<T: Transport> Session<T> {
                 unanswered(&me);
                 return;
             };
-            let mut recv = BufReader::new(recv);
+            let mut recv = FrameReader::new(recv);
             let m = Message::Fetch(TrackRequest {
                 request_id,
                 track,
@@ -2689,7 +3057,7 @@ impl<T: Transport> Session<T> {
             };
             let answer = tokio::time::timeout(
                 timeout,
-                read_frame(&mut recv, me.version, me.settings.max_control_message),
+                recv.read_frame(me.version, me.settings.max_control_message),
             )
             .await;
             match answer {
@@ -2766,6 +3134,20 @@ async fn stream_stopped<S: SendHalf>(send: &Shared<S>) {
 }
 
 /// Runs a closure when dropped.
+/// A track's place in the open namespace ([`Session::open_slot`]).
+struct OpenSlot {
+    relay: Arc<Relay>,
+    track: TrackName,
+    mine: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for OpenSlot {
+    fn drop(&mut self) {
+        self.mine.fetch_sub(1, Ordering::AcqRel);
+        self.relay.close_open_track(&self.track);
+    }
+}
+
 struct OnDrop<F: FnOnce()>(Option<F>);
 
 impl<F: FnOnce()> Drop for OnDrop<F> {
@@ -2866,6 +3248,19 @@ impl<T: Transport> NamespacePublisher for SessionUpstream<T> {
     ) -> BoxFuture<'static, Option<mpsc::Receiver<FetchEntry>>> {
         let session = self.session.upgrade();
         Box::pin(async move { session?.fetch_upstream(track, start, end, timeout) })
+    }
+
+    fn watch_tracks_upstream(
+        &self,
+        prefix: Namespace,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, ()> {
+        let session = self.session.upgrade();
+        Box::pin(async move {
+            if let Some(s) = session {
+                s.watch_tracks_upstream(prefix, cancel).await;
+            }
+        })
     }
 
     fn session_id(&self) -> u64 {
@@ -3144,6 +3539,9 @@ impl<T: Transport> Delivery_<T> {
     }
 
     async fn run(mut self, mut events: broadcast::Receiver<Event>) -> Outcome {
+        // Counted while it is not paused: a paused upstream is resumed for
+        // it (section 7.7)
+        let mut demand = Demand::new(&self.track, !self.state.borrow().paused);
         let mut open: HashMap<(u64, u64), OpenStream> = HashMap::new();
         let mut stopped: BTreeSet<(u64, u64)> = BTreeSet::new();
         let publisher_priority = self.track.default_priority();
@@ -3234,6 +3632,7 @@ impl<T: Transport> Delivery_<T> {
                     if st.failed {
                         break Outcome::Done { code: DoneCode::UpdateFailed, reason: "REQUEST_UPDATE failed".into(), streams: 0 };
                     }
+                    demand.set(!st.paused);
                     // Paused, or narrowed past an open stream's group: reset
                     // it (section 11.3.2)
                     open.retain(|(g, _), s| {

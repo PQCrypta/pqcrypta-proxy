@@ -168,6 +168,9 @@ max_object_kb = 4096
 # Pages on other origins that may open a session at `path`; a page on the
 # origin the request names always may, and "*" admits any.
 # allowed_origins = ["https://player.example.com"]
+# A namespace anyone may publish under without a token, for end-to-end tests
+# (small limits; docs/MOQ.md "The open namespace").
+# open_namespace = ["moq-conformance"]
 
 # =============================
 # TLS Configuration

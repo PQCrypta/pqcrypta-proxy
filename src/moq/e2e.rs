@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::io::BufReader;
 
 use super::codec::{put_vi64, read_vi64, Location, Namespace, TrackName};
 use super::data::{
@@ -20,8 +19,8 @@ use super::data::{
     ObjectStatus, SubgroupHeader, SubgroupIdMode, STREAM_FETCH_HEADER,
 };
 use super::message::{
-    self, read_frame, Context, GroupOrder, LocationFilter, Message, Params, PrefixRequest, Publish,
-    Setup, Token, TrackRequest,
+    self, Context, FrameReader, GroupOrder, LocationFilter, Message, Params, PrefixRequest,
+    Publish, Setup, Token, TrackRequest,
 };
 use super::version::Version;
 use super::Moq;
@@ -153,8 +152,9 @@ impl Client {
             .await
             .expect("the server's control stream")
             .unwrap();
-        let mut recv = BufReader::new(recv);
-        let (kind, body) = read_frame(&mut recv, v, 1 << 20)
+        let mut recv = FrameReader::new(recv);
+        let (kind, body) = recv
+            .read_frame(v, 1 << 20)
             .await
             .ok()
             .flatten()
@@ -164,7 +164,7 @@ impl Client {
         // The server's control stream stays open for GOAWAY
         tokio::spawn(async move {
             let mut r = recv;
-            while let Ok(Some(_)) = read_frame(&mut r, v, 1 << 20).await {}
+            while let Ok(Some(_)) = r.read_frame(v, 1 << 20).await {}
         });
         Self {
             conn,
@@ -211,14 +211,14 @@ impl Client {
         m: Message,
     ) -> (
         quinn::SendStream,
-        BufReader<quinn::RecvStream>,
+        FrameReader<quinn::RecvStream>,
         u64,
         Message,
     ) {
         let (mut send, recv) = self.conn.open_bi().await.unwrap();
         send.write_all(&m.encode(self.v)).await.unwrap();
-        let mut recv = BufReader::new(recv);
-        let (kind, body) = tokio::time::timeout(WAIT, read_frame(&mut recv, self.v, 1 << 20))
+        let mut recv = FrameReader::new(recv);
+        let (kind, body) = tokio::time::timeout(WAIT, recv.read_frame(self.v, 1 << 20))
             .await
             .expect("an answer in time")
             .ok()
@@ -320,7 +320,7 @@ async fn receive_subgroup(conn: &quinn::Connection) -> (u64, u64, Vec<(u64, Byte
         .await
         .expect("a subgroup stream")
         .unwrap();
-    let mut r = BufReader::new(recv);
+    let mut r = FrameReader::new(recv);
     let flags = read_vi64(&mut r).await.unwrap().unwrap();
     let header = SubgroupHeader::read(flags, &mut r)
         .await
@@ -432,7 +432,7 @@ async fn published_objects_reach_a_subscriber_and_a_fetch_in_both_drafts() {
             .await
             .unwrap()
             .unwrap();
-        let mut r = BufReader::new(recv);
+        let mut r = FrameReader::new(recv);
         assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
         assert_eq!(read_vi64(&mut r).await.unwrap(), Some(id));
         let mut state = FetchState::default();
@@ -566,6 +566,138 @@ async fn publishing_needs_a_token_for_the_namespace() {
     assert_eq!(kind, message::REQUEST_OK);
 }
 
+/// The open namespace (`[moq] open_namespace`): a track a field below it
+/// takes no token, reaches a subscriber, and is held to the open limits
+/// (small objects, few tracks a session); the prefix itself, PUBLISH_NAMESPACE
+/// there and every other namespace still need one, and no namespace is open
+/// unless configured
+#[tokio::test]
+async fn the_open_namespace_takes_a_track_without_a_token_within_its_limits() {
+    let v = Version::Draft23;
+    let open = |rest: &'static [u8]| TrackName {
+        namespace: ns(&[b"moq-conformance", rest]),
+        name: Bytes::from_static(b"probe"),
+    };
+    let publish = |c: &mut Client, t: TrackName| {
+        let id = c.id();
+        Message::Publish(Publish {
+            request_id: id,
+            track: t,
+            track_alias: id + 1,
+            params: Params::default(),
+            properties: Bytes::new(),
+        })
+    };
+    let refused = |kind: u64, m: &Message| match m {
+        Message::RequestError(e) if kind == message::REQUEST_ERROR => Some(e.code),
+        _ => None,
+    };
+
+    // Off unless configured
+    {
+        let (server, _moq, _accept, cert) = relay().await;
+        let mut c = Client::connect(&server, &cert, v, Setup::default()).await;
+        let m = publish(&mut c, open(b"a"));
+        let (_s, _r, kind, m) = c.request(m).await;
+        assert_eq!(refused(kind, &m), Some(0x1), "UNAUTHORIZED");
+    }
+
+    let (server, _moq, _accept, cert) =
+        relay_with(|c| c.open_namespace = vec!["moq-conformance".into()]).await;
+    let mut publisher = Client::connect(&server, &cert, v, Setup::default()).await;
+    let m = publish(&mut publisher, open(b"a"));
+    let (_publishing, _r, kind, _) = publisher.request(m).await;
+    assert_eq!(kind, message::REQUEST_OK, "a track below the open prefix");
+    let alias = publisher.next_id - 1;
+    for (t, case) in [
+        (
+            TrackName {
+                namespace: ns(&[b"moq-conformance"]),
+                name: Bytes::from_static(b"probe"),
+            },
+            "the prefix itself",
+        ),
+        (track(), "another namespace"),
+    ] {
+        let m = publish(&mut publisher, t);
+        let (_s, _r, kind, m) = publisher.request(m).await;
+        assert_eq!(refused(kind, &m), Some(0x1), "{case}");
+    }
+    let id = publisher.id();
+    let (_s, _r, kind, m) = publisher
+        .request(Message::PublishNamespace(PrefixRequest {
+            request_id: id,
+            prefix: ns(&[b"moq-conformance", b"b"]),
+            params: Params::default(),
+        }))
+        .await;
+    assert_eq!(refused(kind, &m), Some(0x1), "PUBLISH_NAMESPACE");
+
+    // A subscriber gets its objects, but not one past the open size
+    let mut subscriber = Client::connect(&server, &cert, v, Setup::default()).await;
+    let id = subscriber.id();
+    let (_sub, _r, kind, _) = subscriber
+        .request(Message::Subscribe(TrackRequest {
+            request_id: id,
+            track: open(b"a"),
+            params: Params::default(),
+        }))
+        .await;
+    assert_eq!(kind, message::SUBSCRIBE_OK);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let (_, group, got) = loop {
+        send_subgroup(&publisher.conn, alias, 1, &[object(1, 0, b"small")]).await;
+        if let Ok(received) = tokio::time::timeout(
+            Duration::from_millis(500),
+            receive_subgroup(&subscriber.conn),
+        )
+        .await
+        {
+            break received;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "delivered");
+    };
+    assert_eq!((group, got), (1, vec![(0, Bytes::from_static(b"small"))]));
+    let large = Object {
+        payload: Bytes::from(vec![7u8; 2048]),
+        ..object(2, 0, b"")
+    };
+    send_subgroup(&publisher.conn, alias, 2, &[large]).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), receive_subgroup(&subscriber.conn))
+            .await
+            .is_err(),
+        "an object past the open size is not forwarded"
+    );
+
+    // A session publishes a few tracks there at once: each holds its place
+    // while its PUBLISH lasts
+    let mut held = Vec::new();
+    for rest in [&b"c"[..], b"d", b"e", b"f"] {
+        let m = publish(&mut publisher, open(rest));
+        let (s, r, kind, m) = publisher.request(m).await;
+        if kind == message::REQUEST_OK {
+            held.push((s, r));
+        } else {
+            assert_eq!(refused(kind, &m), Some(0x9), "EXCESSIVE_LOAD");
+        }
+    }
+    assert_eq!(held.len() + 1, 4, "four tracks a session");
+    // One that ends gives its place back
+    drop(held.pop());
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let m = publish(&mut publisher, open(b"g"));
+        let (s, r, kind, _) = publisher.request(m).await;
+        if kind == message::REQUEST_OK {
+            held.push((s, r));
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "a place again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn namespace_subscribers_hear_advertisements_and_subscriptions_reach_the_publisher() {
     let (server, _moq, _accept, cert) = relay().await;
@@ -595,7 +727,7 @@ async fn namespace_subscribers_hear_advertisements_and_subscriptions_reach_the_p
         }))
         .await;
     assert_eq!(kind, message::REQUEST_OK);
-    let (kind, body) = tokio::time::timeout(WAIT, read_frame(&mut wr, v, 1 << 20))
+    let (kind, body) = tokio::time::timeout(WAIT, wr.read_frame(v, 1 << 20))
         .await
         .unwrap()
         .ok()
@@ -616,12 +748,8 @@ async fn namespace_subscribers_hear_advertisements_and_subscriptions_reach_the_p
             .await
             .unwrap()
             .unwrap();
-        let mut recv = BufReader::new(recv);
-        let (kind, body) = read_frame(&mut recv, v, 1 << 20)
-            .await
-            .ok()
-            .flatten()
-            .unwrap();
+        let mut recv = FrameReader::new(recv);
+        let (kind, body) = recv.read_frame(v, 1 << 20).await.ok().flatten().unwrap();
         assert_eq!(kind, message::SUBSCRIBE);
         let Message::Subscribe(req) = Message::decode(kind, &body, v, &Context::default()).unwrap()
         else {
@@ -912,8 +1040,8 @@ async fn serve_finished_track(conn: quinn::Connection, v: Version, objects: Vec<
         let conn = conn.clone();
         let objects = objects.clone();
         tokio::spawn(async move {
-            let mut recv = BufReader::new(recv);
-            let Some((kind, body)) = read_frame(&mut recv, v, 1 << 20).await.ok().flatten() else {
+            let mut recv = FrameReader::new(recv);
+            let Some((kind, body)) = recv.read_frame(v, 1 << 20).await.ok().flatten() else {
                 return;
             };
             match Message::decode(kind, &body, v, &Context::default()).unwrap() {
@@ -1006,7 +1134,7 @@ async fn fetch_all(
         .await
         .unwrap()
         .unwrap();
-    let mut r = BufReader::new(recv);
+    let mut r = FrameReader::new(recv);
     assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
     assert_eq!(read_vi64(&mut r).await.unwrap(), Some(id));
     let mut state = FetchState::default();
@@ -1116,7 +1244,7 @@ async fn a_fetch_past_the_cache_is_filled_by_the_namespace_s_publisher() {
 async fn advertise(
     publisher: &mut Client,
     prefix: &Namespace,
-) -> (u64, (quinn::SendStream, BufReader<quinn::RecvStream>)) {
+) -> (u64, (quinn::SendStream, FrameReader<quinn::RecvStream>)) {
     let id = publisher.id();
     let (send, recv, kind, _) = publisher
         .request(Message::PublishNamespace(PrefixRequest {
@@ -1191,8 +1319,8 @@ async fn refuse_fetches(conn: quinn::Connection, v: Version) {
     while let Ok(Ok((mut send, recv))) = tokio::time::timeout(WAIT, conn.accept_bi()).await {
         let conn = conn.clone();
         tokio::spawn(async move {
-            let mut recv = BufReader::new(recv);
-            let Some((kind, body)) = read_frame(&mut recv, v, 1 << 20).await.ok().flatten() else {
+            let mut recv = FrameReader::new(recv);
+            let Some((kind, body)) = recv.read_frame(v, 1 << 20).await.ok().flatten() else {
                 return;
             };
             match Message::decode(kind, &body, v, &Context::default()).unwrap() {
@@ -1385,7 +1513,7 @@ async fn an_edge_relay_serves_the_origin_s_tracks() {
         .await
         .unwrap()
         .unwrap();
-    let mut r = BufReader::new(recv);
+    let mut r = FrameReader::new(recv);
     assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
     assert_eq!(read_vi64(&mut r).await.unwrap(), Some(id));
     let mut state = FetchState::default();
@@ -1507,7 +1635,7 @@ async fn fetch_locations(
         .await
         .expect("a fetch stream")
         .unwrap();
-    let mut stream = BufReader::new(recv);
+    let mut stream = FrameReader::new(recv);
     assert_eq!(
         read_vi64(&mut stream).await.unwrap(),
         Some(STREAM_FETCH_HEADER)
@@ -1728,8 +1856,8 @@ async fn publisher_of(
 }
 
 /// The next message on a request stream, decoded
-async fn next_message(recv: &mut BufReader<quinn::RecvStream>, v: Version) -> (u64, Message) {
-    let (kind, body) = tokio::time::timeout(WAIT, read_frame(recv, v, 1 << 20))
+async fn next_message(recv: &mut FrameReader<quinn::RecvStream>, v: Version) -> (u64, Message) {
+    let (kind, body) = tokio::time::timeout(WAIT, recv.read_frame(v, 1 << 20))
         .await
         .expect("a message in time")
         .ok()
@@ -1772,7 +1900,7 @@ async fn subscribe_tracks_offers_each_track_under_the_prefix() {
         .await
         .expect("the relay offers the track")
         .unwrap();
-    let mut recv = BufReader::new(recv);
+    let mut recv = FrameReader::new(recv);
     let (kind, offer) = next_message(&mut recv, v).await;
     assert_eq!(kind, message::PUBLISH);
     let Message::Publish(offer) = offer else {
@@ -1825,6 +1953,271 @@ async fn subscribe_tracks_offers_each_track_under_the_prefix() {
         .unwrap();
     let (kind, _) = next_message(&mut watch_recv, v).await;
     assert_eq!(kind, message::REQUEST_OK, "the update's answer");
+}
+
+/// A relay as [`relay`] with its settings changed.
+async fn relay_with(change: impl FnOnce(&mut MoqConfig)) -> Served {
+    let mut config = MoqConfig {
+        enabled: true,
+        publish_key: Some(KEY.into()),
+        ..MoqConfig::default()
+    };
+    change(&mut config);
+    serve(Moq::new(&config).expect("the relay"))
+}
+
+/// Until the relay holds `t` through `largest`, as a TRACK_STATUS says
+async fn cached_through(subscriber: &mut Client, t: &TrackName, largest: Location) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let id = subscriber.id();
+        let (_s, _r, _, ok) = subscriber
+            .request(Message::TrackStatus(TrackRequest {
+                request_id: id,
+                track: t.clone(),
+                params: Params::default(),
+            }))
+            .await;
+        if matches!(ok, Message::RequestOk { ref params, .. } if params.largest_object == Some(largest))
+        {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "cached");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn request_ok() -> Message {
+    Message::RequestOk {
+        params: Params::default(),
+        properties: Bytes::new(),
+    }
+}
+
+/// A SUBSCRIBE_TRACKS that asks to join at the current group (a Location
+/// Filter and FILL_PARAMETERS, section 3.6.2) has each offered track's
+/// PUBLISH carry them, and the fill opened once the subscriber accepts: it
+/// joined at the next group until 2026-12-07. Its AUTHORIZATION_TOKEN is not
+/// copied into the PUBLISH (section 9.19.2).
+#[tokio::test]
+async fn subscribe_tracks_with_a_fill_joins_each_track_at_its_current_group() {
+    let (server, _moq, _accept, cert) = relay().await;
+    let v = Version::Draft23;
+    let t = track();
+    let (publisher, _publishing) = publisher_of(&server, &cert, v, &t, 3).await;
+    let current = [object(1, 0, b"one"), object(1, 1, b"two")];
+    send_subgroup(&publisher.conn, 3, 0, &[object(0, 0, b"zero")]).await;
+    send_subgroup(&publisher.conn, 3, 1, &current).await;
+    let mut subscriber = Client::connect(&server, &cert, v, Setup::default()).await;
+    cached_through(&mut subscriber, &t, Location::new(1, 1)).await;
+
+    let id = subscriber.id();
+    let join = LocationFilter::RelativeStart { start_group: 1 };
+    let (_watch_send, _watch_recv, kind, _) = subscriber
+        .request(Message::SubscribeTracks(PrefixRequest {
+            request_id: id,
+            prefix: ns(&[b"music"]),
+            params: Params {
+                auth_tokens: vec![token_for(&ns(&[b"music"]))],
+                location_filter: Some(LocationFilter::NextObject),
+                fill: Some(Box::new(Params {
+                    location_filter: Some(join),
+                    ..Params::default()
+                })),
+                ..Params::default()
+            },
+        }))
+        .await;
+    assert_eq!(kind, message::REQUEST_OK);
+    let (mut send, recv) = tokio::time::timeout(WAIT, subscriber.conn.accept_bi())
+        .await
+        .expect("the relay offers the track")
+        .unwrap();
+    let mut recv = FrameReader::new(recv);
+    let (kind, offer) = next_message(&mut recv, v).await;
+    assert_eq!(kind, message::PUBLISH);
+    let Message::Publish(offer) = offer else {
+        unreachable!()
+    };
+    assert_eq!(
+        offer.params.location_filter,
+        Some(LocationFilter::NextObject)
+    );
+    assert_eq!(
+        offer.params.fill.as_deref().and_then(|f| f.location_filter),
+        Some(join),
+        "the PUBLISH carries the fill"
+    );
+    assert_eq!(offer.params.largest_object, Some(Location::new(1, 1)));
+    assert!(
+        offer.params.auth_tokens.is_empty(),
+        "the request's token is not copied"
+    );
+    send.write_all(&request_ok().encode(v)).await.unwrap();
+
+    let fill = tokio::time::timeout(WAIT, subscriber.conn.accept_uni())
+        .await
+        .expect("a fill stream")
+        .unwrap();
+    let mut r = FrameReader::new(fill);
+    assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
+    assert_eq!(
+        read_vi64(&mut r).await.unwrap(),
+        Some(offer.request_id),
+        "the offered subscription's own"
+    );
+    let mut state = FetchState::default();
+    let mut filled = Vec::new();
+    while let Some(e) = state
+        .read(&mut r, GroupOrder::Ascending, v, 1 << 20)
+        .await
+        .unwrap()
+    {
+        if let FetchEntry::Object(o) = e {
+            filled.push(o.payload);
+        }
+    }
+    let want: Vec<Bytes> = current.iter().map(|o| o.payload.clone()).collect();
+    assert_eq!(filled, want, "the current group");
+}
+
+/// SUBSCRIBE_TRACKS reaches the publisher of a namespace the relay knows
+/// only by PUBLISH_NAMESPACE (section 7.7): the relay asks it, paused, for
+/// its tracks; the paused PUBLISH that answers is resumed to offer it, its
+/// LARGEST_OBJECT the resume's answer's (section 7.2), and paused again
+/// `pause_after` after the subscriber leaves
+#[tokio::test]
+async fn subscribe_tracks_reaches_a_namespace_publisher_whose_track_resumes_on_demand() {
+    let (server, _moq, _accept, cert) = relay_with(|c| c.pause_after_ms = 1500).await;
+    let v = Version::Draft23;
+    let t = track();
+    let mut publisher = Client::connect(&server, &cert, v, Setup::default()).await;
+    let (kind, _advertising) = advertise(&mut publisher, &t.namespace).await;
+    assert_eq!(kind, message::REQUEST_OK);
+
+    let mut subscriber = Client::connect(&server, &cert, v, Setup::default()).await;
+    let id = subscriber.id();
+    let (_watch_send, _watch_recv, kind, _) = subscriber
+        .request(Message::SubscribeTracks(PrefixRequest {
+            request_id: id,
+            prefix: Namespace::default(),
+            params: Params::default(),
+        }))
+        .await;
+    assert_eq!(kind, message::REQUEST_OK);
+
+    // The relay's own SUBSCRIBE_TRACKS: the namespace advertised, paused
+    let (mut asked_send, asked_recv) = tokio::time::timeout(WAIT, publisher.conn.accept_bi())
+        .await
+        .expect("the relay asks the publisher")
+        .unwrap();
+    let mut asked_recv = FrameReader::new(asked_recv);
+    let (kind, asked) = next_message(&mut asked_recv, v).await;
+    assert_eq!(kind, message::SUBSCRIBE_TRACKS);
+    let Message::SubscribeTracks(asked) = asked else {
+        unreachable!()
+    };
+    assert_eq!(asked.prefix, t.namespace, "the namespace it advertised");
+    assert_eq!(asked.params.paused, Some(true));
+    assert_eq!(asked.request_id % 2, 1, "the relay's requests are odd");
+    asked_send.write_all(&request_ok().encode(v)).await.unwrap();
+
+    // Its PUBLISH, paused as asked
+    let pid = publisher.id();
+    let (mut publish_send, mut publish_recv, kind, _) = publisher
+        .request(Message::Publish(Publish {
+            request_id: pid,
+            track: t.clone(),
+            track_alias: 9,
+            params: Params {
+                auth_tokens: vec![token_for(&t.namespace)],
+                subscribe_tracks_id: Some(asked.request_id),
+                paused: Some(true),
+                largest_object: Some(Location::new(2, 0)),
+                ..Params::default()
+            },
+            properties: Bytes::new(),
+        }))
+        .await;
+    assert_eq!(kind, message::REQUEST_OK, "PUBLISH_OK");
+
+    // To offer it, the relay resumes it and waits for the answer
+    assert_eq!(
+        next_update(&mut publish_recv, v).await,
+        Some(false),
+        "resumed"
+    );
+    let resumed = Message::RequestOk {
+        params: Params {
+            largest_object: Some(Location::new(5, 3)),
+            ..Params::default()
+        },
+        properties: Bytes::new(),
+    };
+    publish_send.write_all(&resumed.encode(v)).await.unwrap();
+
+    let (mut send, recv) = tokio::time::timeout(WAIT, subscriber.conn.accept_bi())
+        .await
+        .expect("the relay offers the track")
+        .unwrap();
+    let mut recv = FrameReader::new(recv);
+    let (kind, offer) = next_message(&mut recv, v).await;
+    assert_eq!(kind, message::PUBLISH);
+    let Message::Publish(offer) = offer else {
+        unreachable!()
+    };
+    assert_eq!(offer.track, t);
+    assert_eq!(
+        offer.params.largest_object,
+        Some(Location::new(5, 3)),
+        "the resumed upstream's, not the paused PUBLISH's"
+    );
+    send.write_all(&request_ok().encode(v)).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let (alias, group, got) = loop {
+        send_subgroup(&publisher.conn, 9, 6, &[object(6, 0, b"live")]).await;
+        if let Ok(received) = tokio::time::timeout(
+            Duration::from_millis(500),
+            receive_subgroup(&subscriber.conn),
+        )
+        .await
+        {
+            break received;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "delivered");
+    };
+    assert_eq!((alias, group), (offer.track_alias, 6));
+    assert_eq!(got, vec![(0, Bytes::from_static(b"live"))]);
+
+    // The subscriber cancels: `pause_after` later it is paused again
+    let _ = send.reset(0u32.into());
+    let _ = recv.get_mut().stop(0u32.into());
+    assert_eq!(
+        next_update(&mut publish_recv, v).await,
+        Some(true),
+        "paused once nobody wants it"
+    );
+}
+
+/// The PAUSED of the next REQUEST_UPDATE on a subscription's stream
+async fn next_update(recv: &mut FrameReader<quinn::RecvStream>, v: Version) -> Option<bool> {
+    let (kind, body) = tokio::time::timeout(WAIT, recv.read_frame(v, 1 << 20))
+        .await
+        .expect("a message in time")
+        .expect("readable")
+        .expect("not the stream's end");
+    assert_eq!(kind, message::REQUEST_UPDATE);
+    let ctx = Context {
+        update_allows: message::allowed::update_subscription(),
+        ..Context::default()
+    };
+    let Message::RequestUpdate { params, .. } =
+        Message::decode(kind, &body, v, &ctx).expect("well formed")
+    else {
+        unreachable!()
+    };
+    params.paused
 }
 
 /// TRACK_STATUS: the Largest Object of a track the relay holds, and a
@@ -2222,7 +2615,7 @@ async fn a_subscription_with_a_fill_gets_what_is_cached() {
             .await
             .unwrap_or_else(|_| panic!("a fill stream: {case}"))
             .unwrap();
-        let mut r = BufReader::new(recv);
+        let mut r = FrameReader::new(recv);
         assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
         assert_eq!(
             read_vi64(&mut r).await.unwrap(),

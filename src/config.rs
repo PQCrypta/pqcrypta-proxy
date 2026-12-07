@@ -401,6 +401,10 @@ pub struct MoqConfig {
     /// The longest a FETCH waits for upstream objects (FILL_TIMEOUT), in
     /// milliseconds. Default: 5000.
     pub fill_timeout_ms: u64,
+    /// How long an upstream subscription that a publisher started paused
+    /// (one the relay's SUBSCRIBE_TRACKS asked for) stays resumed after the
+    /// last subscriber here stops, in milliseconds. Default: 30000.
+    pub pause_after_ms: u64,
     /// GOAWAY's timeout when the proxy drains, in milliseconds. Default:
     /// 10000.
     pub goaway_timeout_ms: u64,
@@ -420,6 +424,15 @@ pub struct MoqConfig {
     /// and a client that sends no Origin (not a browser) is not asked; any
     /// other is refused with 403. Default: [].
     pub allowed_origins: Vec<String>,
+    /// A namespace prefix under which anyone may PUBLISH a track without a
+    /// token, so a client can test the relay end to end (a publisher and a
+    /// subscriber of its own): each entry one field, e.g.
+    /// `["moq-conformance"]`. A track's namespace must have a field of its
+    /// own past the prefix; PUBLISH_NAMESPACE there still needs a token, and
+    /// what is published is held to the open limits (a few tracks per
+    /// session and across the relay, small objects, few of them). Empty for
+    /// none. Default: [].
+    pub open_namespace: Vec<String>,
 }
 
 impl Default for MoqConfig {
@@ -436,12 +449,14 @@ impl Default for MoqConfig {
             max_tracks: 100_000,
             rendezvous_max_ms: 30_000,
             fill_timeout_ms: 5_000,
+            pause_after_ms: 30_000,
             goaway_timeout_ms: 10_000,
             max_request_updates: 16,
             max_filter_ranges: 64,
             max_auth_token_cache: 4096,
             max_control_message: 65_535,
             allowed_origins: Vec::new(),
+            open_namespace: Vec::new(),
         }
     }
 }
@@ -477,6 +492,16 @@ impl MoqConfig {
         }
         if !self.upstream.is_empty() {
             crate::moq::upstream::UpstreamUri::parse(&self.upstream)?;
+        }
+        if self.open_namespace.iter().any(String::is_empty)
+            || self
+                .open_namespace
+                .first()
+                .is_some_and(|f| f.starts_with('.'))
+        {
+            return Err(anyhow::anyhow!(
+                "moq.open_namespace fields must not be empty, and the first must not start with '.' (the reserved namespace)"
+            ));
         }
         if self.max_control_message < 65_535 {
             return Err(anyhow::anyhow!("moq.max_control_message must be at least 65535 (draft-ietf-moq-transport section 9.1.8)"));

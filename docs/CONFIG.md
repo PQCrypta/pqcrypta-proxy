@@ -275,12 +275,14 @@ session is sent GOAWAY and given `goaway_timeout_ms` to move.
 | `max_tracks` | usize | `100000` | Tracks held at once; unused tracks are dropped first |
 | `rendezvous_max_ms` | u64 | `30000` | The longest a SUBSCRIBE waits for a publisher (its RENDEZVOUS_TIMEOUT is capped at this) |
 | `fill_timeout_ms` | u64 | `5000` | The longest a FETCH waits for objects from upstream (its FILL_TIMEOUT is capped at this) |
+| `pause_after_ms` | u64 | `30000` | How long an upstream subscription a publisher started paused (one the relay's own SUBSCRIBE_TRACKS asked for) stays resumed after the last subscriber here stops; it is then paused with REQUEST_UPDATE |
 | `goaway_timeout_ms` | u64 | `10000` | The timeout GOAWAY states when the proxy drains |
 | `max_request_updates` | u64 | `16` | MAX_REQUEST_UPDATES sent in SETUP |
 | `max_filter_ranges` | u64 | `64` | MAX_FILTER_RANGES sent in SETUP |
 | `max_auth_token_cache` | u64 | `4096` | MAX_AUTH_TOKEN_CACHE_SIZE sent in SETUP, in bytes |
 | `max_control_message` | u64 | `65535` | MAX_CONTROL_MESSAGE_SIZE sent in SETUP (draft 23); at least 65535 |
 | `allowed_origins` | list | `[]` | Further origins whose pages may open a WebTransport session at `path`. A page on the origin the request names always may, `"*"` admits any, and a client with no Origin (not a browser) is not asked; others get 403 (draft-ietf-webtrans-http3-17 section 3.2) |
+| `open_namespace` | list | `[]` | A namespace prefix, one entry per field (e.g. `["moq-conformance"]`), under which anyone may PUBLISH a track without a token, for end-to-end tests; held to small limits (4 tracks a session, 64 across the relay, 1 KiB objects, 64 a track). See [MOQ.md](MOQ.md#the-open-namespace) |
 
 ```toml
 [moq]

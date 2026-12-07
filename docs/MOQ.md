@@ -94,6 +94,11 @@ Each request is one bidirectional stream, and every request type is served:
 - SUBSCRIBE_TRACKS;
 - REQUEST_UPDATE on each request it applies to.
 
+Each request's messages are read so that a read the request's loop gives up
+on (an update's deadline, a track arriving, the session closing) keeps what
+it had of a message for the next read: a message split across packets is
+never lost part way.
+
 Request IDs are checked for parity and reuse (INVALID_REQUEST_ID). Parameters
 are checked against what each message allows (INVALID_PARAMETER). Range
 Filters are checked against MAX_FILTER_RANGES and their own rules, and a
@@ -140,6 +145,32 @@ when it carries RENDEZVOUS_TIMEOUT, held up to that time (capped at
 `rendezvous_max_ms`) for one to arrive. An upstream subscription that nobody
 downstream has used for 30 seconds is cancelled.
 
+A SUBSCRIBE_TRACKS is offered every track under its prefix that has a
+publisher, each with a PUBLISH of the relay's own. That PUBLISH carries the
+request's Location Filter and FILL_PARAMETERS, and the fill opens once the
+subscriber accepts, so a subscriber joins each track at the group it asked
+for (section 3.6.2). The relay also passes the request on to every publisher
+whose PUBLISH_NAMESPACE it covers or lies within (section 7.7), which is how
+a track a publisher serves only on demand becomes known by name:
+
+- each such publisher is asked once, for the namespace it advertised, with
+  PAUSED, for as long as it advertises it, whatever prefixes subscribers ask
+  with: what the relay holds upstream is bounded by what publishers
+  advertise (section 15.7.1);
+- with no local publisher, the upstream relay is asked for the subscriber's
+  prefix while a subscriber holds it, at most 64 prefixes at once;
+- a publisher that refuses is not asked again for a minute.
+
+The PUBLISH that answers arrives paused. The relay resumes it with
+REQUEST_UPDATE while a subscriber here is sent the track, and pauses it again
+`pause_after_ms` after the last stops (section 7.7). A publisher's PUBLISH
+that arrives unpaused is kept so, its cache warm for the first subscriber.
+
+The relay computes LARGEST_OBJECT only from an upstream subscription that is
+unpaused (section 7.5). A SUBSCRIBE, FETCH or TRACK_STATUS, or an offer to a
+SUBSCRIBE_TRACKS, that finds every upstream of its track paused resumes one
+and answers with the LARGEST_OBJECT of the resume's REQUEST_UPDATE_OK.
+
 ### Relay to relay
 
 With `[moq] upstream = "moqt://host[:port]/path"`, the relay asks another
@@ -184,6 +215,23 @@ REGISTER to reuse it by alias. Issue a token with the configuration's key:
 ```bash
 pqcrypta-proxy --config /etc/pqcrypta/proxy-config.toml --moq-token music-radio --moq-token-days 30
 ```
+
+### The open namespace
+
+With `[moq] open_namespace = ["moq-conformance"]` (any prefix; empty, the
+default, for none), anyone may PUBLISH a track under that prefix without a
+token, so an outside client can test the relay end to end as both publisher
+and subscriber: a test analyzer's publish round trip, or an implementation's
+interoperability run. The relay keeps it small:
+
+- a track's namespace needs a field of its own past the prefix (one per
+  test, such as a random one); the prefix itself is not open;
+- PUBLISH_NAMESPACE there still needs a token, so no subscription is routed
+  to an anonymous session;
+- a session publishes at most 4 tracks there at once, and the relay at most
+  64; past that a PUBLISH is answered EXCESSIVE_LOAD;
+- an object larger than 1 KiB is refused (its stream stopped with
+  EXCESSIVE_LOAD, a datagram dropped), and a track holds at most 64 objects.
 
 A refused publish is answered UNAUTHORIZED, EXPIRED_AUTH_TOKEN or
 MALFORMED_AUTH_TOKEN. The token cache follows section 8.9: REGISTER, DELETE,
