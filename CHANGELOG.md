@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.34.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.34.0...v0.34.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **deps:** serde_json 1.0.157 in every lockfile (RUSTSEC-2026-0649, RUSTSEC-2026-0650) ([#391](https://github.com/PQCrypta/pqcrypta-proxy/issues/391)) ([781f8d7](https://github.com/PQCrypta/pqcrypta-proxy/commit/781f8d7164a452dfaeb889a854fd6b7bacc3771f))
+* **moq:** a subscription's fill ends at the Largest Object it was answered with ([#390](https://github.com/PQCrypta/pqcrypta-proxy/issues/390)) ([6ea45de](https://github.com/PQCrypta/pqcrypta-proxy/commit/6ea45de7393edd0c3201a439c122b48cc8ab8ac6))
+* **moq:** serve a relative Location Filter in a draft-22 FETCH ([1ef4ae4](https://github.com/PQCrypta/pqcrypta-proxy/commit/1ef4ae428a1b2eb46a303163e54a5ee54e45bd93))
+* **webtransport:** a session error ends the session with its code even as its handler finishes ([1ef4ae4](https://github.com/PQCrypta/pqcrypta-proxy/commit/1ef4ae428a1b2eb46a303163e54a5ee54e45bd93))
+
 ## [0.34.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.33.0...v0.34.0) (2026-12-07)
 
 
