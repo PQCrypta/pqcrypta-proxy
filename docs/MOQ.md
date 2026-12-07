@@ -25,6 +25,8 @@ The differences between 22 and 23 that the codec handles:
 
 - control message lengths (16 bits in 22, a varint in 23);
 - FETCH_OK in 22, REQUEST_OK in 23;
+- a relative Location Filter in FETCH: served in 22, from the Largest
+  Object's group as a subscription's is, and INVALID_RANGE in 23;
 - FORWARD in 22, PAUSED in 23;
 - the encoding of FILL_PARAMETERS;
 - REQUEST_ERROR's Redirect (22) versus its Error Details (23);
@@ -194,7 +196,9 @@ cannot be vouched for:
 
 Draft 23 responses also carry End of Group and End of Track where they are
 known. A relative Location Filter in a FETCH is refused with INVALID_RANGE
-(section 3.2).
+in draft 23 (section 3.2); in draft 22, which has no such rule, it selects
+from the Largest Object's group (StartGroup 1 is the current group) to the
+Largest Object, which FETCH_OK's End Location names.
 
 ## Publishing
 

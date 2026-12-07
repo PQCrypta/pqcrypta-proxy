@@ -1685,7 +1685,8 @@ impl<T: Transport> Session<T> {
             return self.refuse(&send, RequestCode::InvalidFilter, why, 0).await;
         }
         let filter = r.params.location_filter.unwrap_or(LocationFilter::None);
-        if filter.is_relative() {
+        // Draft 22 serves a relative filter from the Largest Object below
+        if filter.is_relative() && self.version.relative_fetch_refused() {
             return self
                 .refuse(
                     &send,

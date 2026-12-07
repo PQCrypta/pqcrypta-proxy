@@ -454,6 +454,62 @@ async fn published_objects_reach_a_subscriber_and_a_fetch_in_both_drafts() {
                 .collect::<Vec<_>>(),
             "{v}"
         );
+
+        // A relative Location Filter: INVALID_RANGE in draft 23 (section
+        // 3.2); in draft 22, the current group to the Largest Object, which
+        // FETCH_OK's End Location names (section 9.20.9)
+        let id = fetcher.id();
+        let (_s, _r, kind, answer) = fetcher
+            .request(Message::Fetch(TrackRequest {
+                request_id: id,
+                track: t.clone(),
+                params: Params {
+                    location_filter: Some(LocationFilter::RelativeStart { start_group: 1 }),
+                    ..Params::default()
+                },
+            }))
+            .await;
+        if v.relative_fetch_refused() {
+            let Message::RequestError(e) = answer else {
+                panic!("{v}: a relative FETCH answered with {kind:#x}")
+            };
+            assert_eq!(e.code, 0x11, "{v}: INVALID_RANGE");
+        } else {
+            let Message::FetchOk22 { end, .. } = answer else {
+                panic!("{v}: a relative FETCH answered with {kind:#x}")
+            };
+            assert_eq!(
+                end,
+                Location::new(0, 2),
+                "{v}: the End Location is the Largest Object"
+            );
+            let recv = tokio::time::timeout(WAIT, fetcher.conn.accept_uni())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut r = FrameReader::new(recv);
+            assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
+            assert_eq!(read_vi64(&mut r).await.unwrap(), Some(id));
+            let mut state = FetchState::default();
+            let mut fetched = Vec::new();
+            while let Some(e) = state
+                .read(&mut r, GroupOrder::Ascending, v, 1 << 20)
+                .await
+                .unwrap()
+            {
+                if let FetchEntry::Object(o) = e {
+                    fetched.push(o.payload);
+                }
+            }
+            assert_eq!(
+                fetched,
+                objects
+                    .iter()
+                    .map(|o| o.payload.clone())
+                    .collect::<Vec<_>>(),
+                "{v}: the current group"
+            );
+        }
     }
 }
 

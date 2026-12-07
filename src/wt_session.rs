@@ -871,6 +871,14 @@ pub async fn hold_connect_stream<F: Future>(
             }
         }
     };
+    // A session error raised as the session also ended otherwise (its
+    // handler finished, or closed it, on the same breach) still ends it with
+    // the error's code (section 5.6): which of the two this loop saw first
+    // must not decide how the peer learns of it
+    let end = match end {
+        SessionEnd::Error(e) => SessionEnd::Error(e),
+        other => session.flow.raised().map_or(other, SessionEnd::Error),
+    };
     match &end {
         SessionEnd::Error(e) => send.stop_stream(h3::error::Code::from(e.code)),
         // The peer's close is answered with this side's end of the stream
@@ -918,6 +926,26 @@ mod tests {
     async fn loopback_session(
         limits: Limits,
         first: Bytes,
+    ) -> (
+        h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+        tokio::task::JoinHandle<(SessionEnd, Poll<usize>)>,
+        tokio::sync::oneshot::Sender<()>,
+        (
+            h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+            quinn::Endpoint,
+        ),
+    ) {
+        loopback_session_with(limits, first, None).await
+    }
+
+    /// [`loopback_session`], whose handler, when `breach` is given, raises
+    /// it as a session error once its signal fires (the client has read the
+    /// response) and finishes in the same step, as a handler that ends on
+    /// the breach it saw does
+    async fn loopback_session_with(
+        limits: Limits,
+        first: Bytes,
+        breach: Option<(FlowError, tokio::sync::oneshot::Receiver<()>)>,
     ) -> (
         h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
         tokio::task::JoinHandle<(SessionEnd, Poll<usize>)>,
@@ -972,12 +1000,22 @@ mod tests {
             let (session, _feed) = H3Session::new(stream.send_id().into_inner(), conn, flow);
             tx.send(first).unwrap();
             let close_requests = session.close_requests();
+            let flow = Arc::clone(session.flow());
+            let serve = async move {
+                match breach {
+                    Some((e, go)) => {
+                        let _ = go.await;
+                        flow.violate(e);
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             let (_, end) = hold_connect_stream(
                 stream,
                 &session,
                 rx,
                 close_requests,
-                std::future::pending::<()>(),
+                serve,
                 Duration::from_millis(10),
             )
             .await;
@@ -1092,6 +1130,51 @@ mod tests {
             other => panic!("ended otherwise: {other:?}"),
         }
         assert_eq!(room, Poll::Ready(100), "WT_MAX_DATA 5000 was applied");
+    }
+
+    /// A session error raised while the handler finishes (a handler that
+    /// ends on the breach it saw) resets the CONNECT stream with the error's
+    /// code, never a FIN (draft-ietf-webtrans-http3-17 section 5.6.2): the
+    /// stream limit exceeded closes the session with WT_FLOW_CONTROL_ERROR
+    #[tokio::test]
+    async fn a_session_error_wins_over_the_handler_s_end() {
+        let limits = Limits {
+            streams_uni: 1,
+            streams_bidi: 1,
+            data: 10,
+        };
+        let breach = FlowError {
+            code: crate::wt_flow::WT_FLOW_CONTROL_ERROR,
+            reason: "more streams than the session allows",
+        };
+        let (go, ready) = tokio::sync::oneshot::channel();
+        let (mut stream, serving, release, _client) =
+            loopback_session_with(limits, capsule_u64(WT_MAX_DATA, 10), Some((breach, ready)))
+                .await;
+        let _ = go.send(());
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match stream.recv_data().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return None,
+                    Err(e) => return Some(e.to_string()),
+                }
+            }
+        })
+        .await
+        .expect("the session's end of the stream");
+        let _ = release.send(());
+        let (end, _) = tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("the session ends")
+            .unwrap();
+        match end {
+            SessionEnd::Error(e) => {
+                assert_eq!(e.code, crate::wt_flow::WT_FLOW_CONTROL_ERROR);
+            }
+            other => panic!("ended otherwise: {other:?}"),
+        }
+        assert!(ended.is_some(), "the stream was reset, not finished");
     }
 
     /// Stream data after WT_CLOSE_SESSION resets the CONNECT stream with
