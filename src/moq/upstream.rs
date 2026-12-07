@@ -203,6 +203,19 @@ impl NamespacePublisher for UpstreamPublisher {
         })
     }
 
+    fn watch_tracks_upstream(
+        &self,
+        prefix: super::codec::Namespace,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'static, ()> {
+        let link = Arc::clone(&self.0);
+        Box::pin(async move {
+            if let Ok(session) = link.session().await {
+                session.watch_tracks_upstream(prefix, cancel).await;
+            }
+        })
+    }
+
     fn session_id(&self) -> u64 {
         // Not a session of this relay's: its advertisement is never withdrawn
         // with one

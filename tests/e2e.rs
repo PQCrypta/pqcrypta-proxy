@@ -3861,11 +3861,10 @@ mod media_over_quic {
         SubgroupHeader, SubgroupIdMode, STREAM_FETCH_HEADER,
     };
     use pqcrypta_proxy::moq::message::{
-        self, allowed, read_frame, Context, GroupOrder, LocationFilter, Message, Params, Publish,
+        self, allowed, Context, FrameReader, GroupOrder, LocationFilter, Message, Params, Publish,
         Setup, Token, TrackRequest,
     };
     use pqcrypta_proxy::moq::version::Version;
-    use tokio::io::BufReader;
 
     const V: Version = Version::Draft23;
     const ALIAS: u64 = 1;
@@ -3875,7 +3874,7 @@ mod media_over_quic {
         _endpoint: wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>,
         conn: wtransport::Connection,
         _control: wtransport::SendStream,
-        _server_control: BufReader<wtransport::RecvStream>,
+        _server_control: FrameReader<wtransport::RecvStream>,
         next_id: u64,
     }
 
@@ -3891,16 +3890,13 @@ mod media_over_quic {
                 .write_all(&Message::Setup(Setup::default()).encode(V))
                 .await
                 .unwrap();
-            let mut server = BufReader::new(
+            let mut server = FrameReader::new(
                 tokio::time::timeout(WAIT, conn.accept_uni())
                     .await
                     .expect("the relay's control stream")
                     .unwrap(),
             );
-            let (kind, _) = read_frame(&mut server, V, 1 << 20)
-                .await
-                .unwrap()
-                .expect("SETUP");
+            let (kind, _) = server.read_frame(V, 1 << 20).await.unwrap().expect("SETUP");
             assert_eq!(kind, message::SETUP);
             Self {
                 _endpoint: endpoint,
@@ -3920,8 +3916,8 @@ mod media_over_quic {
             self.next_id += 2;
             let (mut send, recv) = self.conn.open_bi().await.unwrap().await.unwrap();
             send.write_all(&make(id).encode(V)).await.unwrap();
-            let mut recv = BufReader::new(recv);
-            let (kind, body) = tokio::time::timeout(WAIT, read_frame(&mut recv, V, 1 << 20))
+            let mut recv = FrameReader::new(recv);
+            let (kind, body) = tokio::time::timeout(WAIT, recv.read_frame(V, 1 << 20))
                 .await
                 .expect("an answer in time")
                 .unwrap()
@@ -4044,7 +4040,7 @@ mod media_over_quic {
             .await
             .expect("a fill stream")
             .unwrap();
-        let mut r = BufReader::new(recv);
+        let mut r = FrameReader::new(recv);
         assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
         assert_eq!(
             read_vi64(&mut r).await.unwrap(),
@@ -4132,7 +4128,7 @@ mod media_over_quic {
             .await
             .expect("the next group's stream")
             .unwrap();
-        let mut r = BufReader::new(recv);
+        let mut r = FrameReader::new(recv);
         let flags = read_vi64(&mut r).await.unwrap().unwrap();
         let header = SubgroupHeader::read(flags, &mut r)
             .await

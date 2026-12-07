@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
+use tokio_util::sync::CancellationToken;
 
 use super::codec::{Kvp, KvpValue, Location, Namespace, Reader, TrackName};
 use super::data::{Object, ObjectStatus};
@@ -109,10 +110,101 @@ pub struct Track {
     events: broadcast::Sender<Event>,
     /// Woken when a publisher attaches (rendezvous, section 9.19.6)
     pub publisher_arrived: Notify,
+    /// Whether a subscriber here is being sent the track's objects: a
+    /// paused upstream PUBLISH is resumed while one is (section 7.7)
+    demand: watch::Sender<bool>,
+    /// Woken when an upstream subscription becomes unpaused, the only kind
+    /// the Largest Object is computed from (section 7.2)
+    pub upstream_resumed: Notify,
     /// The relay's count of the bytes it caches, which what leaves this
     /// track's cache leaves too: cleared (a malformed track) or with the
     /// track (dropped idle), where only an eviction took anything off it
     cached_bytes: Arc<AtomicUsize>,
+}
+
+/// A delivery to a subscriber, counted while it is not paused: the track's
+/// [`Track::demand`] holds while any is.
+pub struct Demand {
+    track: Arc<Track>,
+    on: bool,
+}
+
+impl Demand {
+    pub fn new(track: &Arc<Track>, on: bool) -> Self {
+        let mut d = Self {
+            track: Arc::clone(track),
+            on: false,
+        };
+        d.set(on);
+        d
+    }
+
+    pub fn set(&mut self, on: bool) {
+        if on == self.on {
+            return;
+        }
+        self.on = on;
+        let mut s = self.track.lock();
+        if on {
+            s.sending += 1;
+            if s.sending == 1 {
+                self.track.demand.send_replace(true);
+            }
+        } else {
+            s.sending -= 1;
+            if s.sending == 0 {
+                self.track.demand.send_replace(false);
+            }
+        }
+    }
+}
+
+impl Drop for Demand {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+/// An upstream subscription to a track, counted while it is not paused.
+pub struct LiveUpstream {
+    track: Arc<Track>,
+    on: bool,
+}
+
+impl LiveUpstream {
+    pub fn new(track: &Arc<Track>, on: bool) -> Self {
+        let mut l = Self {
+            track: Arc::clone(track),
+            on: false,
+        };
+        l.set(on);
+        l
+    }
+
+    pub fn set(&mut self, on: bool) {
+        if on == self.on {
+            return;
+        }
+        self.on = on;
+        let first = {
+            let mut s = self.track.lock();
+            if on {
+                s.live_upstreams += 1;
+            } else {
+                s.live_upstreams -= 1;
+            }
+            on && s.live_upstreams == 1
+        };
+        if first {
+            self.track.upstream_resumed.notify_waiters();
+        }
+    }
+}
+
+impl Drop for LiveUpstream {
+    fn drop(&mut self) {
+        self.set(false);
+    }
 }
 
 struct Cached {
@@ -154,6 +246,10 @@ struct TrackState {
     gone: Vec<(Location, Location)>,
     publishers: Vec<Arc<dyn Upstream>>,
     subscribers: usize,
+    /// Deliveries to subscribers that are not paused ([`Demand`])
+    sending: usize,
+    /// Upstream subscriptions that are not paused ([`LiveUpstream`])
+    live_upstreams: usize,
     malformed: bool,
     last_used: Instant,
     outstanding_new_group: Option<u64>,
@@ -177,12 +273,16 @@ impl Track {
                 gone: Vec::new(),
                 publishers: Vec::new(),
                 subscribers: 0,
+                sending: 0,
+                live_upstreams: 0,
                 malformed: false,
                 last_used: Instant::now(),
                 outstanding_new_group: None,
             }),
             events: broadcast::channel(depth).0,
             publisher_arrived: Notify::new(),
+            demand: watch::channel(false).0,
+            upstream_resumed: Notify::new(),
         }
     }
 
@@ -227,6 +327,17 @@ impl Track {
 
     pub fn has_publisher(&self) -> bool {
         !self.lock().publishers.is_empty()
+    }
+
+    /// Whether an upstream subscription to the track is unpaused: a relay
+    /// computes the Largest Object only from one (section 7.2)
+    pub fn upstream_live(&self) -> bool {
+        self.lock().live_upstreams > 0
+    }
+
+    /// Whether a subscriber here is being sent the track's objects.
+    pub fn demand(&self) -> watch::Receiver<bool> {
+        self.demand.subscribe()
     }
 
     pub fn is_malformed(&self) -> bool {
@@ -491,8 +602,47 @@ pub trait NamespacePublisher: Send + Sync + 'static {
         end: Location,
         timeout: Duration,
     ) -> futures_util::future::BoxFuture<'static, Option<mpsc::Receiver<super::data::FetchEntry>>>;
+    /// Ask this publisher with SUBSCRIBE_TRACKS for a PUBLISH of each track
+    /// it has under `prefix`, paused until a subscriber here wants it
+    /// (sections 3.6, 7.7). Resolves when the request ends: cancelled
+    /// through `cancel`, or ended by the publisher.
+    fn watch_tracks_upstream(
+        &self,
+        prefix: Namespace,
+        cancel: CancellationToken,
+    ) -> futures_util::future::BoxFuture<'static, ()>;
     fn session_id(&self) -> u64;
 }
+
+/// The relay's own SUBSCRIBE_TRACKS to a publisher, for the tracks its
+/// subscribers' SUBSCRIBE_TRACKS cover (section 7.7). A local publisher is
+/// asked once for the namespace it advertised, for as long as it advertises
+/// it, so what the relay holds upstream is bounded by what publishers
+/// advertise, whatever prefixes subscribers ask with (section 15.7.1); the
+/// upstream relay is asked for each prefix while a subscriber holds it.
+struct UpstreamWatch {
+    /// Subscribers' SUBSCRIBE_TRACKS that hold it: the upstream relay's
+    /// alone, which is cancelled a while after the last goes
+    users: Arc<AtomicUsize>,
+    /// Cancelled to end it, and when the publisher ended it
+    cancel: CancellationToken,
+    /// When the publisher ended it: not asked again before
+    /// [`UPSTREAM_WATCH_RETRY`]
+    ended: Arc<Mutex<Option<Instant>>>,
+}
+
+/// An upstream watch is keyed by the advertisement it was made for (0: the
+/// upstream relay) and the prefix it asks for.
+type WatchKey = (u64, Namespace);
+
+/// How soon a publisher that ended the relay's SUBSCRIBE_TRACKS (refused
+/// it, or does not support it) is asked again
+const UPSTREAM_WATCH_RETRY: Duration = Duration::from_secs(60);
+/// How long the upstream relay's SUBSCRIBE_TRACKS outlasts the last
+/// subscriber that held it, for one that comes back
+const UPSTREAM_WATCH_LINGER: Duration = Duration::from_secs(30);
+/// The most SUBSCRIBE_TRACKS the relay holds open to its upstream relay
+const UPSTREAM_RELAY_WATCHES: usize = 64;
 
 /// What SUBSCRIBE_NAMESPACE watchers hear (section 9.15, 9.16).
 #[derive(Debug, Clone)]
@@ -517,6 +667,10 @@ pub struct Relay {
     advertisements: Mutex<Vec<Advertisement>>,
     namespace_watchers: Mutex<Vec<(u64, Namespace, mpsc::UnboundedSender<NamespaceEvent>)>>,
     track_watchers: Mutex<Vec<(u64, Namespace, mpsc::UnboundedSender<TrackArrived>)>>,
+    /// The relay's SUBSCRIBE_TRACKS upstream ([`UpstreamWatch`])
+    upstream_watches: Mutex<HashMap<WatchKey, UpstreamWatch>>,
+    /// The upstream relay's watches each subscriber's SUBSCRIBE_TRACKS holds
+    watch_holds: Mutex<HashMap<u64, Vec<WatchKey>>>,
     next_id: AtomicU64,
     sessions: Mutex<HashMap<u64, super::session::SessionInfo>>,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -555,6 +709,8 @@ impl Relay {
             advertisements: Mutex::new(Vec::new()),
             namespace_watchers: Mutex::new(Vec::new()),
             track_watchers: Mutex::new(Vec::new()),
+            upstream_watches: Mutex::new(HashMap::new()),
+            watch_holds: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
             shutdown: tokio::sync::watch::channel(false).0,
@@ -848,6 +1004,16 @@ impl Relay {
                 });
             }
         }
+        // Subscribers' SUBSCRIBE_TRACKS it matches are passed on to it
+        let watched = self
+            .track_watchers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(_, p, _)| p.is_prefix_of(&ad.prefix) || ad.prefix.is_prefix_of(p));
+        if watched {
+            self.ensure_upstream_watch((ad.id, ad.prefix.clone()), &ad.publisher, false);
+        }
         self.advertisements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -869,6 +1035,16 @@ impl Relay {
             ads.retain(|a| a.id != id);
             gone
         };
+        // Its SUBSCRIBE_TRACKS ends with it
+        self.upstream_watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|k, w| {
+                if k.0 == id {
+                    w.cancel.cancel();
+                }
+                k.0 != id
+            });
         let still: Vec<Namespace> = self.advertised_prefixes();
         let watchers = self
             .namespace_watchers
@@ -1002,18 +1178,23 @@ impl Relay {
         self.track_watchers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((id, prefix, tx));
+            .push((id, prefix.clone(), tx));
+        self.forward_track_watch(id, &prefix);
         (id, now, rx)
     }
 
     pub fn update_track_watch(&self, id: u64, prefix: Namespace) {
-        let mut w = self
-            .track_watchers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = w.iter_mut().find(|e| e.0 == id) {
-            entry.1 = prefix;
+        {
+            let mut w = self
+                .track_watchers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = w.iter_mut().find(|e| e.0 == id) {
+                entry.1 = prefix.clone();
+            }
         }
+        self.release_track_watch(id);
+        self.forward_track_watch(id, &prefix);
     }
 
     pub fn unwatch_tracks(&self, id: u64) {
@@ -1021,6 +1202,136 @@ impl Relay {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|e| e.0 != id);
+        self.release_track_watch(id);
+    }
+
+    /// A subscriber's SUBSCRIBE_TRACKS for `prefix`, passed on (section
+    /// 7.7): to each local publisher whose advertised namespace it covers or
+    /// lies within, asked for that namespace; with none, to the upstream
+    /// relay, asked for the prefix.
+    fn forward_track_watch(&self, watcher: u64, prefix: &Namespace) {
+        let ads: Vec<Advertisement> = self
+            .advertisements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|a| prefix.is_prefix_of(&a.prefix) || a.prefix.is_prefix_of(prefix))
+            .cloned()
+            .collect();
+        if !ads.is_empty() {
+            for ad in &ads {
+                self.ensure_upstream_watch((ad.id, ad.prefix.clone()), &ad.publisher, false);
+            }
+            return;
+        }
+        let Some(up) = self.upstream.get().cloned() else {
+            return;
+        };
+        let key = (0, prefix.clone());
+        if self.ensure_upstream_watch(key.clone(), &up, true) {
+            self.watch_holds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(watcher)
+                .or_default()
+                .push(key);
+        }
+    }
+
+    /// Start the upstream watch `key` through `publisher` unless it runs
+    /// already; `held` counts one more subscriber holding it. Whether it
+    /// runs now.
+    fn ensure_upstream_watch(
+        &self,
+        key: WatchKey,
+        publisher: &Arc<dyn NamespacePublisher>,
+        held: bool,
+    ) -> bool {
+        let mut watches = self
+            .upstream_watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(w) = watches.get(&key) {
+            if !w.cancel.is_cancelled() {
+                if held {
+                    w.users.fetch_add(1, Ordering::AcqRel);
+                }
+                return true;
+            }
+            let refused_lately = w
+                .ended
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some_and(|at| at.elapsed() < UPSTREAM_WATCH_RETRY);
+            if refused_lately {
+                return false;
+            }
+        }
+        // Ended ones go once they may be asked again
+        watches.retain(|_, w| {
+            !w.cancel.is_cancelled()
+                || w.ended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some_and(|at| at.elapsed() < UPSTREAM_WATCH_RETRY)
+        });
+        if key.0 == 0
+            && watches
+                .iter()
+                .filter(|(k, w)| k.0 == 0 && !w.cancel.is_cancelled())
+                .count()
+                >= UPSTREAM_RELAY_WATCHES
+        {
+            return false;
+        }
+        let w = UpstreamWatch {
+            users: Arc::new(AtomicUsize::new(usize::from(held))),
+            cancel: CancellationToken::new(),
+            ended: Arc::new(Mutex::new(None)),
+        };
+        let run = publisher.watch_tracks_upstream(key.1.clone(), w.cancel.clone());
+        let (cancel, ended) = (w.cancel.clone(), Arc::clone(&w.ended));
+        tokio::spawn(async move {
+            run.await;
+            if !cancel.is_cancelled() {
+                *ended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+                cancel.cancel();
+            }
+        });
+        watches.insert(key, w);
+        true
+    }
+
+    /// A subscriber's SUBSCRIBE_TRACKS ended or changed its prefix: the
+    /// upstream relay's watches it held are cancelled a while after the
+    /// last holder goes.
+    fn release_track_watch(&self, watcher: u64) {
+        let keys = self
+            .watch_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&watcher)
+            .unwrap_or_default();
+        let watches = self
+            .upstream_watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in keys {
+            let Some(w) = watches.get(&key) else {
+                continue;
+            };
+            if w.users.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let (users, cancel) = (Arc::clone(&w.users), w.cancel.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(UPSTREAM_WATCH_LINGER).await;
+                    if users.load(Ordering::Acquire) == 0 {
+                        cancel.cancel();
+                    }
+                });
+            }
+        }
     }
 
     /// A track gained a publisher through PUBLISH: SUBSCRIBE_TRACKS watchers

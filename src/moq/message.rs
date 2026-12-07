@@ -1354,44 +1354,189 @@ pub fn messages_buffered(buf: &[u8], version: Version, kind: u64) -> usize {
     whole
 }
 
-/// Read one framed message's type and body from a stream; `None` at a clean
-/// end of stream before the type. `limit` is this endpoint's
-/// MAX_CONTROL_MESSAGE_SIZE.
-pub async fn read_frame<R: AsyncRead + Unpin>(
-    r: &mut R,
-    version: Version,
-    limit: u64,
-) -> Result<Option<(u64, Vec<u8>)>, FrameError> {
-    let Some(kind) = read_vi64(r).await? else {
-        return Ok(None);
-    };
-    let len = if version.varint_message_length() {
-        read_vi64(r).await?.ok_or_else(|| {
+/// The receiving half of a control or request stream, buffered so that
+/// reading a message is cancel-safe.
+///
+/// A request's loop races its next message against other events (an
+/// update's deadline, a track arriving, the session closing) in
+/// `tokio::select!`, which drops the losing branch's future. A message
+/// read with sequential `read_exact`s loses the bytes it has consumed when
+/// that happens between its type and its body, and the stream is then out
+/// of step with every message after: the bytes read so far stay here
+/// instead, and the next read takes the message up where it stopped. Bytes
+/// past a message stay too, so [`Self::buffer`] is everything received and
+/// not yet read (MAX_REQUEST_UPDATES' outstanding updates, section 9.1.7).
+///
+/// It reads like the stream it wraps, through what it holds first, for
+/// whatever a stream carries before or between messages (SETUP's length,
+/// a data stream's header).
+pub struct FrameReader<R> {
+    inner: R,
+    buf: bytes::BytesMut,
+}
+
+/// How much a read asks the stream for at least
+const FRAME_READ_CHUNK: usize = 4096;
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: bytes::BytesMut::new(),
+        }
+    }
+
+    /// What has been received and not yet read.
+    pub fn buffer(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
+    pub fn get_ref(&self) -> &R {
+        &self.inner
+    }
+
+    /// One framed message's type and body; `None` at a clean end of stream
+    /// before the type. `limit` is this endpoint's MAX_CONTROL_MESSAGE_SIZE.
+    /// Cancel-safe: dropped before it returns, it has consumed nothing.
+    pub async fn read_frame(
+        &mut self,
+        version: Version,
+        limit: u64,
+    ) -> Result<Option<(u64, Vec<u8>)>, FrameError> {
+        loop {
+            match self.take_frame(version, limit)? {
+                Taken::Frame(kind, body) => return Ok(Some((kind, body))),
+                Taken::Short(need) => self.buf.reserve(need.max(FRAME_READ_CHUNK)),
+            }
+            // `poll_read_buf` appends what arrives, or nothing if cancelled
+            let n = std::future::poll_fn(|cx| {
+                tokio_util::io::poll_read_buf(
+                    std::pin::Pin::new(&mut self.inner),
+                    cx,
+                    &mut self.buf,
+                )
+            })
+            .await?;
+            if n == 0 {
+                return match self.take_frame(version, limit)? {
+                    Taken::Frame(kind, body) => Ok(Some((kind, body))),
+                    Taken::Short(_) if self.buf.is_empty() => Ok(None),
+                    Taken::Short(_) => Err(self.ended_inside(version)),
+                };
+            }
+        }
+    }
+
+    /// The message at the front of what is held, if all of it is here;
+    /// otherwise how many more bytes it needs at least.
+    fn take_frame(&mut self, version: Version, limit: u64) -> Result<Taken, FrameError> {
+        use bytes::Buf;
+        let held = &self.buf[..];
+        let Some((kind, at)) = peek_vi64(held) else {
+            return Ok(Taken::Short(1));
+        };
+        let (len, at) = if version.varint_message_length() {
+            let Some((len, n)) = peek_vi64(&held[at..]) else {
+                return Ok(Taken::Short(1));
+            };
+            (len, at + n)
+        } else {
+            let Some(b) = held.get(at..at + 2) else {
+                return Ok(Taken::Short(at + 2 - held.len()));
+            };
+            (u64::from(u16::from_be_bytes([b[0], b[1]])), at + 2)
+        };
+        if len > limit {
+            return Err(FrameError::Session(SessionError::new(
+                C::FieldLengthExceeded,
+                "a control message longer than MAX_CONTROL_MESSAGE_SIZE",
+            )));
+        }
+        let len = usize::try_from(len).map_err(|_| {
             FrameError::Session(SessionError::new(
+                C::FieldLengthExceeded,
+                "a control message longer than this host can hold",
+            ))
+        })?;
+        let whole = at.saturating_add(len);
+        if held.len() < whole {
+            return Ok(Taken::Short(whole - held.len()));
+        }
+        self.buf.advance(at);
+        let body = self.buf.split_to(len).to_vec();
+        Ok(Taken::Frame(kind, body))
+    }
+
+    /// The stream ended inside a message: in its header's length, a
+    /// malformed message; in its type or body, the stream's end
+    fn ended_inside(&self, version: Version) -> FrameError {
+        match peek_vi64(&self.buf) {
+            Some(_) if version.varint_message_length() => FrameError::Session(SessionError::new(
                 C::MalformedMessage,
                 "a stream ended inside a message header",
-            ))
-        })?
-    } else {
-        let mut b = [0u8; 2];
-        r.read_exact(&mut b).await?;
-        u64::from(u16::from_be_bytes(b))
-    };
-    if len > limit {
-        return Err(FrameError::Session(SessionError::new(
-            C::FieldLengthExceeded,
-            "a control message longer than MAX_CONTROL_MESSAGE_SIZE",
-        )));
+            )),
+            _ => FrameError::Io(std::io::ErrorKind::UnexpectedEof.into()),
+        }
     }
-    let len = usize::try_from(len).map_err(|_| {
-        FrameError::Session(SessionError::new(
-            C::FieldLengthExceeded,
-            "a control message longer than this host can hold",
-        ))
-    })?;
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).await?;
-    Ok(Some((kind, body)))
+}
+
+enum Taken {
+    Frame(u64, Vec<u8>),
+    Short(usize),
+}
+
+/// A variable-length integer at the front of `b`, and its length; `None`
+/// if not all of it is there.
+fn peek_vi64(b: &[u8]) -> Option<(u64, usize)> {
+    let first = *b.first()?;
+    let n = crate::moq::codec::vi64_len_from_first(first);
+    let bytes = b.get(..n)?;
+    let mut r = crate::moq::codec::Reader::new(bytes, C::MalformedMessage);
+    Some((r.vi64().ok()?, n))
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for FrameReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        out: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use bytes::Buf;
+        if self.buf.is_empty() {
+            return std::pin::Pin::new(&mut self.inner).poll_read(cx, out);
+        }
+        let n = self.buf.len().min(out.remaining());
+        out.put_slice(&self.buf[..n]);
+        self.buf.advance(n);
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl<R: AsyncRead + Unpin> tokio::io::AsyncBufRead for FrameReader<R> {
+    fn poll_fill_buf(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<&[u8]>> {
+        let me = self.get_mut();
+        if me.buf.is_empty() {
+            me.buf.reserve(FRAME_READ_CHUNK);
+            std::task::ready!(tokio_util::io::poll_read_buf(
+                std::pin::Pin::new(&mut me.inner),
+                cx,
+                &mut me.buf
+            ))?;
+        }
+        std::task::Poll::Ready(Ok(&me.buf))
+    }
+
+    fn consume(self: std::pin::Pin<&mut Self>, amt: usize) {
+        use bytes::Buf;
+        self.get_mut().buf.advance(amt);
+    }
 }
 
 /// Why a frame could not be read.

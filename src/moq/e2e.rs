@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::io::BufReader;
 
 use super::codec::{put_vi64, read_vi64, Location, Namespace, TrackName};
 use super::data::{
@@ -20,8 +19,8 @@ use super::data::{
     ObjectStatus, SubgroupHeader, SubgroupIdMode, STREAM_FETCH_HEADER,
 };
 use super::message::{
-    self, read_frame, Context, GroupOrder, LocationFilter, Message, Params, PrefixRequest, Publish,
-    Setup, Token, TrackRequest,
+    self, Context, FrameReader, GroupOrder, LocationFilter, Message, Params, PrefixRequest,
+    Publish, Setup, Token, TrackRequest,
 };
 use super::version::Version;
 use super::Moq;
@@ -153,8 +152,9 @@ impl Client {
             .await
             .expect("the server's control stream")
             .unwrap();
-        let mut recv = BufReader::new(recv);
-        let (kind, body) = read_frame(&mut recv, v, 1 << 20)
+        let mut recv = FrameReader::new(recv);
+        let (kind, body) = recv
+            .read_frame(v, 1 << 20)
             .await
             .ok()
             .flatten()
@@ -164,7 +164,7 @@ impl Client {
         // The server's control stream stays open for GOAWAY
         tokio::spawn(async move {
             let mut r = recv;
-            while let Ok(Some(_)) = read_frame(&mut r, v, 1 << 20).await {}
+            while let Ok(Some(_)) = r.read_frame(v, 1 << 20).await {}
         });
         Self {
             conn,
@@ -211,14 +211,14 @@ impl Client {
         m: Message,
     ) -> (
         quinn::SendStream,
-        BufReader<quinn::RecvStream>,
+        FrameReader<quinn::RecvStream>,
         u64,
         Message,
     ) {
         let (mut send, recv) = self.conn.open_bi().await.unwrap();
         send.write_all(&m.encode(self.v)).await.unwrap();
-        let mut recv = BufReader::new(recv);
-        let (kind, body) = tokio::time::timeout(WAIT, read_frame(&mut recv, self.v, 1 << 20))
+        let mut recv = FrameReader::new(recv);
+        let (kind, body) = tokio::time::timeout(WAIT, recv.read_frame(self.v, 1 << 20))
             .await
             .expect("an answer in time")
             .ok()
@@ -320,7 +320,7 @@ async fn receive_subgroup(conn: &quinn::Connection) -> (u64, u64, Vec<(u64, Byte
         .await
         .expect("a subgroup stream")
         .unwrap();
-    let mut r = BufReader::new(recv);
+    let mut r = FrameReader::new(recv);
     let flags = read_vi64(&mut r).await.unwrap().unwrap();
     let header = SubgroupHeader::read(flags, &mut r)
         .await
@@ -432,7 +432,7 @@ async fn published_objects_reach_a_subscriber_and_a_fetch_in_both_drafts() {
             .await
             .unwrap()
             .unwrap();
-        let mut r = BufReader::new(recv);
+        let mut r = FrameReader::new(recv);
         assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
         assert_eq!(read_vi64(&mut r).await.unwrap(), Some(id));
         let mut state = FetchState::default();
@@ -595,7 +595,7 @@ async fn namespace_subscribers_hear_advertisements_and_subscriptions_reach_the_p
         }))
         .await;
     assert_eq!(kind, message::REQUEST_OK);
-    let (kind, body) = tokio::time::timeout(WAIT, read_frame(&mut wr, v, 1 << 20))
+    let (kind, body) = tokio::time::timeout(WAIT, wr.read_frame(v, 1 << 20))
         .await
         .unwrap()
         .ok()
@@ -616,12 +616,8 @@ async fn namespace_subscribers_hear_advertisements_and_subscriptions_reach_the_p
             .await
             .unwrap()
             .unwrap();
-        let mut recv = BufReader::new(recv);
-        let (kind, body) = read_frame(&mut recv, v, 1 << 20)
-            .await
-            .ok()
-            .flatten()
-            .unwrap();
+        let mut recv = FrameReader::new(recv);
+        let (kind, body) = recv.read_frame(v, 1 << 20).await.ok().flatten().unwrap();
         assert_eq!(kind, message::SUBSCRIBE);
         let Message::Subscribe(req) = Message::decode(kind, &body, v, &Context::default()).unwrap()
         else {
@@ -912,8 +908,8 @@ async fn serve_finished_track(conn: quinn::Connection, v: Version, objects: Vec<
         let conn = conn.clone();
         let objects = objects.clone();
         tokio::spawn(async move {
-            let mut recv = BufReader::new(recv);
-            let Some((kind, body)) = read_frame(&mut recv, v, 1 << 20).await.ok().flatten() else {
+            let mut recv = FrameReader::new(recv);
+            let Some((kind, body)) = recv.read_frame(v, 1 << 20).await.ok().flatten() else {
                 return;
             };
             match Message::decode(kind, &body, v, &Context::default()).unwrap() {
@@ -1006,7 +1002,7 @@ async fn fetch_all(
         .await
         .unwrap()
         .unwrap();
-    let mut r = BufReader::new(recv);
+    let mut r = FrameReader::new(recv);
     assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
     assert_eq!(read_vi64(&mut r).await.unwrap(), Some(id));
     let mut state = FetchState::default();
@@ -1116,7 +1112,7 @@ async fn a_fetch_past_the_cache_is_filled_by_the_namespace_s_publisher() {
 async fn advertise(
     publisher: &mut Client,
     prefix: &Namespace,
-) -> (u64, (quinn::SendStream, BufReader<quinn::RecvStream>)) {
+) -> (u64, (quinn::SendStream, FrameReader<quinn::RecvStream>)) {
     let id = publisher.id();
     let (send, recv, kind, _) = publisher
         .request(Message::PublishNamespace(PrefixRequest {
@@ -1191,8 +1187,8 @@ async fn refuse_fetches(conn: quinn::Connection, v: Version) {
     while let Ok(Ok((mut send, recv))) = tokio::time::timeout(WAIT, conn.accept_bi()).await {
         let conn = conn.clone();
         tokio::spawn(async move {
-            let mut recv = BufReader::new(recv);
-            let Some((kind, body)) = read_frame(&mut recv, v, 1 << 20).await.ok().flatten() else {
+            let mut recv = FrameReader::new(recv);
+            let Some((kind, body)) = recv.read_frame(v, 1 << 20).await.ok().flatten() else {
                 return;
             };
             match Message::decode(kind, &body, v, &Context::default()).unwrap() {
@@ -1385,7 +1381,7 @@ async fn an_edge_relay_serves_the_origin_s_tracks() {
         .await
         .unwrap()
         .unwrap();
-    let mut r = BufReader::new(recv);
+    let mut r = FrameReader::new(recv);
     assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
     assert_eq!(read_vi64(&mut r).await.unwrap(), Some(id));
     let mut state = FetchState::default();
@@ -1507,7 +1503,7 @@ async fn fetch_locations(
         .await
         .expect("a fetch stream")
         .unwrap();
-    let mut stream = BufReader::new(recv);
+    let mut stream = FrameReader::new(recv);
     assert_eq!(
         read_vi64(&mut stream).await.unwrap(),
         Some(STREAM_FETCH_HEADER)
@@ -1728,8 +1724,8 @@ async fn publisher_of(
 }
 
 /// The next message on a request stream, decoded
-async fn next_message(recv: &mut BufReader<quinn::RecvStream>, v: Version) -> (u64, Message) {
-    let (kind, body) = tokio::time::timeout(WAIT, read_frame(recv, v, 1 << 20))
+async fn next_message(recv: &mut FrameReader<quinn::RecvStream>, v: Version) -> (u64, Message) {
+    let (kind, body) = tokio::time::timeout(WAIT, recv.read_frame(v, 1 << 20))
         .await
         .expect("a message in time")
         .ok()
@@ -1772,7 +1768,7 @@ async fn subscribe_tracks_offers_each_track_under_the_prefix() {
         .await
         .expect("the relay offers the track")
         .unwrap();
-    let mut recv = BufReader::new(recv);
+    let mut recv = FrameReader::new(recv);
     let (kind, offer) = next_message(&mut recv, v).await;
     assert_eq!(kind, message::PUBLISH);
     let Message::Publish(offer) = offer else {
@@ -2222,7 +2218,7 @@ async fn a_subscription_with_a_fill_gets_what_is_cached() {
             .await
             .unwrap_or_else(|_| panic!("a fill stream: {case}"))
             .unwrap();
-        let mut r = BufReader::new(recv);
+        let mut r = FrameReader::new(recv);
         assert_eq!(read_vi64(&mut r).await.unwrap(), Some(STREAM_FETCH_HEADER));
         assert_eq!(
             read_vi64(&mut r).await.unwrap(),
