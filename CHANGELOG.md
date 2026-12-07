@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.34.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.33.0...v0.34.0) (2026-12-07)
+
+
+### Features
+
+* **moq:** SUBSCRIBE_TRACKS reaches namespace publishers, paused upstreams resume on demand, cancel-safe reads, an open namespace for end-to-end tests ([#381](https://github.com/PQCrypta/pqcrypta-proxy/issues/381)) ([2e5e0e0](https://github.com/PQCrypta/pqcrypta-proxy/commit/2e5e0e0a59b93e0bb7ab8fe6dd1fc023ee41e1fd))
+
 ## [0.33.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.32.0...v0.33.0) (2026-12-06)
 
 
