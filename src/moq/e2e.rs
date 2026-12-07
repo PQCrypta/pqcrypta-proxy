@@ -2137,6 +2137,113 @@ async fn subscribe_tracks_with_a_fill_joins_each_track_at_its_current_group() {
     assert_eq!(filled, want, "the current group");
 }
 
+/// An offered track's fill ends at the Largest Object its PUBLISH named, the
+/// one its Next Object subscription starts after: an object published
+/// before the subscriber accepts is delivered once, by the subscription,
+/// not again by the fill (section 3.4.1). The fill had been bounded by the
+/// track's Largest Object when it opened.
+#[tokio::test]
+async fn an_offered_track_s_fill_ends_at_the_largest_object_its_publish_named() {
+    let (server, _moq, _accept, cert) = relay().await;
+    let v = Version::Draft23;
+    let t = track();
+    let (publisher, _publishing) = publisher_of(&server, &cert, v, &t, 3).await;
+    let current = [object(1, 0, b"one"), object(1, 1, b"two")];
+    send_subgroup(&publisher.conn, 3, 0, &[object(0, 0, b"zero")]).await;
+    send_subgroup(&publisher.conn, 3, 1, &current).await;
+    let mut subscriber = Client::connect(&server, &cert, v, Setup::default()).await;
+    cached_through(&mut subscriber, &t, Location::new(1, 1)).await;
+
+    let id = subscriber.id();
+    let (_watch_send, _watch_recv, kind, _) = subscriber
+        .request(Message::SubscribeTracks(PrefixRequest {
+            request_id: id,
+            prefix: ns(&[b"music"]),
+            params: Params {
+                auth_tokens: vec![token_for(&ns(&[b"music"]))],
+                location_filter: Some(LocationFilter::NextObject),
+                fill: Some(Box::new(Params {
+                    location_filter: Some(LocationFilter::RelativeStart { start_group: 1 }),
+                    ..Params::default()
+                })),
+                ..Params::default()
+            },
+        }))
+        .await;
+    assert_eq!(kind, message::REQUEST_OK);
+    let (mut send, recv) = tokio::time::timeout(WAIT, subscriber.conn.accept_bi())
+        .await
+        .expect("the relay offers the track")
+        .unwrap();
+    let mut recv = FrameReader::new(recv);
+    let (kind, offer) = next_message(&mut recv, v).await;
+    assert_eq!(kind, message::PUBLISH);
+    let Message::Publish(offer) = offer else {
+        unreachable!()
+    };
+    assert_eq!(offer.params.largest_object, Some(Location::new(1, 1)));
+
+    // A new group arrives before the subscriber accepts
+    send_subgroup(&publisher.conn, 3, 2, &[object(2, 0, b"three")]).await;
+    cached_through(&mut subscriber, &t, Location::new(2, 0)).await;
+    send.write_all(&request_ok().encode(v)).await.unwrap();
+
+    // Two streams, in either order: the fill and the subscription's group
+    let mut filled = None;
+    let mut live = None;
+    while filled.is_none() || live.is_none() {
+        let stream = tokio::time::timeout(WAIT, subscriber.conn.accept_uni())
+            .await
+            .expect("the fill and the new group")
+            .unwrap();
+        let mut r = FrameReader::new(stream);
+        let kind = read_vi64(&mut r).await.unwrap().unwrap();
+        if kind == STREAM_FETCH_HEADER {
+            assert_eq!(read_vi64(&mut r).await.unwrap(), Some(offer.request_id));
+            let mut state = FetchState::default();
+            let mut got = Vec::new();
+            while let Some(e) = state
+                .read(&mut r, GroupOrder::Ascending, v, 1 << 20)
+                .await
+                .unwrap()
+            {
+                if let FetchEntry::Object(o) = e {
+                    got.push((o.location, o.payload));
+                }
+            }
+            filled = Some(got);
+        } else {
+            let header = SubgroupHeader::read(kind, &mut r)
+                .await
+                .expect("a SUBGROUP_HEADER");
+            let mut got = Vec::new();
+            let mut prior = None;
+            while let Some((id, _status, _props, payload)) =
+                read_subgroup_object(&mut r, &header, prior, 1 << 20)
+                    .await
+                    .unwrap()
+            {
+                prior = Some(id);
+                got.push((Location::new(header.group, id), payload));
+            }
+            live = Some(got);
+        }
+    }
+    assert_eq!(
+        filled.unwrap(),
+        current
+            .iter()
+            .map(|o| (o.location, o.payload.clone()))
+            .collect::<Vec<_>>(),
+        "the fill: the current group the PUBLISH named, to its Largest Object"
+    );
+    assert_eq!(
+        live.unwrap(),
+        vec![(Location::new(2, 0), Bytes::from_static(b"three"))],
+        "the subscription: from the Next Object"
+    );
+}
+
 /// SUBSCRIBE_TRACKS reaches the publisher of a namespace the relay knows
 /// only by PUBLISH_NAMESPACE (section 7.7): the relay asks it, paused, for
 /// its tracks; the paused PUBLISH that answers is resumed to offer it, its
