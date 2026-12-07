@@ -203,6 +203,11 @@ impl Flow {
         });
     }
 
+    /// The first session error raised, if one has been.
+    pub fn raised(&self) -> Option<FlowError> {
+        self.violated.borrow().clone()
+    }
+
     /// Resolves with the first session error raised.
     pub async fn violation(&self) -> FlowError {
         let mut raised = self.violated.subscribe();
