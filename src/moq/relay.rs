@@ -67,6 +67,9 @@ pub struct Limits {
     pub broadcast_depth: usize,
     pub rendezvous_max: Duration,
     pub fill_timeout: Duration,
+    /// How long a paused-capable upstream stays resumed after its last
+    /// subscriber here stops (`pause_after_ms`)
+    pub pause_after: Duration,
     pub max_tracks: usize,
     pub namespace_enumeration_max: usize,
 }
@@ -79,6 +82,7 @@ impl Default for Limits {
             broadcast_depth: 4096,
             rendezvous_max: Duration::from_secs(30),
             fill_timeout: Duration::from_secs(5),
+            pause_after: Duration::from_secs(30),
             max_tracks: 100_000,
             namespace_enumeration_max: 10_000,
         }
@@ -327,6 +331,11 @@ impl Track {
 
     pub fn has_publisher(&self) -> bool {
         !self.lock().publishers.is_empty()
+    }
+
+    /// Objects the relay holds of this track.
+    pub fn cached_objects(&self) -> usize {
+        self.lock().objects.len()
     }
 
     /// Whether an upstream subscription to the track is unpaused: a relay
@@ -643,6 +652,9 @@ const UPSTREAM_WATCH_RETRY: Duration = Duration::from_secs(60);
 const UPSTREAM_WATCH_LINGER: Duration = Duration::from_secs(30);
 /// The most SUBSCRIBE_TRACKS the relay holds open to its upstream relay
 const UPSTREAM_RELAY_WATCHES: usize = 64;
+/// The most tracks published in the open namespace at once, across every
+/// session (`[moq] open_namespace`)
+pub const OPEN_TRACKS: usize = 64;
 
 /// What SUBSCRIBE_NAMESPACE watchers hear (section 9.15, 9.16).
 #[derive(Debug, Clone)]
@@ -671,6 +683,8 @@ pub struct Relay {
     upstream_watches: Mutex<HashMap<WatchKey, UpstreamWatch>>,
     /// The upstream relay's watches each subscriber's SUBSCRIBE_TRACKS holds
     watch_holds: Mutex<HashMap<u64, Vec<WatchKey>>>,
+    /// Tracks published in the open namespace now ([`OPEN_TRACKS`])
+    open_tracks: Mutex<HashMap<TrackName, usize>>,
     next_id: AtomicU64,
     sessions: Mutex<HashMap<u64, super::session::SessionInfo>>,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -711,6 +725,7 @@ impl Relay {
             track_watchers: Mutex::new(Vec::new()),
             upstream_watches: Mutex::new(HashMap::new()),
             watch_holds: Mutex::new(HashMap::new()),
+            open_tracks: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
             shutdown: tokio::sync::watch::channel(false).0,
@@ -1114,6 +1129,34 @@ impl Relay {
             })
             .into_iter()
             .collect()
+    }
+
+    /// A place for `track` in the open namespace, unless it holds
+    /// [`OPEN_TRACKS`] already; a track published there by more than one
+    /// session holds one place while any does
+    pub fn open_track(&self, track: &TrackName) -> bool {
+        let mut open = self
+            .open_tracks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if open.len() >= OPEN_TRACKS && !open.contains_key(track) {
+            return false;
+        }
+        *open.entry(track.clone()).or_insert(0) += 1;
+        true
+    }
+
+    pub fn close_open_track(&self, track: &TrackName) {
+        let mut open = self
+            .open_tracks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = open.get_mut(track) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(track);
+            }
+        }
     }
 
     /// Ask `upstream` for every namespace no local publisher advertises.

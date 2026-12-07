@@ -15,11 +15,10 @@
 //! on the decoded [`Params`] for the session to answer.
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncRead;
 
 use super::codec::{
-    put_kvps, put_prefixed, put_reason, put_vi64, read_vi64, Kvp, Location, Namespace, Reader,
-    TrackName,
+    put_kvps, put_prefixed, put_reason, put_vi64, Kvp, Location, Namespace, Reader, TrackName,
 };
 use super::error::{fail, SessionCode as C, SessionError, SessionResult};
 use super::version::Version;
@@ -1471,15 +1470,19 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         Ok(Taken::Frame(kind, body))
     }
 
-    /// The stream ended inside a message: in its header's length, a
-    /// malformed message; in its type or body, the stream's end
+    /// The stream ended inside a message: in its header's variable-length
+    /// length, a malformed message; anywhere else (its type, draft 22's
+    /// two-byte length, its body), the stream's end
     fn ended_inside(&self, version: Version) -> FrameError {
-        match peek_vi64(&self.buf) {
-            Some(_) if version.varint_message_length() => FrameError::Session(SessionError::new(
+        let in_length = version.varint_message_length()
+            && peek_vi64(&self.buf).is_some_and(|(_, at)| peek_vi64(&self.buf[at..]).is_none());
+        if in_length {
+            FrameError::Session(SessionError::new(
                 C::MalformedMessage,
                 "a stream ended inside a message header",
-            )),
-            _ => FrameError::Io(std::io::ErrorKind::UnexpectedEof.into()),
+            ))
+        } else {
+            FrameError::Io(std::io::ErrorKind::UnexpectedEof.into())
         }
     }
 }
@@ -1573,6 +1576,97 @@ impl std::error::Error for FrameError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    fn ok_with(properties: &'static [u8]) -> Vec<u8> {
+        Message::RequestOk {
+            params: Params::default(),
+            properties: Bytes::from_static(properties),
+        }
+        .encode(Version::Draft23)
+    }
+
+    /// A message read that is cancelled part way, as `tokio::select!` drops
+    /// a branch that loses, consumes nothing: the next read takes the
+    /// message up where it stopped, and what follows it stays in order
+    #[tokio::test]
+    async fn a_frame_read_cancelled_part_way_loses_nothing() {
+        use tokio::io::AsyncWriteExt;
+        let v = Version::Draft23;
+        let (mut tx, rx) = tokio::io::duplex(256);
+        let mut r = FrameReader::new(rx);
+        let (first, second) = (ok_with(b"first"), ok_with(b"second"));
+        for cut in 1..first.len() {
+            tx.write_all(&first[..cut]).await.unwrap();
+            let read = tokio::time::timeout(Duration::from_millis(20), r.read_frame(v, 1 << 16));
+            assert!(read.await.is_err(), "nothing whole yet, cut at {cut}");
+            assert_eq!(r.buffer(), &first[..cut], "held, cut at {cut}");
+            tx.write_all(&first[cut..]).await.unwrap();
+            tx.write_all(&second).await.unwrap();
+            // Each a one-byte type and a one-byte length, then its body
+            for (want, case) in [(&first, "the message cut"), (&second, "the next")] {
+                let (kind, body) = r.read_frame(v, 1 << 16).await.unwrap().unwrap();
+                assert_eq!(kind, REQUEST_OK, "{case}, cut at {cut}");
+                assert_eq!(body, want[2..], "{case}, cut at {cut}");
+            }
+            assert_eq!(r.buffer(), b"", "nothing held, cut at {cut}");
+        }
+        drop(tx);
+        assert!(
+            r.read_frame(v, 1 << 16).await.unwrap().is_none(),
+            "a clean end"
+        );
+    }
+
+    /// Where a stream ends inside a message, and a message longer than the
+    /// limit, are what the sequential read reported: in the header's length
+    /// a malformed message, in the type or body the stream's end, and the
+    /// limit as soon as the length is read. A variable-length integer's
+    /// leading 1 bits give its length (`0x80` opens a two-byte one; 65537
+    /// is `C1 00 01`)
+    #[tokio::test]
+    async fn a_frame_read_reports_ends_and_lengths_as_before() {
+        use tokio::io::AsyncWriteExt;
+        let m = ok_with(b"properties");
+        for (bytes, v, want) in [
+            (vec![0x07], Version::Draft23, "malformed"),
+            (m[..m.len() - 1].to_vec(), Version::Draft23, "eof"),
+            (vec![0x80], Version::Draft23, "eof"),
+            (vec![0x07, 0x00], Version::Draft22, "eof"),
+            (vec![0x07, 0xC1, 0x00, 0x01], Version::Draft23, "too long"),
+        ] {
+            let (mut tx, rx) = tokio::io::duplex(256);
+            tx.write_all(&bytes).await.unwrap();
+            drop(tx);
+            let got = FrameReader::new(rx).read_frame(v, 1 << 16).await;
+            let what = match got {
+                Err(FrameError::Session(e)) if e.code == C::MalformedMessage => "malformed",
+                Err(FrameError::Session(e)) if e.code == C::FieldLengthExceeded => "too long",
+                Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => "eof",
+                _ => "something else",
+            };
+            assert_eq!(what, want, "{bytes:02x?} in {v:?}");
+        }
+    }
+
+    /// Read as a stream, it gives what it holds first, then the stream's
+    #[tokio::test]
+    async fn a_frame_reader_reads_through_what_it_holds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut tx, rx) = tokio::io::duplex(256);
+        let mut r = FrameReader::new(rx);
+        tx.write_all(&[0x07]).await.unwrap();
+        let read = tokio::time::timeout(
+            Duration::from_millis(20),
+            r.read_frame(Version::Draft23, 1 << 16),
+        );
+        assert!(read.await.is_err());
+        tx.write_all(b"rest").await.unwrap();
+        drop(tx);
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, b"\x07rest");
+    }
 
     /// The REQUEST_UPDATEs a buffer holds whole, one after another, in either
     /// draft's framing

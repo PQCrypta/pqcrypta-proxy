@@ -80,10 +80,28 @@ pub struct Settings {
     pub authorities: Vec<String>,
     pub publish_auth: Option<PublishAuth>,
     pub goaway_timeout: Duration,
+    /// Where anyone may PUBLISH without a token (`[moq] open_namespace`)
+    pub open_namespace: Option<Namespace>,
     /// The per-address rate limits the HTTP routes use, set when the first
     /// listener starts; every request is held to them
     pub limiter: std::sync::OnceLock<Arc<crate::rate_limiter::AdvancedRateLimiter>>,
 }
+
+impl Settings {
+    /// Whether a track in `namespace` is in the open namespace: a field of
+    /// its own past the prefix, so each publisher's tracks are apart
+    pub fn is_open(&self, namespace: &Namespace) -> bool {
+        self.open_namespace
+            .as_ref()
+            .is_some_and(|o| o.is_prefix_of(namespace) && namespace.0.len() > o.0.len())
+    }
+}
+
+/// What the open namespace takes: tracks one session publishes there at
+/// once, the largest object, and the objects one track holds
+const OPEN_TRACKS_PER_SESSION: usize = 4;
+const OPEN_MAX_OBJECT: usize = 1024;
+const OPEN_MAX_OBJECTS: usize = 64;
 
 /// The peer's SETUP, and the session's identity, for the admin view.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -173,6 +191,8 @@ pub struct Session<T: Transport> {
     /// ID, each with what cancels it: a PUBLISH that names one answers it
     /// (section 3.6)
     track_watches_out: Mutex<HashMap<u64, CancellationToken>>,
+    /// Tracks this session publishes in the open namespace now
+    open_publishes: Arc<std::sync::atomic::AtomicUsize>,
     goaway_received: AtomicBool,
     goaway_sent: AtomicBool,
     control: tokio::sync::Mutex<Option<T::Send>>,
@@ -285,6 +305,7 @@ impl<T: Transport> Session<T> {
             fetches_out: Mutex::new(HashMap::new()),
             upstream_updates: Mutex::new(HashMap::new()),
             track_watches_out: Mutex::new(HashMap::new()),
+            open_publishes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             goaway_received: AtomicBool::new(false),
             goaway_sent: AtomicBool::new(false),
             control: tokio::sync::Mutex::new(None),
@@ -851,9 +872,26 @@ impl<T: Transport> Session<T> {
             SubgroupIdMode::Explicit(id) => Some(id),
             SubgroupIdMode::FirstObjectId => None,
         };
-        let max = self.relay.limits.max_object;
+        // The open namespace's tracks take small objects, and few
+        let open = self.settings.is_open(&track.name.namespace);
+        let max = if open {
+            OPEN_MAX_OBJECT.min(self.relay.limits.max_object)
+        } else {
+            self.relay.limits.max_object
+        };
         loop {
             match data::read_subgroup_object(&mut r, &header, prior, max).await {
+                Ok(Some(_)) if open && track.cached_objects() >= OPEN_MAX_OBJECTS => {
+                    r.get_mut().stop(ResetCode::ExcessiveLoad as u32);
+                    self.relay.subgroup_ended(
+                        &track,
+                        stream_id,
+                        header.group,
+                        subgroup.unwrap_or(0),
+                        false,
+                    );
+                    return Ok(());
+                }
                 Ok(Some((id, status, properties, payload))) => {
                     let sub = *subgroup.get_or_insert(id);
                     let first = prior.is_none() && header.first_object;
@@ -979,7 +1017,12 @@ impl<T: Transport> Session<T> {
                 .get(&d.track_alias)
                 .cloned();
             let Some(track) = track else { continue };
-            if d.payload.len() > self.relay.limits.max_object {
+            let open = self.settings.is_open(&track.name.namespace);
+            if d.payload.len() > self.relay.limits.max_object
+                || (open
+                    && (d.payload.len() > OPEN_MAX_OBJECT
+                        || track.cached_objects() >= OPEN_MAX_OBJECTS))
+            {
                 continue;
             }
             if d.end_of_group {
@@ -1911,13 +1954,32 @@ impl<T: Transport> Session<T> {
                 .cloned()
         });
         let ours = watch.is_some() && !self.peer_is_client();
-        if !ours {
+        // In the open namespace a track takes no token, within its limits
+        let open = self.settings.is_open(&p.track.namespace);
+        if !ours && !open {
             if let Err(code) = self.publish_allowed(&tokens, &p.track.namespace) {
                 return self
                     .refuse(&send, code, "not authorized to publish this track", 0)
                     .await;
             }
         }
+        let _open_slot = if open {
+            match self.open_slot(&p.track) {
+                Some(slot) => Some(slot),
+                None => {
+                    return self
+                        .refuse(
+                            &send,
+                            RequestCode::ExcessiveLoad,
+                            "the open namespace takes no more tracks now",
+                            5000,
+                        )
+                        .await;
+                }
+            }
+        } else {
+            None
+        };
         {
             let aliases = self
                 .aliases_in
@@ -1976,7 +2038,7 @@ impl<T: Transport> Session<T> {
         track.attach_publisher(Arc::clone(&upstream));
         // A PUBLISH that arrives paused, as the relay's own SUBSCRIBE_TRACKS
         // asks for, is resumed while a subscriber here is sent the track and
-        // paused again UPSTREAM_LINGER after the last stops (section 7.7);
+        // paused again `pause_after` after the last stops (section 7.7);
         // one that arrives unpaused stays so, its cache warm for the first
         // subscriber. Only while it is unpaused does the Largest Object
         // count from it (section 7.2): from a resume, once the
@@ -2009,7 +2071,7 @@ impl<T: Transport> Session<T> {
             updates.push_back(false);
         }
         let end = loop {
-            let linger = idle_since.map(|at| at + UPSTREAM_LINGER);
+            let linger = idle_since.map(|at| at + self.relay.limits.pause_after);
             tokio::select! {
                 frame = recv.read_frame(self.version, limit) => match frame {
                     Ok(Some((message::PUBLISH_DONE, body))) => {
@@ -2113,6 +2175,25 @@ impl<T: Transport> Session<T> {
         });
         let _ = send.lock().await.shutdown().await;
         end
+    }
+
+    /// A place for `track` in the open namespace: one of this session's
+    /// few, and of the relay's, held until the PUBLISH ends
+    fn open_slot(&self, track: &TrackName) -> Option<OpenSlot> {
+        let mine = Arc::clone(&self.open_publishes);
+        if mine.fetch_add(1, Ordering::AcqRel) >= OPEN_TRACKS_PER_SESSION {
+            mine.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        if !self.relay.open_track(track) {
+            mine.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(OpenSlot {
+            relay: Arc::clone(&self.relay),
+            track: track.clone(),
+            mine,
+        })
     }
 
     /// Pause or resume a subscription the publisher started with PUBLISH:
@@ -3053,6 +3134,20 @@ async fn stream_stopped<S: SendHalf>(send: &Shared<S>) {
 }
 
 /// Runs a closure when dropped.
+/// A track's place in the open namespace ([`Session::open_slot`]).
+struct OpenSlot {
+    relay: Arc<Relay>,
+    track: TrackName,
+    mine: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for OpenSlot {
+    fn drop(&mut self) {
+        self.mine.fetch_sub(1, Ordering::AcqRel);
+        self.relay.close_open_track(&self.track);
+    }
+}
+
 struct OnDrop<F: FnOnce()>(Option<F>);
 
 impl<F: FnOnce()> Drop for OnDrop<F> {

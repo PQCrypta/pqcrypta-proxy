@@ -275,6 +275,7 @@ session is sent GOAWAY and given `goaway_timeout_ms` to move.
 | `max_tracks` | usize | `100000` | Tracks held at once; unused tracks are dropped first |
 | `rendezvous_max_ms` | u64 | `30000` | The longest a SUBSCRIBE waits for a publisher (its RENDEZVOUS_TIMEOUT is capped at this) |
 | `fill_timeout_ms` | u64 | `5000` | The longest a FETCH waits for objects from upstream (its FILL_TIMEOUT is capped at this) |
+| `pause_after_ms` | u64 | `30000` | How long an upstream subscription a publisher started paused (one the relay's own SUBSCRIBE_TRACKS asked for) stays resumed after the last subscriber here stops; it is then paused with REQUEST_UPDATE |
 | `goaway_timeout_ms` | u64 | `10000` | The timeout GOAWAY states when the proxy drains |
 | `max_request_updates` | u64 | `16` | MAX_REQUEST_UPDATES sent in SETUP |
 | `max_filter_ranges` | u64 | `64` | MAX_FILTER_RANGES sent in SETUP |
