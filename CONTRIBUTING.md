@@ -77,9 +77,10 @@ Every commit is signed off: a `Signed-off-by: Name <email>` line, which
 `git commit -s` adds, certifying the
 [Developer Certificate of Origin](https://developercertificate.org/), that
 you wrote the change or otherwise have the right to submit it under the
-project's licence. CI refuses a pull request with a commit not signed off by
-its author, and GitHub requires the sign-off on commits made in its web
-editor.
+project's licence. The sign-off's address is the commit's author address;
+its name is yours, whatever name git records. CI refuses a pull request with
+a commit not signed off by its author (merge commits aside), and GitHub
+requires the sign-off on commits made in its web editor.
 
 ### Commit messages
 

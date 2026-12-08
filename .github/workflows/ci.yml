@@ -535,15 +535,19 @@ jobs:
         run: |
           [ -n "$BASE" ] || BASE=$(git merge-base origin/main "$HEAD")
           status=0
+          # A sign-off is the author's when it carries the author's address,
+          # whatever name it gives: git's user.name is often a handle, and
+          # the DCO asks for the contributor's real name. Merge commits carry
+          # no change of their own (a branch brought up to date with main),
+          # so only the commits that make the change are held to it.
           while read -r sha; do
             email=$(git log -1 --format=%ae "$sha")
             case "$email" in *'[bot]@users.noreply.github.com') continue ;; esac
-            name=$(git log -1 --format=%an "$sha")
-            if ! git log -1 --format=%B "$sha" | grep -qiF "Signed-off-by: $name <$email>"; then
-              echo "::error::$sha has no 'Signed-off-by: $name <$email>' (git commit -s)"
+            if ! git log -1 --format=%B "$sha" | grep -i '^Signed-off-by: ' | grep -qiF "<$email>"; then
+              echo "::error::$sha has no 'Signed-off-by: <name> <$email>' with its author's address (git commit -s)"
               status=1
             fi
-          done < <(git rev-list "$BASE..$HEAD")
+          done < <(git rev-list --no-merges "$BASE..$HEAD")
           exit $status
 
   # =============================================================================
