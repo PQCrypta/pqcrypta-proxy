@@ -158,6 +158,9 @@ impl MetricsRegistry {
         // TLS metrics
         self.tls.export_prometheus(&mut output);
 
+        // QUIC address validation (quic_retry.rs)
+        crate::quic_retry::export_prometheus(&mut output);
+
         // The process's memory against its cgroup's limits
         export_memory(&mut output, &crate::memory_pressure::snapshot());
 

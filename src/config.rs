@@ -1219,6 +1219,18 @@ pub fn quic_mtu_discovery() -> quinn::MtuDiscoveryConfig {
     mtud
 }
 
+/// Which clients a QUIC Retry is asked of (see `server.quic_retry_policy`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuicRetryPolicy {
+    /// Only while handshakes from unvalidated addresses pile up
+    /// ([`crate::quic_retry`]).
+    #[default]
+    Adaptive,
+    /// Every client whose Initial carries no token.
+    Always,
+}
+
 /// A QUIC congestion controller (see `server.quic_congestion_control`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1460,18 +1472,41 @@ pub struct ServerConfig {
 
     /// Enable QUIC Retry for explicit address validation (RFC 9000 §8.1.2).
     ///
-    /// When enabled, a new connection whose source address has not yet been
-    /// validated is answered with a Retry packet carrying a token; the client
-    /// must re-send its Initial echoing that token before the handshake
-    /// proceeds. This proves the client controls the address it claims,
-    /// hardening the server against spoofed-source amplification/DDoS - at the
-    /// cost of ONE extra round trip on every new connection. When disabled
-    /// (the default), the server relies on RFC 9000's implicit validation via
-    /// the 3x anti-amplification limit, which most production QUIC servers use
-    /// and which adds no per-connection latency.
+    /// A Retry answers a client's first Initial with a token the client must
+    /// echo before the handshake proceeds: it proves the client receives at
+    /// the address it claims, at the cost of one round trip. When enabled,
+    /// `quic_retry_policy` says which clients are asked: by default only
+    /// while handshakes from unvalidated addresses pile up
+    /// ([`crate::quic_retry`]), or when it presents a NEW_TOKEN token
+    /// (§8.1.3) that is refused, as one presented again is. A client
+    /// presenting an unused one is never asked. When disabled (the
+    /// default), the server relies on RFC 9000's implicit validation via the
+    /// 3x anti-amplification limit alone.
     /// Default: false.
     #[serde(default)]
     pub enable_quic_retry: bool,
+
+    /// Which clients a Retry is asked of, where `enable_quic_retry` is on:
+    /// `"adaptive"` (the default) only while the handshakes from unvalidated
+    /// addresses in flight reach `quic_retry_unvalidated_limit` on the proxy
+    /// or `quic_retry_unvalidated_per_ip` from one client network, and of a
+    /// client whose NEW_TOKEN token is refused (for another address, expired,
+    /// or presented before); `"always"` every client without a valid token.
+    #[serde(default)]
+    pub quic_retry_policy: QuicRetryPolicy,
+
+    /// Handshakes from unvalidated addresses the proxy keeps in flight before
+    /// every new client without a token is asked for a Retry (adaptive
+    /// policy). Default: 256.
+    #[serde(default = "default_quic_retry_unvalidated_limit")]
+    pub quic_retry_unvalidated_limit: u32,
+
+    /// Handshakes from unvalidated addresses one client network (an IPv4
+    /// address, an IPv6 /64) keeps in flight before its next is asked for a
+    /// Retry (adaptive policy); addresses exempt from the connection limits
+    /// are held to `quic_retry_unvalidated_limit` alone. Default: 8.
+    #[serde(default = "default_quic_retry_unvalidated_per_ip")]
+    pub quic_retry_unvalidated_per_ip: u32,
 
     /// Maximum concurrent data-carrying paths per connection
     /// (multipath QUIC, RFC 10069), served by the noq QUIC stack.
@@ -1720,6 +1755,9 @@ impl Default for ServerConfig {
             tcp_nodelay: default_tcp_nodelay(),
             udp_gro: false,
             enable_quic_retry: false,
+            quic_retry_policy: QuicRetryPolicy::default(),
+            quic_retry_unvalidated_limit: default_quic_retry_unvalidated_limit(),
+            quic_retry_unvalidated_per_ip: default_quic_retry_unvalidated_per_ip(),
             max_concurrent_multipath_paths: 4,
             quic_congestion_control: QuicCongestionControl::default(),
             webtransport_max_sessions_per_origin: default_wt_max_sessions(),
@@ -1913,6 +1951,14 @@ fn default_ack_eliciting_threshold() -> u64 {
 /// Nagle off on accepted sockets. See [`ServerConfig::tcp_nodelay`].
 fn default_tcp_nodelay() -> bool {
     true
+}
+
+const fn default_quic_retry_unvalidated_limit() -> u32 {
+    crate::quic_retry::DEFAULT_LIMIT
+}
+
+const fn default_quic_retry_unvalidated_per_ip() -> u32 {
+    crate::quic_retry::DEFAULT_LIMIT_PER_NETWORK
 }
 
 fn default_multipath_paths() -> u32 {

@@ -108,6 +108,10 @@ pub(crate) struct IncomingToken {
     pub(crate) retry_src_cid: Option<ConnectionId>,
     pub(crate) orig_dst_cid: ConnectionId,
     pub(crate) validated: bool,
+    /// The Initial carried an address validation token this server issued
+    /// (NEW_TOKEN) that does not validate: for another address, expired, or
+    /// presented before
+    pub(crate) validation_token_refused: bool,
 }
 
 impl IncomingToken {
@@ -122,6 +126,11 @@ impl IncomingToken {
             retry_src_cid: None,
             orig_dst_cid: header.dst_cid,
             validated: false,
+            validation_token_refused: false,
+        };
+        let refused = Self {
+            validation_token_refused: true,
+            ..unvalidated
         };
 
         // Decode token or short-circuit
@@ -160,16 +169,17 @@ impl IncomingToken {
                     retry_src_cid: Some(header.dst_cid),
                     orig_dst_cid,
                     validated: true,
+                    validation_token_refused: false,
                 })
             }
             TokenPayload::Validation { ip, issued } => {
                 if ip != remote_address.ip() {
-                    return Ok(unvalidated);
+                    return Ok(refused);
                 }
                 if issued + server_config.validation_token.lifetime
                     < server_config.time_source.now()
                 {
-                    return Ok(unvalidated);
+                    return Ok(refused);
                 }
                 if server_config
                     .validation_token
@@ -177,13 +187,14 @@ impl IncomingToken {
                     .check_and_insert(retry.nonce, issued, server_config.validation_token.lifetime)
                     .is_err()
                 {
-                    return Ok(unvalidated);
+                    return Ok(refused);
                 }
 
                 Ok(Self {
                     retry_src_cid: None,
                     orig_dst_cid: header.dst_cid,
                     validated: true,
+                    validation_token_refused: false,
                 })
             }
         }

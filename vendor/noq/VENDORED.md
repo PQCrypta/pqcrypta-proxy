@@ -71,6 +71,11 @@ when the proxy builds noq as a dependency.
 - An Initial whose Retry token differs from the connection's is logged at
   debug, not warn: the packet is the peer's (or a spoofer's) to send, one line
   each.
+- `Incoming::validation_token_refused`: the Initial carried a NEW_TOKEN token
+  this server issued that does not validate (another address, expired, or
+  presented before). It still proceeds as if it had none (RFC 9000 section
+  8.1.3); the proxy, which asks for a Retry only under load, asks such a
+  client for one, since a token presented again is likely a replayed Initial.
 - The transport parameter reader keeps the parameters it does not know
   (`TransportParameters::unknown`, `UnknownTransportParameters`: identifier,
   length and the value when it is one varint, the first 16 inline so the struct
