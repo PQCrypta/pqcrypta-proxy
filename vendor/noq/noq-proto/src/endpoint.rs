@@ -1304,6 +1304,17 @@ impl Incoming {
         self.token.validated
     }
 
+    /// Whether the initial packet carried an address validation token this server issued in a
+    /// NEW_TOKEN frame that does not validate: for another address, expired, or presented before
+    ///
+    /// The connection proceeds as if it had no token (RFC 9000 section 8.1.3), and
+    /// `remote_address_validated()` is false. A client is meant to use each token once, so one
+    /// presented again is likely a replay of an earlier Initial: a server that otherwise asks for
+    /// a Retry only under load can ask this client for one.
+    pub fn validation_token_refused(&self) -> bool {
+        self.token.validation_token_refused
+    }
+
     /// Whether it is legal to respond with a retry packet
     ///
     /// If `self.remote_address_validated()` is false, `self.may_retry()` is guaranteed to be true.

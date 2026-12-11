@@ -86,6 +86,14 @@ impl Incoming {
         self.0.as_ref().unwrap().inner.remote_address_validated()
     }
 
+    /// Whether the initial packet carried an address validation token this server issued in a
+    /// NEW_TOKEN frame that does not validate: for another address, expired, or presented before
+    ///
+    /// See [`proto::Incoming::validation_token_refused`].
+    pub fn validation_token_refused(&self) -> bool {
+        self.0.as_ref().unwrap().inner.validation_token_refused()
+    }
+
     /// Whether it is legal to respond with a retry packet
     ///
     /// If `self.remote_address_validated()` is false, `self.may_retry()` is guaranteed to be true.

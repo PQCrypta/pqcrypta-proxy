@@ -60,6 +60,10 @@ build until this reference says so too.
 | `enable_ack_frequency` | bool | `true` | Enable the QUIC ACK Frequency extension (draft-ietf-quic-ack-frequency) — fewer, batched ACKs on high-throughput connections |
 | `ack_eliciting_threshold` | u64 | `1` | Ack-eliciting QUIC packets accepted before an ACK-only packet is sent (1 = every other packet, RFC 9000). Below it, owed ACKs ride on outgoing packets when `ack_piggyback` is on; 0 acknowledges every packet immediately |
 | `ack_piggyback` | bool | `true` | Carry owed QUIC ACKs on any packet already being sent, so a response acknowledges the request it answers rather than the ACK waiting out `max_ack_delay` (25 ms) |
+| `enable_quic_retry` | bool | `false` | Use QUIC Retry (RFC 9000 §8.1.2): a client's address proved before its handshake, at one round trip; off, the 3× anti-amplification limit alone (§8.1) |
+| `quic_retry_policy` | string | `"adaptive"` | Which clients a Retry is asked of, where `enable_quic_retry` is on: `"adaptive"` only while handshakes from unvalidated addresses in flight reach `quic_retry_unvalidated_limit` or, from one client network, `quic_retry_unvalidated_per_ip`; a client whose NEW_TOKEN token (§8.1.3) is refused (another address, expired, or presented before); `"always"` every client without a valid token. A client presenting an unused one is never asked |
+| `quic_retry_unvalidated_limit` | u32 | `256` | Handshakes from unvalidated addresses in flight on the proxy before every new client without a token is asked for a Retry (adaptive) |
+| `quic_retry_unvalidated_per_ip` | u32 | `8` | The same from one client network (an IPv4 address, an IPv6 /64); addresses exempt from the connection limits are held to the total alone |
 | `quic_send_coalescing` | bool | `true` | The QUIC connection driver yields past the runtime's next I/O poll before transmitting, so responses that finish together leave in one transmit (measured 2.08 → ~1.3 datagrams per request at 100 connections) |
 
 ---

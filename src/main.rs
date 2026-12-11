@@ -622,6 +622,11 @@ async fn run() -> anyhow::Result<()> {
         config.server.max_connections,
         config.security.max_connections_per_ip,
     );
+    // When a QUIC client is asked for a Retry (see quic_retry.rs).
+    pqcrypta_proxy::quic_retry::configure(
+        config.server.quic_retry_unvalidated_limit,
+        config.server.quic_retry_unvalidated_per_ip,
+    );
     // Host names in the CONNECT-UDP client lists are kept resolved.
     pqcrypta_proxy::host_names::watch("masque", config.masque.client_names());
     // Each backend's limit on requests in flight, for every transport.
@@ -1055,6 +1060,11 @@ async fn run() -> anyhow::Result<()> {
                     pqcrypta_proxy::conn_limits::configure(
                         previous.server.max_connections,
                         new_config.security.max_connections_per_ip,
+                    );
+                    // The QUIC listener reads the Retry policy per client
+                    pqcrypta_proxy::quic_retry::configure(
+                        new_config.server.quic_retry_unvalidated_limit,
+                        new_config.server.quic_retry_unvalidated_per_ip,
                     );
                     pqcrypta_proxy::host_names::watch("masque", new_config.masque.client_names());
                     pqcrypta_proxy::pqc_policy::configure(&new_config.pqc);

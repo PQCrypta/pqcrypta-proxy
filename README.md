@@ -76,7 +76,7 @@
 | **Per-Backend Retry** | ✅ | `retries`, `retry_backoff_ms` (doubling) and `retry_on` per backend, on TCP and HTTP/3: a connection that could not be made is retried for any method; a 5xx or a timeout only for a method that may be repeated with a body that can be resent |
 | **Per-Backend Circuit Breaker** | ✅ | Per pool server: `cb_failure_threshold` failures open it; after `cb_half_open_delay_secs` one trial request at a time goes through, and `cb_success_threshold` successes close it (a trial that fails opens it for another delay); the server then ramps back up in slow start |
 | **0-RTT Replay Protection** | ✅ | Bounded nonce store (strict/session/none); a replayed or unverifiable ClientHello's early data is declined and the handshake completes without it |
-| **QUIC Retry** | ✅ | Optional RFC 9000 source-address validation (`enable_quic_retry`); Retry token echoed before handshake, anti-spoofing at +1 RTT |
+| **QUIC Retry** | ✅ | Optional RFC 9000 source-address validation (`enable_quic_retry`), asked only while unvalidated handshakes pile up or of a refused NEW_TOKEN token (`quic_retry_policy`); clients with an unused token skip it |
 | **Certificate Transparency** | ✅ | Submits new certs via `POST /ct/v1/add-chain` after ACME issuance, to logs chosen from the live CT log list: one per operator whose shard holds the expiry |
 | **QUIC Connection Migration** | ✅ | Configurable enable/disable of QUIC connection migration (`enable_quic_migration`) |
 | **Per-Route Security Policy** | ✅ | Per-route mTLS requirement, JA3 and JA4 allowlists, rate limit override, WAF mode, 0-RTT control |
@@ -184,7 +184,7 @@
 - **TLS 1.3 Default**: TLS 1.3 minimum on all listeners by default (`min_version = "1.3"` in `[tls]`), which is what this deployment runs. TLS 1.2 can be permitted via config for compatibility, but that is a departure from the default posture rather than an equivalent choice — OpenSSL 3.5+ for TCP/TLS, rustls for QUIC/HTTP3
 - **TLS Key Permission Checks**: Private key file permissions validated at startup; `strict_key_permissions = true` aborts if permissions are too permissive
 - **0-RTT Replay Protection**: Bounded two-generation nonce store (strict/session/none modes) — a TLS 1.3 ClientHello (or ticket) seen within the window, or one a full store cannot vouch for, has its early data declined (RFC 8446 §8) and completes a full handshake
-- **QUIC Retry (source-address validation)**: Optional RFC 9000 §8.1.2 Retry — a new, unvalidated connection is answered with a Retry token the client must echo before the handshake proceeds, hardening against spoofed-source amplification/DDoS at the cost of one extra round trip per new connection. Configurable via `enable_quic_retry` in `[server]` (default off, in which case RFC 9000's implicit 3× anti-amplification validation is used instead — no per-connection latency).
+- **QUIC Retry (source-address validation)**: Optional RFC 9000 §8.1.2 Retry — a client is answered with a Retry token it must echo before the handshake proceeds, which proves it receives at the address it claims, at the cost of one round trip. With `enable_quic_retry` on, `quic_retry_policy = "adaptive"` (the default) asks for it only while handshakes from unvalidated addresses pile up: once those in flight reach `quic_retry_unvalidated_limit` on the proxy or `quic_retry_unvalidated_per_ip` from one client network (an IPv4 address, an IPv6 /64). Until then the 3× anti-amplification limit bounds what a forged address can reflect, and a client's handshake costs no extra round trip. A client presenting an unused token from an earlier connection (NEW_TOKEN, §8.1.3) is never asked, and one whose token is refused (for another address, expired, or presented before, as in a replayed Initial) always is; `"always"` asks every client without a valid token. `pqcrypta_quic_unvalidated_handshakes` and `pqcrypta_quic_retries_total{reason}` show it working.
 - **Circuit Breaker**: Per-backend protection from cascading failures; per-backend threshold/delay overrides
 - **Advanced Rate Limiting**: Multi-dimensional limiting (IP, JA3/JA4, JWT-verified subject, headers, composite keys) applied on both TCP (HTTP/1.1, HTTP/2) and QUIC/HTTP3 paths; optional Redis backend distributes counters across all proxy instances
 - **JWT Rate Limiting**: Per-subject limiting with HMAC-SHA256 signature verification before trusting the `sub` claim; unsigned tokens and non-HMAC algorithms rejected
@@ -2054,6 +2054,7 @@ src/
 ├── provider_kx.rs          # Key-exchange groups the linked OpenSSL's providers carry and rustls does not
 ├── proxy.rs                # Backend proxy module
 ├── quic_listener/          # QUIC/HTTP3/WebTransport listener
+├── quic_retry.rs           # QUIC address validation when handshake state piles up
 ├── rate_limiter.rs         # Advanced Multi-Dimensional Rate Limiting Module
 ├── recv_low_water.rs       # A socket's receive low-water mark (SO_RCVLOWAT)
 ├── request_encoding.rs     # A request body's content coding (RFC 9110 section 8.4), decoded here

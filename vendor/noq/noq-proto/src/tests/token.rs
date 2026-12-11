@@ -234,6 +234,7 @@ fn use_same_token_twice() {
     pair.server.handle_incoming = Box::new(|incoming| {
         assert!(incoming.remote_address_validated());
         assert!(incoming.may_retry());
+        assert!(!incoming.validation_token_refused());
         IncomingConnectionBehavior::Accept
     });
     let (client_ch_2, _server_ch_2) = pair.connect_with(client_config.clone());
@@ -251,6 +252,8 @@ fn use_same_token_twice() {
     pair.server.handle_incoming = Box::new(|incoming| {
         assert!(!incoming.remote_address_validated());
         assert!(incoming.may_retry());
+        // Presented before: refused, and said so
+        assert!(incoming.validation_token_refused());
         IncomingConnectionBehavior::Accept
     });
     let (client_ch_3, _server_ch_3) = pair.connect_with(client_config);
@@ -312,6 +315,8 @@ fn use_token_expired() {
     pair.server.handle_incoming = Box::new(|incoming| {
         assert!(!incoming.remote_address_validated());
         assert!(incoming.may_retry());
+        // Expired: refused, and said so
+        assert!(incoming.validation_token_refused());
         IncomingConnectionBehavior::Accept
     });
     let (client_ch_3, _server_ch_3) = pair.connect_with(client_config);

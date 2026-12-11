@@ -1151,83 +1151,100 @@ impl QuicListener {
                         false
                     };
 
-                    // A place under the connection limits, taken once the
-                    // address is validated (a Retry costs nothing to answer).
-                    let validated = !self.config.server.enable_quic_retry
-                        || incoming.remote_address_validated();
-                    let slot = if should_refuse || !validated {
-                        None
-                    } else {
-                        let slot =
-                            crate::conn_limits::admit(ip, self.security.is_limit_exempt(&ip));
-                        if slot.is_none() {
-                            debug!("[QUIC] Refusing {}: connection limit reached", remote_addr);
+                    // Address validation (RFC 9000 §8.1): a client without a
+                    // token is asked for a Retry as [server] quic_retry_policy
+                    // says (crate::quic_retry); a Retry costs nothing to
+                    // answer, so it is decided before the connection limits.
+                    let exempt = self.security.is_limit_exempt(&ip);
+                    let admission = (!should_refuse).then(|| {
+                        let server = &self.config.server;
+                        let token = if incoming.remote_address_validated() {
+                            crate::quic_retry::Token::Validated
+                        } else if incoming.validation_token_refused() {
+                            crate::quic_retry::Token::Refused
+                        } else {
+                            crate::quic_retry::Token::Absent
+                        };
+                        crate::quic_retry::admit(
+                            server.enable_quic_retry.then_some(server.quic_retry_policy),
+                            token,
+                            ip,
+                            exempt,
+                        )
+                    });
+                    // A place under the connection limits, for a client that
+                    // goes on to its handshake
+                    let accepted = match admission {
+                        None => None,
+                        Some(crate::quic_retry::Admission::Retry(reason)) => {
+                            // The client re-sends its Initial echoing the
+                            // token; that one arrives validated.
+                            match incoming.retry() {
+                                Ok(()) => {
+                                    crate::quic_retry::retry_sent(reason);
+                                    debug!(
+                                        "[QUIC] Sent Retry ({}) for address validation to {}",
+                                        reason.label(),
+                                        remote_addr
+                                    );
+                                }
+                                // retry() consumes `incoming` even on error:
+                                // the client times out and tries again
+                                Err(e) => warn!("[QUIC] Retry failed for {}: {}", remote_addr, e),
+                            }
+                            continue;
                         }
-                        slot
+                        Some(crate::quic_retry::Admission::Accept(unvalidated)) => {
+                            let slot = crate::conn_limits::admit(ip, exempt);
+                            if slot.is_none() {
+                                debug!("[QUIC] Refusing {}: connection limit reached", remote_addr);
+                            }
+                            slot.map(|slot| (slot, unvalidated))
+                        }
                     };
 
-                    if should_refuse || (validated && slot.is_none()) {
+                    let Some((slot, unvalidated)) = accepted else {
                         incoming.refuse();
-                    } else if self.config.server.enable_quic_retry
-                        && !incoming.remote_address_validated()
-                    {
-                        // QUIC Retry (RFC 9000 §8.1.2): the client's source
-                        // address hasn't been validated yet, so answer with a
-                        // Retry token instead of accepting. The client re-sends
-                        // its Initial echoing the token; that second Incoming
-                        // arrives with remote_address_validated() == true and
-                        // is accepted normally on the next loop iteration.
-                        // Configurable via [server].enable_quic_retry.
-                        match incoming.retry() {
-                            Ok(()) => {
-                                debug!("[QUIC] Sent Retry for address validation to {}", remote_addr);
-                            }
-                            Err(e) => {
-                                warn!("[QUIC] Retry failed for {}: {} — accepting without Retry", remote_addr, e);
-                                // retry() consumes `incoming` even on error, so
-                                // there is nothing left to accept here; the
-                                // client will simply time out and retry itself.
-                            }
+                        continue;
+                    };
+                    debug!("[{}] Incoming QUIC connection from {}", accept_count, remote_addr);
+
+                    // Spawn connection handler
+                    let config = self.config.clone();
+                    let backend_pool = self.backend_pool.clone();
+                    let early_hints_state = self.early_hints_state.clone();
+                    let metrics = self.metrics.clone();
+                    let security = self.security.clone();
+                    let advanced_rate_limiter = self.advanced_rate_limiter.clone();
+                    let load_balancer = self.load_balancer.clone();
+                    let cache = self.cache.clone();
+                    let fingerprint_extractor = self.fingerprint_extractor.clone();
+                    let fingerprint_config = self.fingerprint_config.clone();
+                    let doq = self.doq.clone();
+
+                    tokio::spawn(async move {
+                        // Held until the connection ends
+                        let _slot = slot;
+                        if let Err(e) = Self::handle_connection(
+                            incoming,
+                            unvalidated,
+                            remote_addr,
+                            local_port,
+                            config,
+                            backend_pool,
+                            early_hints_state,
+                            security,
+                            metrics.clone(),
+                            advanced_rate_limiter,
+                            load_balancer,
+                            cache,
+                            fingerprint_extractor,
+                            fingerprint_config,
+                            doq,
+                        ).await {
+                            log_connection_end(remote_addr, &e);
                         }
-                    } else {
-                        debug!("[{}] Incoming QUIC connection from {}", accept_count, remote_addr);
-
-                        // Spawn connection handler
-                        let config = self.config.clone();
-                        let backend_pool = self.backend_pool.clone();
-                        let early_hints_state = self.early_hints_state.clone();
-                        let metrics = self.metrics.clone();
-                        let security = self.security.clone();
-                        let advanced_rate_limiter = self.advanced_rate_limiter.clone();
-                        let load_balancer = self.load_balancer.clone();
-                        let cache = self.cache.clone();
-                        let fingerprint_extractor = self.fingerprint_extractor.clone();
-                        let fingerprint_config = self.fingerprint_config.clone();
-                        let doq = self.doq.clone();
-
-                        tokio::spawn(async move {
-                            // Held until the connection ends
-                            let _slot = slot;
-                            if let Err(e) = Self::handle_connection(
-                                incoming,
-                                remote_addr,
-                                local_port,
-                                config,
-                                backend_pool,
-                                early_hints_state,
-                                security,
-                                metrics.clone(),
-                                advanced_rate_limiter,
-                                load_balancer,
-                                cache,
-                                fingerprint_extractor,
-                                fingerprint_config,
-                                doq,
-                            ).await {
-                                log_connection_end(remote_addr, &e);
-                            }
-                        });
-                    }
+                    });
                 }
 
                 // Handle config reload
@@ -1292,6 +1309,7 @@ impl QuicListener {
     #[expect(clippy::too_many_arguments)]
     async fn handle_connection(
         incoming: quinn::Incoming,
+        unvalidated: Option<crate::quic_retry::Unvalidated>,
         remote_addr: SocketAddr,
         local_port: u16,
         config: Arc<ProxyConfig>,
@@ -1346,12 +1364,14 @@ impl QuicListener {
             .into_0rtt()
             .map_err(|_| anyhow::anyhow!("QUIC stack refused 0.5-RTT on an incoming connection"))?;
         // The handshake's completion, held to its deadline: a connection that
-        // has not finished by then is closed, which resolves it.
+        // has not finished by then is closed, which resolves it. A client
+        // whose address was not validated is counted until then
+        // (crate::quic_retry): by the end it has proved its address or gone.
         let established: Established = {
             let connection = connection.clone();
             Box::pin(async move {
                 tokio::pin!(established);
-                tokio::select! {
+                let accepted = tokio::select! {
                     accepted = &mut established => accepted,
                     () = tokio::time::sleep_until(handshake_deadline) => {
                         debug!(
@@ -1361,7 +1381,9 @@ impl QuicListener {
                         connection.close(0u32.into(), b"handshake timeout");
                         established.await
                     }
-                }
+                };
+                drop(unvalidated);
+                accepted
             })
         };
 
