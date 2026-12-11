@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.35.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.34.1...v0.35.0) (2026-12-11)
+
+
+### Features
+
+* **quic:** ask for a Retry only while unvalidated handshakes pile up ([ab2a24a](https://github.com/PQCrypta/pqcrypta-proxy/commit/ab2a24afaf3cdf34101f279afc5a9825b9b10204))
+
+
+### Bug Fixes
+
+* **deps:** serde 1.0.230 in every lockfile, 1.0.229 being yanked ([ab2a24a](https://github.com/PQCrypta/pqcrypta-proxy/commit/ab2a24afaf3cdf34101f279afc5a9825b9b10204))
+
 ## [0.34.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.34.0...v0.34.1) (2026-12-07)
 
 
