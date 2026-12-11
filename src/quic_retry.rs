@@ -244,9 +244,9 @@ mod tests {
         }
     }
 
-    fn retried(admission: Admission) -> RetryReason {
+    fn retried(admission: &Admission) -> RetryReason {
         match admission {
-            Admission::Retry(reason) => reason,
+            Admission::Retry(reason) => *reason,
             Admission::Accept(_) => panic!("accepted without a Retry"),
         }
     }
@@ -274,17 +274,17 @@ mod tests {
         let before = unvalidated();
         let adaptive = Some(QuicRetryPolicy::Adaptive);
         assert_eq!(
-            retried(admit(adaptive, Token::Refused, v4(10), false)),
+            retried(&admit(adaptive, Token::Refused, v4(10), false)),
             RetryReason::Token
         );
         // Exempt or not: the token, not the address, is what is suspect
         assert_eq!(
-            retried(admit(adaptive, Token::Refused, v4(10), true)),
+            retried(&admit(adaptive, Token::Refused, v4(10), true)),
             RetryReason::Token
         );
         let always = Some(QuicRetryPolicy::Always);
         assert_eq!(
-            retried(admit(always, Token::Refused, v4(10), false)),
+            retried(&admit(always, Token::Refused, v4(10), false)),
             RetryReason::Policy
         );
         assert_eq!(unvalidated(), before, "nothing counted for a Retry");
@@ -297,7 +297,7 @@ mod tests {
         let _serial = SERIAL.lock();
         configure(DEFAULT_LIMIT, DEFAULT_LIMIT_PER_NETWORK);
         let before = unvalidated();
-        let reason = retried(admit(
+        let reason = retried(&admit(
             Some(QuicRetryPolicy::Always),
             Token::Absent,
             v4(2),
@@ -317,7 +317,7 @@ mod tests {
         let second = accepted(admit(adaptive, Token::Absent, v4(3), false));
         assert_eq!(unvalidated(), before + 2);
         assert_eq!(
-            retried(admit(adaptive, Token::Absent, v4(3), false)),
+            retried(&admit(adaptive, Token::Absent, v4(3), false)),
             RetryReason::Network
         );
         assert_eq!(unvalidated(), before + 2, "a refused one is not counted");
@@ -344,7 +344,7 @@ mod tests {
         let b = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 7, 0xffff, 0, 0, 2));
         let held = accepted(admit(adaptive, Token::Absent, a, false));
         assert_eq!(
-            retried(admit(adaptive, Token::Absent, b, false)),
+            retried(&admit(adaptive, Token::Absent, b, false)),
             RetryReason::Network
         );
         drop(held);
@@ -360,11 +360,11 @@ mod tests {
         let one = accepted(admit(adaptive, Token::Absent, v4(5), false));
         let two = accepted(admit(adaptive, Token::Absent, v4(6), true));
         assert_eq!(
-            retried(admit(adaptive, Token::Absent, v4(7), false)),
+            retried(&admit(adaptive, Token::Absent, v4(7), false)),
             RetryReason::Proxy
         );
         assert_eq!(
-            retried(admit(adaptive, Token::Absent, v4(8), true)),
+            retried(&admit(adaptive, Token::Absent, v4(8), true)),
             RetryReason::Proxy
         );
         drop(one);
