@@ -1177,6 +1177,9 @@ pub enum WafVerdict {
         matched: u32,
         /// Where the reported rule matched (`path+query`, `header:<name>`, ...)
         location: String,
+        /// Recorded in the audit log: false where the rule set turned
+        /// auditing off for the request (CRS's `ctl:auditEngine=Off`)
+        audit: bool,
     },
     /// Request blocked
     Block {
@@ -1186,6 +1189,9 @@ pub enum WafVerdict {
         matched: u32,
         /// Where the reported rule matched (`path+query`, `header:<name>`, ...)
         location: String,
+        /// Recorded in the audit log: false where the rule set turned
+        /// auditing off for the request (CRS's `ctl:auditEngine=Off`)
+        audit: bool,
     },
 }
 
@@ -2222,12 +2228,17 @@ impl WafEngine {
             Severity::High
         };
         let matched = u32::try_from(o.rules.len()).unwrap_or(u32::MAX);
-        // Where it matched, for the log and the audit: what an exclusion names
-        let location = if o.variables.is_empty() {
+        // Where it matched, for the log and the audit: what an exclusion
+        // names, and for a body CRS could not read, why not (the engine's
+        // own words, REQBODY_ERROR_MSG)
+        let mut location = if o.variables.is_empty() {
             "crs".to_string()
         } else {
             format!("crs {}", o.variables.join(","))
         };
+        if let Some(why) = &o.body_error {
+            location.push_str(&format!(" ({why})"));
+        }
         if self.crs_blocks(block_mode) {
             self.stats.blocked.fetch_add(1, Ordering::Relaxed);
             WafVerdict::Block {
@@ -2236,6 +2247,7 @@ impl WafEngine {
                 score: o.score,
                 matched,
                 location,
+                audit: o.audit,
             }
         } else {
             debug!(
@@ -2249,6 +2261,7 @@ impl WafEngine {
                 score: o.score,
                 matched,
                 location,
+                audit: o.audit,
             }
         }
     }
@@ -2467,6 +2480,7 @@ impl WafEngine {
                 score: a.score,
                 matched: a.matched,
                 location: a.top_location.clone(),
+                audit: true,
             }
         } else {
             self.stats.detected.fetch_add(1, Ordering::Relaxed);
@@ -2476,6 +2490,7 @@ impl WafEngine {
                 score: a.score,
                 matched: a.matched,
                 location: a.top_location.clone(),
+                audit: true,
             }
         }
     }
@@ -3481,6 +3496,70 @@ mod tests {
             WafEngine::new(&WafConfig::default()).crs_current(),
             "no CRS configured"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An upload whose body never arrived (the client gave up on it, or it
+    /// fell behind its pace) is concluded on its head: no body processor runs
+    /// on the nothing that came, so CRS's 200002 reports no block. It did,
+    /// against visitors whose uploads had only timed out. A body that came and
+    /// does not parse is refused, with the parser's reason where it matched.
+    #[test]
+    fn an_upload_that_never_arrived_is_no_body_error() {
+        let dir = std::env::temp_dir().join(format!("waf-crs-unread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("main.conf");
+        std::fs::write(
+            &entry,
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,t:none,log,deny,status:400\"\n",
+        )
+        .unwrap();
+        let cfg = WafConfig {
+            crs: crate::config::WafCrsConfig {
+                enabled: true,
+                mode: "block".into(),
+                entry: entry.to_str().unwrap().into(),
+            },
+            enabled: true,
+            ..WafConfig::default()
+        };
+        let engine = WafEngine::new(&cfg);
+        let headers = multipart_headers();
+        let req = |body: Option<&'static [u8]>| WafRequest {
+            method: "POST",
+            path: "/api.php",
+            query: "",
+            headers: &headers,
+            body,
+            skip_bot_ua_check: false,
+            generic_client_allowed: false,
+            mode_override: None,
+            version: Some(http::Version::HTTP_3),
+            authority: Some("pqpdf.com"),
+        };
+        let HeadVerdict::Pending(head) = engine.inspect_head(&req(None)) else {
+            panic!("an upload's head is not decided on its own");
+        };
+        let v = engine.conclude(head, "/api.php");
+        assert!(
+            !blocked(&v),
+            "an upload that never arrived: {}",
+            rule_of(&v)
+        );
+
+        let HeadVerdict::Pending(head) = engine.inspect_head(&req(None)) else {
+            panic!("an upload's head is not decided on its own");
+        };
+        let cut: &'static [u8] =
+            b"------pqBoundary42\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n";
+        match engine.inspect_rest(head, &req(Some(cut))) {
+            WafVerdict::Block { rule, location, .. } => {
+                assert_eq!(rule, "crs:200002");
+                assert!(location.contains("Final boundary missing"), "{location}");
+            }
+            other => panic!("a body cut short must be refused: {}", rule_of(&other)),
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

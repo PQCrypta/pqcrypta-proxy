@@ -948,10 +948,12 @@ impl FingerprintExtractor {
                 // but the connection is not blocked, allowing operators to build allow-lists
                 // before enabling enforcement.
                 FingerprintClass::Malicious if config.block_malicious => {
-                    warn!(
-                        "Blocking malicious fingerprint {} from {}",
-                        ja3_hash, client_ip
-                    );
+                    if security.is_blocked(&client_ip).is_none() {
+                        warn!(
+                            "Blocking malicious fingerprint {} from {}",
+                            ja3_hash, client_ip
+                        );
+                    }
                     security.block_ip(
                         client_ip,
                         BlockReason::SuspiciousFingerprint,
@@ -984,10 +986,14 @@ impl FingerprintExtractor {
                 // (configurable thresholds): the connections in the window
                 // running now
                 FingerprintClass::Suspicious if in_window > config.suspicious_rate_threshold => {
-                    warn!(
-                        "High rate from suspicious fingerprint {} (IP: {})",
-                        ja3_hash, client_ip
-                    );
+                    // Said once, as the block begins: the burst's other
+                    // connections, already in flight, find it blocked
+                    if security.is_blocked(&client_ip).is_none() {
+                        warn!(
+                            "High rate from suspicious fingerprint {} (IP: {})",
+                            ja3_hash, client_ip
+                        );
+                    }
                     security.block_ip(
                         client_ip,
                         BlockReason::SuspiciousFingerprint,

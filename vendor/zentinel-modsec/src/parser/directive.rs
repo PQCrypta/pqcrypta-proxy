@@ -40,6 +40,12 @@ pub enum Directive {
     SecRequestBodyLimit(usize),
     /// SecResponseBodyLimit directive.
     SecResponseBodyLimit(usize),
+    /// SecArgumentsLimit directive: the most arguments a request body's
+    /// processor extracts (ModSecurity v3).
+    SecArgumentsLimit(usize),
+    /// SecRequestBodyJsonDepthLimit directive: the deepest a JSON body may
+    /// nest (ModSecurity v3).
+    SecRequestBodyJsonDepthLimit(usize),
     /// Include directive - include another file.
     Include(PathBuf),
     /// Unknown directive (logged and skipped).

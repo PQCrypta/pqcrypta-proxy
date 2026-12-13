@@ -192,6 +192,12 @@ impl Parser {
             "secruleupdatetargetbyid" => self.parse_secruleupdatetargetbyid(lexer),
             "secrequestbodyaccess" => self.parse_boolean_directive(lexer, "SecRequestBodyAccess"),
             "secresponsebodyaccess" => self.parse_boolean_directive(lexer, "SecResponseBodyAccess"),
+            "secargumentslimit" => self
+                .parse_count_directive(lexer, "SecArgumentsLimit")
+                .map(Directive::SecArgumentsLimit),
+            "secrequestbodyjsondepthlimit" => self
+                .parse_count_directive(lexer, "SecRequestBodyJsonDepthLimit")
+                .map(Directive::SecRequestBodyJsonDepthLimit),
             "include" => self.parse_include(lexer),
             // Recognized engine-config/metadata directives that have no effect on
             // rule evaluation — skip quietly rather than warning.
@@ -427,6 +433,18 @@ impl Parser {
             "SecRequestBodyAccess" => Ok(Directive::SecRequestBodyAccess(value)),
             "SecResponseBodyAccess" => Ok(Directive::SecResponseBodyAccess(value)),
             _ => Ok(Directive::Unknown(name.to_string())),
+        }
+    }
+
+    /// A directive whose value is a count above zero (`SecArgumentsLimit 8192`).
+    fn parse_count_directive(&mut self, lexer: &mut Lexer, name: &str) -> Result<usize> {
+        let value = self.expect_argument(lexer, name)?;
+        match value.trim().parse::<usize>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(Error::parse(
+                format!("invalid {name} value: {value} (expected a count above zero)"),
+                self.location.to_string(),
+            )),
         }
     }
 

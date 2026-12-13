@@ -57,6 +57,7 @@ build until this reference says so too.
 | `enable_ipv6` | bool | `true` | Enable IPv6 dual-stack binding |
 | `worker_threads` | usize | `0` | Worker threads (0 = auto-detect based on CPU cores) |
 | `enable_quic_migration` | bool | `true` | Enable QUIC connection migration (RFC 9000 §9) |
+| `redirect_hosts` | array[string] | `[]` | Hosts a route's `redirect` may name by absolute `https://` URL; empty: relative paths only |
 | `enable_ack_frequency` | bool | `true` | Enable the QUIC ACK Frequency extension (draft-ietf-quic-ack-frequency) — fewer, batched ACKs on high-throughput connections |
 | `ack_eliciting_threshold` | u64 | `1` | Ack-eliciting QUIC packets accepted before an ACK-only packet is sent (1 = every other packet, RFC 9000). Below it, owed ACKs ride on outgoing packets when `ack_piggyback` is on; 0 acknowledges every packet immediately |
 | `ack_piggyback` | bool | `true` | Carry owed QUIC ACKs on any packet already being sent, so a response acknowledges the request it answers rather than the ACK waiting out `max_ack_delay` (25 ms) |
@@ -204,7 +205,10 @@ first unidirectional stream (stream 2) and ends it: fields of a 16-bit key, a
 `Path` (0x0001) among them. Nothing else on the connection is read before it
 has arrived, within `max_idle_timeout_secs`. A key the draft does not define
 is ignored, and a key sent twice ends the connection. The session's host is
-the TLS server name.
+the TLS server name. A connection that closes before sending one (a client
+only asking whether the ALPN is spoken) is no refusal and is logged at debug;
+one that sends none in time is refused 408, and one whose first
+unidirectional stream is not its indication, or that resets it, 400.
 
 The session is then admitted as a WebTransport session over HTTP/3 is, in the
 same order: `pqc.downgrade_action`, the rate limiters and the security layer,
@@ -948,7 +952,7 @@ HTTP connection pool settings for backend connections.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `idle_timeout_secs` | u64 | `90` | Idle connection timeout (seconds) |
+| `idle_timeout_secs` | u64 | `90` | Idle connection timeout (seconds); a backend that announces a shorter keep-alive (`Keep-Alive: timeout=N`, which each pooled request asks for) has its connections reused for N less one second at most |
 | `max_idle_per_host` | usize | `10` | Maximum idle connections per host |
 | `max_connections_per_host` | usize | `100` | Requests in flight to a backend that sets no `max_connections` of its own; a request holds its place until its response body has been sent on, on every transport |
 | `acquire_timeout_ms` | u64 | `5000` | Connection acquire timeout (5 seconds) |
@@ -1229,7 +1233,7 @@ Route configuration for request matching and forwarding.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `redirect` | string? | `null` | Where the route redirects (for SEO redirects): a path on this host, starting with `/`; an absolute URL is refused at load, so a route cannot become an open redirect |
+| `redirect` | string? | `null` | Where the route redirects: a path on this host, starting with `/`, or an `https://` URL on a host `server.redirect_hosts` names (a name server's root sent to the site's page about it); any other absolute URL is refused at load, so a route cannot become an open redirect. The request's path below the route's prefix and its query are joined under the target, never in place of its host |
 | `redirect_permanent` | bool | `false` | 308 Permanent Redirect when true, 307 Temporary Redirect otherwise, on every transport; both keep the request's method and body |
 
 ### Special Modes

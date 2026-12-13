@@ -69,6 +69,9 @@ pub struct RequestData {
     pub unique_id: String,
     /// Request body.
     pub body: Vec<u8>,
+    /// What the body's processor may extract (`SecArgumentsLimit`,
+    /// `SecRequestBodyJsonDepthLimit`), from the rule set.
+    pub limits: BodyLimits,
     /// Client IP address.
     pub client_ip: String,
     /// Client port.
@@ -79,6 +82,32 @@ pub struct RequestData {
     pub server_addr: String,
     /// Server port.
     pub server_port: u16,
+}
+
+/// What a request body's processor may extract, as ModSecurity v3's
+/// `SecArgumentsLimit` and `SecRequestBodyJsonDepthLimit` set it.
+///
+/// A body can be small on the wire and still expand into a great many
+/// arguments, each then run through every rule's operator: the argument
+/// limit bounds that work. A body past either limit is a body-processor
+/// error (`REQBODY_ERROR`, which CRS's 200002 denies on), not a body
+/// silently inspected in part. Without the directives, 4096 arguments and
+/// 64 levels, this engine's limits before they could be set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyLimits {
+    /// The most arguments one body's processor extracts.
+    pub arguments: usize,
+    /// The deepest a JSON body's values nest.
+    pub json_depth: usize,
+}
+
+impl Default for BodyLimits {
+    fn default() -> Self {
+        Self {
+            arguments: 4096,
+            json_depth: 64,
+        }
+    }
 }
 
 impl RequestData {
@@ -180,14 +209,33 @@ impl RequestData {
     /// v3's processor): form fields into `args_post`, file parts into `files`
     /// (name to file name) and `files_sizes`, every part header line into
     /// `multipart_part_headers` under its part's name, and the strict checks'
-    /// findings into `multipart` and, for an error, `body_error`. Returns
-    /// false when parsing stopped on an error.
+    /// findings into `multipart` and, for an error, `body_error`; form
+    /// fields past `limits.arguments` are an error, as a JSON body's are.
+    /// Returns false when parsing stopped on an error.
     pub fn parse_multipart_body(&mut self, content_type: &str) -> bool {
         let mp = super::multipart::parse(content_type, &self.body);
+        // The parser's own error is the first, ahead of the limit's
+        if let Some(e) = mp.error {
+            self.body_error.get_or_insert(e);
+        }
         for (name, line) in mp.part_headers {
             self.multipart_part_headers.add(name, line);
         }
+        let mut fields = 0usize;
         for part in mp.parts {
+            if part.filename.is_none() {
+                if fields == self.limits.arguments {
+                    let limit = self.limits.arguments;
+                    self.body_error.get_or_insert_with(|| {
+                        format!(
+                            "Multipart: request body exceeded {limit} arguments; only part of \
+                             it was inspected"
+                        )
+                    });
+                    break;
+                }
+                fields += 1;
+            }
             match part.filename {
                 Some(filename) => {
                     self.files_combined_size += part.value.len();
@@ -201,9 +249,6 @@ impl RequestData {
             }
         }
         self.body_processor = "MULTIPART".to_string();
-        if let Some(e) = mp.error {
-            self.body_error.get_or_insert(e);
-        }
         let parsed = !mp.flags.fatal;
         self.multipart = Some(mp.flags);
         parsed
@@ -220,10 +265,19 @@ impl RequestData {
         self.force_body_variable || matches!(self.body_processor.as_str(), "URLENCODED" | "JSON")
     }
 
-    /// Parse form body into args_post.
-    pub fn parse_form_body(&mut self) {
+    /// Parse form body into args_post: at most `limits.arguments` of them.
+    /// Returns false when the limit cut it short.
+    pub fn parse_form_body(&mut self) -> bool {
         let body_str = self.body_str();
+        let mut count = 0usize;
         for pair in body_str.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            if count == self.limits.arguments {
+                return false;
+            }
+            count += 1;
             if let Some(pos) = pair.find('=') {
                 let key = &pair[..pos];
                 let value = &pair[pos + 1..];
@@ -239,6 +293,19 @@ impl RequestData {
                 // The query-string parser has always handled this shape.
                 self.args_post.add(form_decode(pair), String::new());
             }
+        }
+        true
+    }
+
+    /// The URLENCODED processor: the form body, a body past
+    /// `limits.arguments` a processor error, as a JSON body's is.
+    pub fn process_form_body(&mut self) {
+        self.body_processor = "URLENCODED".to_string();
+        if !self.parse_form_body() {
+            let limit = self.limits.arguments;
+            self.body_error.get_or_insert_with(|| {
+                format!("Request body exceeded {limit} arguments; only part of it was inspected")
+            });
         }
     }
 
@@ -283,12 +350,21 @@ impl RequestData {
 
         let mut count = 0usize;
         let mut path = String::from("json");
-        let truncated = flatten_json(&value, &mut path, &mut self.args_post, &mut count, 0);
+        let limits = self.limits;
+        let truncated = flatten_json(
+            &value,
+            &mut path,
+            &mut self.args_post,
+            &mut count,
+            0,
+            limits,
+        );
 
         if truncated {
             let msg = format!(
-                "JSON body exceeded processing limits ({MAX_JSON_ARGS} arguments or \
-                 {MAX_JSON_DEPTH} levels of nesting); only part of the body was inspected"
+                "JSON body exceeded processing limits ({} arguments or {} levels of \
+                 nesting); only part of the body was inspected",
+                limits.arguments, limits.json_depth
             );
             self.body_error = Some(msg.clone());
             return Err(msg);
@@ -586,34 +662,22 @@ fn push_xml_arg(
     false
 }
 
-/// Most arguments extracted from a single JSON body.
-///
-/// A hostile body can be small on the wire and still expand into an enormous
-/// number of arguments — `[[[...]]]` or a long array of scalars — each of
-/// which would then be run through every rule's operator. The cap bounds that
-/// work; exceeding it is reported as a body-processor error rather than
-/// silently truncating, since a partially inspected body is not a safe body.
-const MAX_JSON_ARGS: usize = 4096;
-
-/// Deepest JSON nesting the flattener will descend.
-///
-/// `serde_json` already refuses to *parse* beyond its own recursion limit;
-/// this bounds the separate recursion done here.
-const MAX_JSON_DEPTH: usize = 64;
-
 /// Flatten a JSON value into `args`, naming each scalar by its path.
 ///
 /// `path` is the prefix built so far and is restored before returning, so one
 /// buffer is reused for the whole document. Returns `true` if a limit was hit
-/// and the result is therefore incomplete.
+/// and the result is therefore incomplete: more than `limits.arguments`
+/// scalars, or nesting past `limits.json_depth` (`serde_json` refuses to
+/// parse past its own recursion limit; this bounds the recursion done here).
 fn flatten_json(
     value: &JsonNode,
     path: &mut String,
     args: &mut HashMapCollection,
     count: &mut usize,
     depth: usize,
+    limits: BodyLimits,
 ) -> bool {
-    if depth > MAX_JSON_DEPTH {
+    if depth > limits.json_depth {
         return true;
     }
 
@@ -626,7 +690,7 @@ fn flatten_json(
                 let restore = path.len();
                 path.push('.');
                 path.push_str(key);
-                let truncated = flatten_json(child, path, args, count, depth + 1);
+                let truncated = flatten_json(child, path, args, count, depth + 1, limits);
                 path.truncate(restore);
                 if truncated {
                     return true;
@@ -639,7 +703,7 @@ fn flatten_json(
                 let restore = path.len();
                 path.push('.');
                 path.push_str(&index.to_string());
-                let truncated = flatten_json(child, path, args, count, depth + 1);
+                let truncated = flatten_json(child, path, args, count, depth + 1, limits);
                 path.truncate(restore);
                 if truncated {
                     return true;
@@ -650,10 +714,10 @@ fn flatten_json(
         // Scalars are the leaves that become arguments. `null` contributes an
         // empty value rather than being skipped, so a rule testing for the
         // presence of a key still sees it.
-        JsonNode::String(s) => push_json_arg(path, s.clone(), args, count),
-        JsonNode::Number(n) => push_json_arg(path, n.clone(), args, count),
-        JsonNode::Bool(b) => push_json_arg(path, b.to_string(), args, count),
-        JsonNode::Null => push_json_arg(path, String::new(), args, count),
+        JsonNode::String(s) => push_json_arg(path, s.clone(), args, count, limits.arguments),
+        JsonNode::Number(n) => push_json_arg(path, n.clone(), args, count, limits.arguments),
+        JsonNode::Bool(b) => push_json_arg(path, b.to_string(), args, count, limits.arguments),
+        JsonNode::Null => push_json_arg(path, String::new(), args, count, limits.arguments),
     }
 }
 
@@ -663,8 +727,9 @@ fn push_json_arg(
     value: String,
     args: &mut HashMapCollection,
     count: &mut usize,
+    limit: usize,
 ) -> bool {
-    if *count >= MAX_JSON_ARGS {
+    if *count >= limit {
         return true;
     }
     *count += 1;

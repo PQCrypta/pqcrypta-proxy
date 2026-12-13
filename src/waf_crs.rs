@@ -56,7 +56,7 @@ pub struct CrsHead<'a> {
 const SCANNER_RULES: &str = "913000-913999";
 
 /// What CRS made of a request.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrsOutcome {
     /// CRS denies it: its inbound anomaly score reached the threshold
     /// (949110, or 949111 blocking early), or a rule denied outright (an
@@ -72,12 +72,35 @@ pub struct CrsOutcome {
     /// What an exclusion names. At most [`MAX_VARIABLES`], each printable
     /// and at most [`MAX_VARIABLE_LEN`] bytes: a name can be the client's.
     pub variables: Vec<String>,
+    /// Why the body could not be read (`REQBODY_ERROR_MSG`: "Multipart:
+    /// Final boundary missing.", a JSON body past `SecArgumentsLimit`), when
+    /// it could not. The engine's own words, never the body's; printable,
+    /// at most [`MAX_BODY_ERROR_LEN`] bytes.
+    pub body_error: Option<String>,
+    /// Recorded in the audit log: false where a rule turned auditing off
+    /// for the request (`ctl:auditEngine=Off`, CRS's 905100 and 905110).
+    pub audit: bool,
+}
+
+impl Default for CrsOutcome {
+    fn default() -> Self {
+        Self {
+            denied: false,
+            score: 0,
+            rules: Vec::new(),
+            variables: Vec::new(),
+            body_error: None,
+            audit: true,
+        }
+    }
 }
 
 /// Variable names a verdict carries.
 const MAX_VARIABLES: usize = 3;
 /// Longest variable name a verdict carries, in bytes.
 const MAX_VARIABLE_LEN: usize = 80;
+/// Longest body-processor error a verdict carries, in bytes.
+const MAX_BODY_ERROR_LEN: usize = 160;
 
 /// A variable name fit for a log line: printable ASCII, the rest `?`, cut to
 /// [`MAX_VARIABLE_LEN`].
@@ -85,6 +108,22 @@ fn loggable(name: &str) -> String {
     name.chars()
         .map(|c| if c.is_ascii_graphic() { c } else { '?' })
         .take(MAX_VARIABLE_LEN)
+        .collect()
+}
+
+/// An engine message fit for a log line: printable ASCII and spaces, the
+/// rest `?`, cut to [`MAX_BODY_ERROR_LEN`].
+fn loggable_message(message: &str) -> String {
+    message
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .take(MAX_BODY_ERROR_LEN)
         .collect()
 }
 
@@ -158,17 +197,27 @@ impl CrsLayer {
         CrsTransaction { tx: Box::new(tx) }
     }
 
-    /// Finish a transaction: its body, if any, through phase 2. A request
-    /// denied in phase 1 is left as it is.
+    /// Finish a transaction: its body through phase 2. A request denied in
+    /// phase 1 is left as it is.
+    ///
+    /// With no body (none was sent, or none was read: the client went first,
+    /// or the request was answered without it) phase 2 runs on the head and
+    /// URI, and no body processor runs. Running the one the Content-Type
+    /// names on nothing made every upload a client gave up on a body that
+    /// would not parse, "no boundaries found": CRS's 200002 then reported a
+    /// block against a visitor whose upload had only timed out.
     pub fn body(&self, t: &mut CrsTransaction, body: Option<&[u8]>) {
         if t.tx.has_intervention() {
             return;
         }
         let mut errors = Vec::new();
-        if let Some(body) = body.filter(|b| !b.is_empty()) {
-            note(&mut errors, t.tx.append_request_body(body));
+        match body.filter(|b| !b.is_empty()) {
+            Some(body) => {
+                note(&mut errors, t.tx.append_request_body(body));
+                note(&mut errors, t.tx.process_request_body());
+            }
+            None => note(&mut errors, t.tx.process_request_body_unread()),
         }
-        note(&mut errors, t.tx.process_request_body());
         report_errors(&errors);
     }
 }
@@ -222,6 +271,8 @@ impl CrsTransaction {
             score,
             rules,
             variables,
+            body_error: self.tx.request_body_error().map(loggable_message),
+            audit: self.tx.audit_engine() != Some(zentinel_modsec::AuditEngineMode::Off),
         }
     }
 

@@ -134,13 +134,33 @@ fn is_peer_violation<E: std::fmt::Display>(err: &E) -> bool {
         "QPACK_ENCODER_STREAM_ERROR",
         "QPACK_DECODER_STREAM_ERROR",
     ];
+    // The QUIC transport errors only the peer can cause, as noq describes
+    // them: transport parameters that do not parse, more connection IDs than
+    // this side allows, more data or streams than it granted, a frame that
+    // does not parse or does not fit its stream, a bad Retry token, CRYPTO
+    // data past its buffer, and PROTOCOL_VIOLATION. Detected here they are
+    // the peer's doing; logged as connection errors, a fuzzer's run read as
+    // dozens of server errors in a minute (2026-12-12).
+    const PEER_TRANSPORT_ERRORS: [&str; 10] = [
+        "received transport parameters that were badly formatted",
+        "the number of connection IDs provided by the peer exceeds",
+        "received more data than permitted in advertised data limits",
+        "exceeded advertised the stream limit",
+        "received a frame for a stream that was not in a state",
+        "containing a different final size",
+        "received a frame that was badly formatted",
+        "received an invalid Retry Token",
+        "received more data in CRYPTO frames than can be buffered",
+        "error with protocol compliance",
+    ];
     let msg = err.to_string();
     // Raised here ("Local error"): the same code from the peer ("Remote
     // error", "closed by peer") is the peer saying this side broke HTTP/3.
     (msg.contains("Local error") && PEER_CODES.iter().any(|code| msg.contains(code)))
         || msg.contains("Remote reset")
-        // quinn's description of PROTOCOL_VIOLATION, detected here
-        || (msg.contains("error with protocol compliance") && !msg.contains("closed by peer"))
+        // A transport error detected here; "closed by peer" is the peer
+        // reporting one of ours
+        || (PEER_TRANSPORT_ERRORS.iter().any(|e| msg.contains(e)) && !msg.contains("closed by peer"))
 }
 
 /// Resolves once `activity` has had nothing in flight for `idle` (as
@@ -1777,6 +1797,7 @@ impl QuicListener {
             let handshake_clone = handshake.clone();
             let fingerprint_clone = fingerprint.clone();
             let conn_headers_clone = conn_headers.clone();
+            let quic_clone = quic_connection.clone();
 
             let flight = activity.begin();
             tokio::spawn(
@@ -1797,6 +1818,7 @@ impl QuicListener {
                         handshake_clone,
                         fingerprint_clone,
                         conn_headers_clone,
+                        quic_clone,
                     )
                     .await
                     {
@@ -3759,6 +3781,10 @@ mod close_classification_tests {
             "Local error: Application { code: H3_SETTINGS_ERROR, reason: \"x\" }",
             "Remote reset: 0x0",
             "detected an error with protocol compliance that was not covered by more specific error codes",
+            // A fuzzer's run against a node, 2026-12-12, logged as errors
+            "received transport parameters that were badly formatted, included an invalid value, was absent even though it is mandatory, was present though it is forbidden, or is otherwise in error: malformed",
+            "the number of connection IDs provided by the peer exceeds the advertised active_connection_id_limit",
+            "Remote error: Error undefined by h3: the number of connection IDs provided by the peer exceeds the advertised active_connection_id_limit",
         ] {
             assert!(is_peer_violation(&raised_here), "{raised_here}");
         }
@@ -3766,6 +3792,7 @@ mod close_classification_tests {
             "Remote error: H3_FRAME_ERROR",
             "closed by peer: H3_SETTINGS_ERROR (code 265)",
             "closed by peer: detected an error with protocol compliance (code 10)",
+            "closed by peer: received a frame that was badly formatted (code 7)",
             "Local error: Application { code: H3_INTERNAL_ERROR, reason: \"x\" }",
         ] {
             assert!(!is_peer_violation(&not_the_peers), "{not_the_peers}");

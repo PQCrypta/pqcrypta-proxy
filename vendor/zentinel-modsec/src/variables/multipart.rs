@@ -7,10 +7,13 @@
 //! recommended rule 200003). The body is bytes: a file part is never decoded
 //! as text to be split.
 //!
-//! Two departures: an empty boundary (`boundary=`) is an error here; and the
+//! Three departures: an empty boundary (`boundary=`) is an error here; the
 //! file limit (`MULTIPART_FILE_LIMIT_EXCEEDED`) is never reached, because v3
 //! checks it only when it writes uploads to disk, which this engine never
-//! does.
+//! does; and the boundary is read from the Content-Type as RFC 9110 reads a
+//! parameter, refused where another reading of it would differ, rather than
+//! by v3's heuristics, which refused Content-Types the RFCs allow (see
+//! [`boundary`]).
 
 /// What the strict checks found, each backing a `MULTIPART_*` variable.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -128,16 +131,6 @@ pub fn parse(content_type: &str, body: &[u8]) -> Multipart {
     mp
 }
 
-/// `count_boundary_params`: occurrences of `boundary` (any case) with an `=`
-/// somewhere after them.
-fn boundary_params(s: &str) -> usize {
-    let lower = s.to_ascii_lowercase();
-    lower
-        .match_indices("boundary")
-        .filter(|(i, _)| lower[i + 8..].contains('='))
-        .count()
-}
-
 /// RFC 2046's boundary characters, as v3 checks them: a space, not last.
 fn boundary_characters_valid(b: &str) -> bool {
     let bytes = b.as_bytes();
@@ -149,7 +142,142 @@ fn boundary_characters_valid(b: &str) -> bool {
         })
 }
 
-/// The boundary, from the Content-Type, with v3's checks and flags.
+/// RFC 9110's `tchar`: what a parameter name, or a value left unquoted, is
+/// made of.
+fn is_tchar(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c)
+}
+
+/// One parameter of the Content-Type, as RFC 9110 section 5.6.6 reads it.
+struct Parameter {
+    name: String,
+    value: String,
+    quoted: bool,
+    /// Whitespace around its `=`, which RFC 9110 does not allow
+    spaced: bool,
+}
+
+/// The Content-Type's parameters after its media type: `;`-separated
+/// `name=value` pairs, a value a token or a quoted string (its `\` escapes
+/// undone). A missing `;` before the first is tolerated and flagged
+/// (`MULTIPART_MISSING_SEMICOLON`), as in v3; anything else that is not the
+/// grammar is an error.
+fn parameters(s: &str, flags: &mut MultipartFlags) -> Result<Vec<Parameter>, String> {
+    const MALFORMED: &str = "Multipart: Invalid boundary in C-T (malformed).";
+    let b = s.as_bytes();
+    let ws = |p: &mut usize| {
+        let from = *p;
+        while *p < b.len() && (b[*p] == b' ' || b[*p] == b'\t') {
+            *p += 1;
+        }
+        *p > from
+    };
+    let mut out = Vec::new();
+    let mut p = 0;
+    loop {
+        ws(&mut p);
+        if p == b.len() {
+            return Ok(out);
+        }
+        if b[p] == b';' {
+            p += 1;
+            ws(&mut p);
+            // An empty parameter (`;;`, a trailing `;`) is allowed
+            if p == b.len() || b[p] == b';' {
+                continue;
+            }
+        } else if out.is_empty() {
+            flags.missing_semicolon = true;
+        } else {
+            return Err(MALFORMED.into());
+        }
+        let name_start = p;
+        while p < b.len() && is_tchar(b[p]) {
+            p += 1;
+        }
+        if p == name_start {
+            return Err(MALFORMED.into());
+        }
+        let name = s[name_start..p].to_ascii_lowercase();
+        let mut spaced = ws(&mut p);
+        if p == b.len() || b[p] != b'=' {
+            return Err(if name == "boundary" {
+                "Multipart: Invalid boundary in C-T (parameter name).".into()
+            } else {
+                MALFORMED.into()
+            });
+        }
+        p += 1;
+        spaced |= ws(&mut p);
+        let (value, quoted) = if b.get(p) == Some(&b'"') {
+            p += 1;
+            let mut v = Vec::new();
+            loop {
+                match b.get(p) {
+                    None => return Err("Multipart: Invalid boundary in C-T (quote).".into()),
+                    Some(b'"') => {
+                        p += 1;
+                        break;
+                    }
+                    Some(b'\\') if p + 1 < b.len() => {
+                        v.push(b[p + 1]);
+                        p += 2;
+                    }
+                    Some(&c) => {
+                        v.push(c);
+                        p += 1;
+                    }
+                }
+            }
+            (crate::bytes::text(&v), true)
+        } else {
+            let from = p;
+            while p < b.len() && b[p] != b';' && b[p] != b' ' && b[p] != b'\t' {
+                p += 1;
+            }
+            (s[from..p].to_string(), false)
+        };
+        out.push(Parameter {
+            name,
+            value,
+            quoted,
+            spaced,
+        });
+    }
+}
+
+/// The boundary PHP reads from the same Content-Type (`main/rfc1867.c`):
+/// from the first `boundary` (matched with case, then without), past the
+/// next `=`, to a closing quote, or unquoted to the first `,` or `;`, no
+/// whitespace trimmed. None where PHP finds none.
+fn first_occurrence_boundary(ct: &str) -> Option<&str> {
+    let at = ct
+        .find("boundary")
+        .or_else(|| ct.to_ascii_lowercase().find("boundary"))?;
+    let value = &ct[at + ct[at..].find('=')? + 1..];
+    match value.strip_prefix('"') {
+        Some(quoted) => quoted.find('"').map(|end| &quoted[..end]),
+        None => Some(&value[..value.find([',', ';']).unwrap_or(value.len())]),
+    }
+}
+
+/// The boundary, from the Content-Type.
+///
+/// Read as RFC 9110 and RFC 2046 define it: the one `boundary` parameter
+/// (its name in any case), wherever it stands among the others
+/// (`multipart/form-data; charset=UTF-8; boundary=...`, as Java's and
+/// .NET's clients send it), quoted or a token. v3 refused a parameter before
+/// it, a parameter after it once the boundary itself held the letters
+/// `boundary` (WebKit's `----WebKitFormBoundary...` does), and the name in
+/// capitals; all three are what the RFCs allow.
+///
+/// What v3's refusals guard against is a body two parsers split differently.
+/// That is checked as such: the boundary is accepted only where the reading
+/// PHP makes ([`first_occurrence_boundary`]) agrees with it. A Content-Type
+/// read two ways (`xboundary=a; boundary=b`, `boundary=a,b`, whitespace
+/// after the `=`) is an error, as is a second `boundary` parameter. v3's
+/// flags stay as they were: a quoted boundary, whitespace around its `=`, a
+/// missing `;`.
 fn boundary(ct: &str, flags: &mut MultipartFlags) -> Result<String, String> {
     const MIME: &str = "multipart/form-data";
     if ct.len() > 1024 {
@@ -158,66 +286,25 @@ fn boundary(ct: &str, flags: &mut MultipartFlags) -> Result<String, String> {
     if ct.len() < MIME.len() || !ct[..MIME.len()].eq_ignore_ascii_case(MIME) {
         return Err("Multipart: Invalid MIME type.".into());
     }
-    if boundary_params(ct) > 1 {
+    let params = parameters(&ct[MIME.len()..], flags)?;
+    let mut named = params.iter().filter(|p| p.name == "boundary");
+    let Some(param) = named.next() else {
+        return Err("Multipart: Boundary not found in C-T.".into());
+    };
+    if named.next().is_some() {
         return Err("Multipart: Multiple boundary parameters in C-T.".into());
     }
-    let Some(at) = ct.find("boundary") else {
-        return Err(if boundary_params(ct) > 0 {
-            "Multipart: Invalid boundary in C-T (case sensitivity).".into()
-        } else {
-            "Multipart: Boundary not found in C-T.".into()
-        });
-    };
-    if at < MIME.len() {
-        return Err("Multipart: Invalid boundary in C-T (malformed).".into());
-    }
-    // Only whitespace and one `;` between the media type and the parameter
-    let mut semicolon = false;
-    for c in ct[MIME.len()..at].bytes() {
-        match c {
-            b';' if !semicolon => semicolon = true,
-            c if c.is_ascii_whitespace() => {}
-            _ => return Err("Multipart: Invalid boundary in C-T (malformed).".into()),
-        }
-    }
-    if !semicolon {
-        flags.missing_semicolon = true;
-    }
-    let after = at + "boundary".len();
-    let Some(eq) = ct[after..].find('=') else {
-        return Err("Multipart: Invalid boundary in C-T (malformed).".into());
-    };
-    for c in ct[after..after + eq].bytes() {
-        if c.is_ascii_whitespace() {
-            flags.boundary_whitespace = true;
-        } else {
-            return Err("Multipart: Invalid boundary in C-T (parameter name).".into());
-        }
-    }
-    let value = &ct[after + eq + 1..];
-    if value.starts_with(|c: char| c.is_ascii_whitespace()) {
-        flags.boundary_whitespace = true;
-    }
-    let mut b = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-        flags.boundary_quoted = true;
-        &value[1..value.len() - 1]
-    } else if value.starts_with('"') || value.ends_with('"') {
-        return Err("Multipart: Invalid boundary in C-T (quote).".into());
-    } else {
-        value
-    };
+    flags.boundary_quoted |= param.quoted;
+    flags.boundary_whitespace |= param.spaced;
+    let b = param.value.as_str();
     if b.is_empty() {
         return Err("Multipart: Invalid boundary in C-T (empty).".into());
     }
-    if boundary_params(b) != 0 {
-        return Err("Multipart: Invalid boundary in C-T (content).".into());
-    }
     if !boundary_characters_valid(b) {
-        // A parameter after the boundary (`boundary=x; charset=utf-8`)
-        b = b.split(';').next().unwrap_or_default();
-        if !boundary_characters_valid(b) {
-            return Err("Multipart: Invalid boundary in C-T (characters).".into());
-        }
+        return Err("Multipart: Invalid boundary in C-T (characters).".into());
+    }
+    if first_occurrence_boundary(ct) != Some(b) {
+        return Err("Multipart: Invalid boundary in C-T (read two ways).".into());
     }
     Ok(b.to_string())
 }
@@ -784,8 +871,8 @@ mod tests {
         assert!(f.boundary_quoted);
         let mut f = MultipartFlags::default();
         assert_eq!(
-            boundary("multipart/form-data; boundary = b1", &mut f).unwrap(),
-            " b1"
+            boundary("multipart/form-data; boundary =b1", &mut f).unwrap(),
+            "b1"
         );
         assert!(f.boundary_whitespace);
         let mut f = MultipartFlags::default();
@@ -804,16 +891,53 @@ mod tests {
             "multipart/form-data",
             "multipart/form-data; boundary=",
             "multipart/form-data; boundary=a; boundary=b",
-            "multipart/form-data; BOUNDARY=a",
+            "multipart/form-data; Boundary=a; boundary=b",
             "multipart/form-data; boundary=\"a",
             "multipart/form-data; boundary=a<b",
-            "multipart/form-data; x=y; boundary=a",
+            // Read two ways: PHP takes the first `boundary` it finds, up to
+            // a `,`, with the whitespace after the `=`
+            "multipart/form-data; xboundary=a; boundary=b",
+            "multipart/form-data; boundary=a,b",
+            "multipart/form-data; boundary= b1",
+            "multipart/form-data; boundary=a b",
         ] {
             assert!(
                 boundary(bad, &mut MultipartFlags::default()).is_err(),
                 "{bad}"
             );
         }
+    }
+
+    /// Content-Types the RFCs allow, which v3 refused: a parameter before
+    /// the boundary, one after a boundary that holds the letters
+    /// `boundary`, the parameter's name in capitals
+    #[test]
+    fn the_boundary_among_other_parameters() {
+        for (ct, want) in [
+            ("multipart/form-data; charset=UTF-8; boundary=b1", "b1"),
+            ("multipart/form-data; x=y; boundary=a", "a"),
+            (
+                "multipart/form-data; boundary=----WebKitFormBoundaryq8XyZ3pL; charset=utf-8",
+                "----WebKitFormBoundaryq8XyZ3pL",
+            ),
+            (
+                "multipart/form-data; boundary=----geckoformboundary9f2c; charset=utf-8",
+                "----geckoformboundary9f2c",
+            ),
+            ("multipart/form-data; BOUNDARY=a", "a"),
+            ("Multipart/Form-Data;boundary=\"a:b\"", "a:b"),
+            ("multipart/form-data; boundary=a;", "a"),
+        ] {
+            let mut f = MultipartFlags::default();
+            assert_eq!(boundary(ct, &mut f).as_deref(), Ok(want), "{ct}");
+            assert!(!f.missing_semicolon && !f.boundary_whitespace, "{ct}");
+        }
+        // And a body under it parses whole
+        let body = ordinary();
+        let mp = parse("multipart/form-data; charset=UTF-8; boundary=XyZ", &body);
+        assert_eq!(mp.error, None);
+        assert!(!mp.flags.strict_error());
+        assert_eq!(mp.parts.len(), 2);
     }
 
     #[test]

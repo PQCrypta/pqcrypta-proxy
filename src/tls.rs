@@ -3220,6 +3220,25 @@ pub fn is_post_quantum_group(group: rustls::NamedGroup) -> bool {
     format!("{group:?}").to_ascii_uppercase().contains("MLKEM")
 }
 
+/// True for a post-quantum group named as [`group_name`] names it.
+///
+/// ML-KEM, in a hybrid or alone (ML-KEM-1024 is CNSA 2.0's), or one of the
+/// providers' key-encapsulation groups (FrodoKEM, HQC). What a handshake
+/// negotiated is reported by name; this reads it.
+pub fn is_post_quantum_group_name(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let named = rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
+        .iter()
+        .map(|g| g.name())
+        .any(|g| is_post_quantum_group(g) && group_name(g).eq_ignore_ascii_case(name));
+    #[cfg(feature = "pqc")]
+    let named = named || crate::provider_kx::is_kem_named(name);
+    named
+}
+
 /// True for a hybrid: ML-KEM combined with an elliptic-curve exchange, so a
 /// break of either alone is not enough. curveSM2MLKEM768 is one: matching
 /// X25519 and SECP alone read it as pure ML-KEM, which is offered only when

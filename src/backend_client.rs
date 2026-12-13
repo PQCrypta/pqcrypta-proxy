@@ -32,10 +32,16 @@
 //! just as a request is written (Apache's `KeepAliveTimeout` is 5 s; idle
 //! connections live here up to `idle_timeout_secs`). The request went out and
 //! the connection closed before any answer: "connection closed before message
-//! completed", a 502 to the client. A request that may be repeated (RFC 9110
-//! §9.2.2: GET, HEAD, OPTIONS, TRACE, PUT, DELETE) and whose body can be
-//! replayed ([`Replay`]) is sent again on another connection; anything else
-//! fails as before, since its first copy may have been acted on.
+//! completed", a 502 to the client. So the race is not run: a backend that
+//! says how long it keeps an idle connection (`Keep-Alive: timeout=5`, which
+//! Apache answers a request naming the keep-alive option with, and each
+//! pooled request names it) has its connection reused only within that, less
+//! [`KEEP_ALIVE_MARGIN`] ([`backend_keep_alive`]). Where it still
+//! happens (a backend that announces nothing), a request that may be repeated
+//! (RFC 9110 §9.2.2: GET, HEAD, OPTIONS, TRACE, PUT, DELETE) and whose body
+//! can be replayed ([`Replay`]) is sent again on another connection; anything
+//! else fails, since its first copy may have been acted on: pqpdf.com's
+//! status polls are POSTs, and two a day failed so (2026-12-12).
 //!
 //! It also gives backend TLS a real implementation: a backend with
 //! `tls = true` connects through [`create_backend_tls_connector`], so its CA,
@@ -348,7 +354,33 @@ impl TlsSource {
 
 struct Idle<B> {
     tx: http1::SendRequest<B>,
-    since: Instant,
+    /// When it stops being reused: the pool's idle timeout, or sooner, where
+    /// the backend said it closes idle connections sooner
+    until: Instant,
+}
+
+/// What is kept back from a backend's announced keep-alive timeout: a
+/// connection is not reused in its last second, when the backend may close it
+/// as the request is written.
+const KEEP_ALIVE_MARGIN: Duration = Duration::from_secs(1);
+
+/// How long the backend keeps an idle connection, as its response says
+/// (`Keep-Alive: timeout=N`, RFC 2068 section 19.7.1.1, which Apache and
+/// others send with HTTP/1.1); None when it does not say.
+pub fn backend_keep_alive(headers: &http::HeaderMap) -> Option<Duration> {
+    headers
+        .get_all("keep-alive")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .find_map(|param| {
+            let (name, value) = param.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("timeout")
+                .then(|| value.trim().trim_matches('"').parse::<u64>().ok())
+                .flatten()
+        })
+        .map(Duration::from_secs)
 }
 
 /// An attempt that failed, with the request when it was never written.
@@ -420,6 +452,9 @@ impl RetryPolicy {
 pub struct Lease<B> {
     tx: Option<http1::SendRequest<B>>,
     origin: Arc<Origin<B>>,
+    /// How long the backend said it keeps the connection idle
+    /// ([`backend_keep_alive`])
+    keep_alive: Option<Duration>,
     /// The request's place under its backend's limit (`backend_limits`),
     /// given back with the connection
     _place: crate::backend_limits::Place,
@@ -438,7 +473,7 @@ impl<B> Lease<B> {
     /// The exchange is complete: the connection can carry another request.
     pub fn release(mut self) {
         if let Some(tx) = self.tx.take() {
-            self.origin.put(tx);
+            self.origin.put(tx, self.keep_alive);
         }
     }
 }
@@ -552,22 +587,34 @@ impl<B> Origin<B> {
         }
     }
 
-    /// Return a connection, pruning any that have sat idle too long.
-    fn put(&self, tx: http1::SendRequest<B>) {
+    /// Return a connection, pruning any that have sat idle too long. One the
+    /// backend keeps for no longer than [`KEEP_ALIVE_MARGIN`] is not kept.
+    fn put(&self, tx: http1::SendRequest<B>, keep_alive: Option<Duration>) {
         if !self.pooling || tx.is_closed() {
+            return;
+        }
+        let reuse_for = match keep_alive {
+            Some(backend) => self
+                .idle_timeout
+                .min(backend.saturating_sub(KEEP_ALIVE_MARGIN)),
+            None => self.idle_timeout,
+        };
+        if reuse_for.is_zero() {
             return;
         }
         let now = Instant::now();
         let mut idle = self.idle.lock();
         let before = idle.len();
-        while idle
-            .front()
-            .is_some_and(|c| now.duration_since(c.since) > self.idle_timeout)
-        {
+        // Oldest first, though with different keep-alives the front need not
+        // end first: what is left past its time is skipped at take
+        while idle.front().is_some_and(|c| now >= c.until) {
             idle.pop_front();
         }
         if idle.len() < self.max_idle {
-            idle.push_back(Idle { tx, since: now });
+            idle.push_back(Idle {
+                tx,
+                until: now + reuse_for,
+            });
         }
         Self::count(&self.name, before, idle.len());
     }
@@ -579,7 +626,7 @@ impl<B> Origin<B> {
         let before = idle.len();
         let mut usable = None;
         while let Some(c) = idle.pop_back() {
-            if !c.tx.is_closed() && now.duration_since(c.since) <= self.idle_timeout {
+            if !c.tx.is_closed() && now < c.until {
                 usable = Some(c.tx);
                 break;
             }
@@ -832,6 +879,17 @@ where
             Wire::Http2 => return self.exchange_h2(origin, req, place).await,
             Wire::Http3 => return self.exchange_h3(origin, req, place).await,
         }
+        // Asked how long the backend keeps the connection: a server answers
+        // `Keep-Alive: timeout=N` only to a request that names the keep-alive
+        // option (Apache's ap_set_keepalive), and HTTP/1.1 sends none by
+        // default. A request already naming its connection options (an
+        // upgrade, a close) keeps them.
+        if origin.pooling && !req.headers().contains_key(http::header::CONNECTION) {
+            req.headers_mut().insert(
+                http::header::CONNECTION,
+                http::HeaderValue::from_static("keep-alive"),
+            );
+        }
 
         // Reused connections first. A request hyper could not put on one comes
         // back unsent and goes to the next.
@@ -843,14 +901,16 @@ where
             let again = replayable(&req);
             match tx.try_send_request(req).await {
                 Ok(resp) => {
+                    let keep_alive = backend_keep_alive(resp.headers());
                     return Ok((
                         resp.map(BackendBody::Hyper),
                         Lease {
                             tx: Some(tx),
                             origin,
+                            keep_alive,
                             _place: place,
                         },
-                    ))
+                    ));
                 }
                 Err(mut e) => match e.take_message() {
                     Some(unsent) => {
@@ -899,14 +959,18 @@ where
             }
         };
         match tx.try_send_request(req).await {
-            Ok(resp) => Ok((
-                resp.map(BackendBody::Hyper),
-                Lease {
-                    tx: Some(tx),
-                    origin,
-                    _place: place,
-                },
-            )),
+            Ok(resp) => {
+                let keep_alive = backend_keep_alive(resp.headers());
+                Ok((
+                    resp.map(BackendBody::Hyper),
+                    Lease {
+                        tx: Some(tx),
+                        origin,
+                        keep_alive,
+                        _place: place,
+                    },
+                ))
+            }
             Err(mut e) => {
                 let unsent = e.take_message().map(Box::new);
                 Err(Failed {
@@ -1075,6 +1139,7 @@ where
                 Lease {
                     tx: None,
                     origin,
+                    keep_alive: None,
                     _place: place,
                 },
             )),
@@ -1236,6 +1301,7 @@ where
                 Lease {
                     tx: None,
                     origin,
+                    keep_alive: None,
                     _place: place,
                 },
             )),
@@ -1851,6 +1917,47 @@ mod tests {
         assert_eq!(&body[..], b"ok");
         lease.release();
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    /// A connection is reused only within the keep-alive its backend
+    /// announced, less a second: Apache's 5 s is reused, a 1 s one is not
+    /// kept at all, so a POST never meets a connection about to close.
+    #[tokio::test]
+    async fn a_connection_is_reused_only_within_its_announced_keep_alive() {
+        for (response, connections) in [
+            (
+                &b"HTTP/1.1 200 OK\r\nkeep-alive: timeout=5, max=100\r\ncontent-length: 2\r\n\r\nok"[..],
+                1,
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nKeep-Alive: timeout=1\r\ncontent-length: 2\r\n\r\nok"[..],
+                3,
+            ),
+        ] {
+            let (addr, accepted) = server_with(usize::MAX, response).await;
+            let client = BackendClient::new(Duration::from_secs(60), 8, Duration::from_secs(5));
+            let b = backend(&addr);
+            for _ in 0..3 {
+                let (resp, lease) = client.send(&b, get()).await.unwrap();
+                let _ = resp.into_body().collect().await.unwrap();
+                lease.release();
+            }
+            assert_eq!(accepted.load(Ordering::SeqCst), connections);
+        }
+    }
+
+    #[test]
+    fn the_keep_alive_a_backend_announces() {
+        let of = |v: &str| {
+            let mut h = http::HeaderMap::new();
+            h.insert("keep-alive", v.parse().unwrap());
+            backend_keep_alive(&h)
+        };
+        assert_eq!(of("timeout=5, max=100"), Some(Duration::from_secs(5)));
+        assert_eq!(of("max=100, Timeout=\"15\""), Some(Duration::from_secs(15)));
+        assert_eq!(of("max=100"), None);
+        assert_eq!(of("timeout=soon"), None);
+        assert_eq!(backend_keep_alive(&http::HeaderMap::new()), None);
     }
 
     #[tokio::test]

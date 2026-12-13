@@ -4809,14 +4809,18 @@ async fn proxy_handler(
             }
         }
     } else {
-        // No route matched - return 404. A warning where this proxy serves the
-        // host (a gap in its routes); a scanner's guess at an address or a
-        // name it never served is noise anyone can make, logged at debug.
-        if state.config.serves_host(&host) {
-            warn!("No route matched for {} {}", host, path);
-        } else {
-            debug!("No route matched for {} {}", host, path);
-        }
+        // No route matched - return 404, an ordinary not-found. It was a
+        // warning where this proxy serves the host, read as a gap in its
+        // routes; what reached it were paths those hosts never serve (a
+        // name server's DoH-only name and addresses, an MTA-STS host's root,
+        // a scanner's /login on an address), 300 a day across the nodes. The
+        // access log and the 404 count keep each one.
+        debug!(
+            "No route matched for {} {} (host served: {})",
+            host,
+            path,
+            state.config.serves_host(&host)
+        );
 
         // Record request metrics (skip error tracking for health check traffic)
         state
