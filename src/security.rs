@@ -1750,7 +1750,7 @@ impl SecurityState {
             .map(|info| info.block_count + 1)
             .unwrap_or(1);
 
-        warn!(
+        let line = format!(
             "Blocked IP {} for {} (reason: {:?}{}, block count: {})",
             ip,
             duration
@@ -1760,6 +1760,14 @@ impl SecurityState {
             detail.map(|d| format!(", {d}")).unwrap_or_default(),
             block_count
         );
+        // The startup probes' own address, blocked as the rate-limit probe
+        // means it to be: the banner reports it, the audit log marks it, and
+        // the block is forgotten once measured (startup_verify)
+        if crate::startup_verify::is_probe_source(&ip.to_string()) {
+            debug!("startup probe: {line}");
+        } else {
+            warn!("{line}");
+        }
 
         if let Some(audit) = &self.audit_logger {
             audit.log(crate::audit_logger::AuditEvent::IpBlocked {
@@ -2594,10 +2602,17 @@ impl SecurityState {
                 && conn_rate_enabled
                 && self.connection_rate_exceeded(ip, view.peer_port, conn_rate_per_sec)
             {
-                warn!(
-                    "Connection rate limit exceeded for {} ({} conn/s)",
-                    ip, conn_rate_per_sec
-                );
+                if crate::startup_verify::is_probe_source(&ip.to_string()) {
+                    debug!(
+                        "startup probe: connection rate limit exceeded for {} ({} conn/s)",
+                        ip, conn_rate_per_sec
+                    );
+                } else {
+                    warn!(
+                        "Connection rate limit exceeded for {} ({} conn/s)",
+                        ip, conn_rate_per_sec
+                    );
+                }
                 // This block fires on the first offence, with no counter to
                 // cross first — which is exactly how a single Search Console
                 // live test used to earn Google a 300s ban.
