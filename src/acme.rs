@@ -1797,12 +1797,24 @@ async fn submit_to_ct_logs(
     };
 
     for log_url in &logs {
+        if ct_log_declines(log_url) {
+            debug!("CT log {}: declines this submitter, not asked", log_url);
+            continue;
+        }
         let submit_url = {
             let base = log_url.trim_end_matches('/');
             format!("{}/ct/v1/add-chain", base)
         };
 
-        match client.post(&submit_url).json(&body).send().await {
+        // A log that says when to come back (Retry-After) is asked once
+        // more then; one that only refuses is remembered (ct_log_declines)
+        let mut sent = client.post(&submit_url).json(&body).send().await;
+        if let Some(wait) = sent.as_ref().ok().and_then(retry_after) {
+            debug!("CT log {}: asked to come back in {:?}", log_url, wait);
+            tokio::time::sleep(wait).await;
+            sent = client.post(&submit_url).json(&body).send().await;
+        }
+        match sent {
             Ok(resp) if resp.status().is_success() => {
                 match resp.json::<serde_json::Value>().await {
                     Ok(sct) => {
@@ -1815,6 +1827,19 @@ async fn submit_to_ct_logs(
                     }
                     Err(e) => warn!("CT log {}: SCT parse error: {}", log_url, e),
                 }
+            }
+            Ok(resp) if declines_submitter(&resp) => {
+                // TrustAsia's logs answer 429 to every add-chain from a
+                // submitter they do not know ("contact-us: Please contact us
+                // and state your identity."): not a rate to back off from,
+                // and the certificate carries its CA's SCTs regardless
+                info!(
+                    "CT log {}: declines submissions from this server ({}); not asked again for {} h",
+                    log_url,
+                    resp.status(),
+                    CT_DECLINED_FOR.as_secs() / 3600
+                );
+                remember_ct_decline(log_url);
             }
             Ok(resp) => {
                 warn!(
@@ -1834,6 +1859,68 @@ async fn submit_to_ct_logs(
     }
 
     Ok(())
+}
+
+/// How long a CT log that declined this server's submissions is left alone.
+#[cfg(feature = "acme")]
+const CT_DECLINED_FOR: Duration = Duration::from_hours(24);
+
+/// The longest Retry-After a submission waits out; a log asking for longer
+/// is left until the next certificate.
+#[cfg(feature = "acme")]
+const CT_RETRY_AFTER_MAX: Duration = Duration::from_secs(120);
+
+/// CT logs that declined this server's submissions, and when.
+#[cfg(feature = "acme")]
+static CT_DECLINED: std::sync::LazyLock<parking_lot::Mutex<HashMap<String, std::time::Instant>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether `log` declined this server's submissions within [`CT_DECLINED_FOR`].
+#[cfg(feature = "acme")]
+fn ct_log_declines(log: &str) -> bool {
+    let mut declined = CT_DECLINED.lock();
+    declined.retain(|_, at| at.elapsed() < CT_DECLINED_FOR);
+    declined.contains_key(log)
+}
+
+#[cfg(feature = "acme")]
+fn remember_ct_decline(log: &str) {
+    CT_DECLINED
+        .lock()
+        .insert(log.to_string(), std::time::Instant::now());
+}
+
+/// The wait a 429 or 503 names in seconds (RFC 9110 section 10.2.3), within
+/// [`CT_RETRY_AFTER_MAX`]; None for any other answer, or one naming none.
+#[cfg(feature = "acme")]
+fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
+    let status = resp.status();
+    if status != reqwest::StatusCode::TOO_MANY_REQUESTS
+        && status != reqwest::StatusCode::SERVICE_UNAVAILABLE
+    {
+        return None;
+    }
+    let secs: u64 = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let wait = Duration::from_secs(secs.max(1));
+    (wait <= CT_RETRY_AFTER_MAX).then_some(wait)
+}
+
+/// A refusal of the submitter rather than of the chain: 401, 403, or a 429
+/// that names no time to come back.
+#[cfg(feature = "acme")]
+fn declines_submitter(resp: &reqwest::Response) -> bool {
+    match resp.status() {
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => true,
+        reqwest::StatusCode::TOO_MANY_REQUESTS => retry_after(resp).is_none(),
+        _ => false,
+    }
 }
 
 /// The CT log list (the v3 schema Google and Apple publish), as far as

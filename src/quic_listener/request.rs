@@ -285,6 +285,7 @@ impl QuicListener {
         handshake: Arc<crate::tls_acceptor::HandshakeFacts>,
         fingerprint: Arc<crate::fingerprint::FingerprintResult>,
         conn_headers: Arc<super::H3ConnHeaders>,
+        quic: quinn::Connection,
     ) -> anyhow::Result<()>
     where
         S: h3::quic::BidiStream<Bytes>,
@@ -1271,9 +1272,12 @@ impl QuicListener {
         let pace = crate::body_pace::BodyPace::starting_now(&config.security);
         loop {
             let Ok(part) = pace.next(body.len(), stream.recv_data()).await else {
-                debug!(
-                    "[QUIC/H3] request body from {} fell behind its pace",
-                    remote_addr
+                log_body_stall(
+                    &quic,
+                    remote_addr,
+                    &path,
+                    body.len(),
+                    "fell behind its pace",
                 );
                 log_h3_refusal(
                     remote_addr,
@@ -1380,6 +1384,15 @@ impl QuicListener {
                     // cancelled mid-request, and every connection closed for
                     // breaking HTTP/3, read as a server error.
                     let (status, answerable) = body_read_failure_status(&e);
+                    if status.as_u16() == 499 || status == http::StatusCode::REQUEST_TIMEOUT {
+                        log_body_stall(
+                            &quic,
+                            remote_addr,
+                            &path,
+                            body.len(),
+                            &format!("ended ({status})"),
+                        );
+                    }
                     log_h3_refusal(
                         remote_addr,
                         method,
@@ -2552,6 +2565,53 @@ fn client_protocol_error(code: &h3::error::Code) -> bool {
         Code::QPACK_DECODER_STREAM_ERROR,
     ]
     .contains(code)
+}
+
+/// A request body that stopped arriving: it fell behind its pace (408), or
+/// the client gave up on it (499) or the connection timed out (408). Its
+/// connection's QUIC state is logged, the evidence the next one leaves:
+/// about one HTTP/3 upload in thirty to pqpdf.com ended so while HTTP/2's
+/// did not (2026-12-05 to 12-12), one having delivered about 10 KB in 40 s.
+/// Whether the client was waiting on this side's flow control
+/// (`*_blocked` frames received), on acknowledgements (what it asked of them
+/// with ACK_FREQUENCY and IMMEDIATE_ACK, what was sent), or on a path that
+/// lost its packets, is in these counts.
+fn log_body_stall(
+    quic: &quinn::Connection,
+    remote_addr: SocketAddr,
+    path: &str,
+    received: usize,
+    how: &str,
+) {
+    let s = quic.stats();
+    let p = quic.path_stats(quinn::PathId::ZERO).unwrap_or_default();
+    info!(
+        "HTTP/3 request body from {} for {} {} after {} bytes: rtt={:?} cwnd={} mtu={} \
+         rx_datagrams={} rx_bytes={} lost_packets={} congestion_events={} \
+         acks_sent={} max_data_sent={} max_stream_data_sent={} \
+         data_blocked_rx={} stream_data_blocked_rx={} ack_frequency_rx={} immediate_ack_rx={} \
+         path_challenge_rx={} path_abandon_rx={}",
+        remote_addr,
+        path,
+        how,
+        received,
+        p.rtt,
+        p.cwnd,
+        p.current_mtu,
+        s.udp_rx.datagrams,
+        s.udp_rx.bytes,
+        s.lost_packets,
+        p.congestion_events,
+        s.frame_tx.acks + s.frame_tx.path_acks,
+        s.frame_tx.max_data,
+        s.frame_tx.max_stream_data,
+        s.frame_rx.data_blocked,
+        s.frame_rx.stream_data_blocked,
+        s.frame_rx.ack_frequency,
+        s.frame_rx.immediate_ack,
+        s.frame_rx.path_challenge,
+        s.frame_rx.path_abandon,
+    );
 }
 
 /// 499, "client closed request": not a registered status, so built from its

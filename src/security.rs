@@ -1720,6 +1720,30 @@ impl SecurityState {
 
         let expires_at = duration.map(|d| Instant::now() + d);
 
+        // An address blocked now, by a block imposed for at least as long, is
+        // not blocked again: the connections it had in flight when the block
+        // began each reach the check that blocked it, and each was a new
+        // block, a new warning and a new audit record (78 for one address in
+        // ten seconds, 2026-12-12) of one decision. The block refuses it
+        // until it ends either way.
+        if let Some(current) = self.blocked_ips.get(&ip) {
+            let now = Instant::now();
+            let covered = match (current.expires_at, duration) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(ends), Some(asked)) => {
+                    ends > now && ends.saturating_duration_since(current.blocked_at) >= asked
+                }
+            };
+            if covered {
+                debug!(
+                    "{} is blocked already, until no earlier (reason now: {:?})",
+                    ip, reason
+                );
+                return;
+            }
+        }
+
         let block_count = self
             .blocked_ips
             .get(&ip)
@@ -3092,6 +3116,10 @@ fn report_waf_verdict(
     ja4: Option<&str>,
     audit: Option<&Arc<AuditLogger>>,
 ) {
+    let probe = matches!(
+        verdict,
+        WafVerdict::Block { .. } | WafVerdict::Detect { .. }
+    ) && crate::startup_verify::is_probe_source(&ip.to_string());
     match verdict {
         WafVerdict::Block {
             rule,
@@ -3099,8 +3127,9 @@ fn report_waf_verdict(
             score,
             matched,
             location,
+            audit: audited,
         } => {
-            warn!(
+            let line = format!(
                 "WAF block: rule={} severity={} score={} rules_matched={} location={} ip={} path={}",
                 rule,
                 severity.as_str(),
@@ -3110,7 +3139,14 @@ fn report_waf_verdict(
                 ip,
                 path
             );
-            if let Some(audit) = audit {
+            // The startup probes' attacks, blocked as they should be: the
+            // banner reports them, the audit log marks them as the probes'
+            if probe {
+                debug!("startup probe: {line}");
+            } else {
+                warn!("{line}");
+            }
+            if let Some(audit) = audit.filter(|_| *audited) {
                 audit.log_waf_block(ip, rule.clone(), path, location.clone(), ja4);
             }
         }
@@ -3120,8 +3156,9 @@ fn report_waf_verdict(
             score,
             matched,
             location,
+            audit: audited,
         } => {
-            warn!(
+            let line = format!(
                 "WAF detect: rule={} severity={} score={} rules_matched={} location={} ip={} path={}",
                 rule,
                 severity.as_str(),
@@ -3131,7 +3168,12 @@ fn report_waf_verdict(
                 ip,
                 path
             );
-            if let Some(audit) = audit {
+            if probe {
+                debug!("startup probe: {line}");
+            } else {
+                warn!("{line}");
+            }
+            if let Some(audit) = audit.filter(|_| *audited) {
                 audit.log_waf_detect(ip, rule.clone(), path, location.clone(), ja4);
             }
         }
@@ -3259,6 +3301,10 @@ pub async fn security_middleware(
         return next.run(request).await;
     }
     let ip = client_addr.ip();
+    // What a refusal's access-log line times: every refusal here read
+    // "time=0ms", a body refused after a minute's upload among them
+    let started = std::time::Instant::now();
+    let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     // The host this request names, as every other layer reads it; a request
     // that names two is malformed (see crate::request_target).
@@ -3274,8 +3320,8 @@ pub async fn security_middleware(
             let header_str =
                 |name: hyper::header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
             log_access(&AccessLogEntry {
-                ja3: None,
-                ja4: None,
+                ja3: headers.get("x-ja3-hash").and_then(|v| v.to_str().ok()),
+                ja4: headers.get("x-ja4-hash").and_then(|v| v.to_str().ok()),
                 backend: None,
                 remote_addr: client_addr,
                 method: request.method().as_str(),
@@ -3286,7 +3332,7 @@ pub async fn security_middleware(
                 referer: header_str(hyper::header::REFERER),
                 user_agent: header_str(hyper::header::USER_AGENT),
                 host: header_str(hyper::header::HOST),
-                response_time_ms: 0,
+                response_time_ms: elapsed_ms(),
             });
             return response;
         }
@@ -3305,8 +3351,8 @@ pub async fn security_middleware(
         let header_str =
             |name: hyper::header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
         log_access(&AccessLogEntry {
-            ja3: None,
-            ja4: None,
+            ja3: headers.get("x-ja3-hash").and_then(|v| v.to_str().ok()),
+            ja4: headers.get("x-ja4-hash").and_then(|v| v.to_str().ok()),
             backend: None,
             remote_addr: client_addr,
             method: request.method().as_str(),
@@ -3317,7 +3363,7 @@ pub async fn security_middleware(
             referer: header_str(hyper::header::REFERER),
             user_agent: header_str(hyper::header::USER_AGENT),
             host: host.as_deref(),
-            response_time_ms: 0,
+            response_time_ms: elapsed_ms(),
         });
         return response;
     }
@@ -3359,8 +3405,8 @@ pub async fn security_middleware(
         let header_str =
             |name: hyper::header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
         log_access(&AccessLogEntry {
-            ja3: None,
-            ja4: None,
+            ja3: headers.get("x-ja3-hash").and_then(|v| v.to_str().ok()),
+            ja4: headers.get("x-ja4-hash").and_then(|v| v.to_str().ok()),
             backend: None,
             remote_addr: client_addr,
             method,
@@ -3371,7 +3417,7 @@ pub async fn security_middleware(
             referer: header_str(hyper::header::REFERER),
             user_agent: header_str(hyper::header::USER_AGENT),
             host: host.as_deref(),
-            response_time_ms: 0,
+            response_time_ms: elapsed_ms(),
         });
         response
     };

@@ -83,6 +83,12 @@ pub enum CtlDirective {
     RequestBodyAccess(bool),
     /// `ctl:requestBodyProcessor=URLENCODED|MULTIPART|JSON|XML`
     RequestBodyProcessor(String),
+    /// `ctl:auditEngine=On|Off|RelevantOnly`: whether the embedding
+    /// application audits this transaction. The engine keeps no audit log of
+    /// its own; it holds the setting for the application that does
+    /// ([`Transaction::audit_engine`](super::transaction::Transaction::audit_engine)).
+    /// CRS's 905100 and 905110 turn it off for the web server's own requests.
+    AuditEngine(AuditEngineMode),
     /// A directive this engine does not implement.
     ///
     /// Kept as a distinct variant so it can be reported rather than discarded.
@@ -94,6 +100,18 @@ pub enum CtlDirective {
         /// Why this engine cannot honour it, for the operator-facing warning.
         reason: &'static str,
     },
+}
+
+/// `SecAuditEngine`'s settings, as `ctl:auditEngine` sets them for one
+/// transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditEngineMode {
+    /// Every transaction is audited.
+    On,
+    /// None is.
+    Off,
+    /// Those a rule found something in (ModSecurity's default for CRS).
+    RelevantOnly,
 }
 
 /// Body processors this engine can actually run.
@@ -202,10 +220,23 @@ impl CtlDirective {
                 }
             }
 
-            "auditengine" | "auditlogparts" => CtlDirective::unsupported(
+            "auditengine" => match value.to_ascii_lowercase().as_str() {
+                "on" => CtlDirective::AuditEngine(AuditEngineMode::On),
+                "off" => CtlDirective::AuditEngine(AuditEngineMode::Off),
+                "relevantonly" => CtlDirective::AuditEngine(AuditEngineMode::RelevantOnly),
+                _ => CtlDirective::unsupported(
+                    directive,
+                    value,
+                    "auditEngine accepts only On, Off or RelevantOnly",
+                ),
+            },
+
+            // The embedding application's audit record is its own, not
+            // ModSecurity's parts A to K
+            "auditlogparts" => CtlDirective::unsupported(
                 directive,
                 value,
-                "this engine has no audit log subsystem, so there is nothing to control",
+                "this engine keeps no audit log of its own, so there are no parts to choose",
             ),
 
             _ => CtlDirective::unsupported(directive, value, "unrecognised ctl directive"),
@@ -269,6 +300,8 @@ pub struct TransactionControls {
     removed_targets_by_tag: Vec<(String, VariableSpec)>,
     request_body_access: Option<bool>,
     request_body_processor: Option<String>,
+    /// `ctl:auditEngine`, for the embedding application
+    audit_engine: Option<AuditEngineMode>,
     /// Unsupported directives already reported, so a rule that fires on every
     /// request does not produce a warning per request.
     reported: HashSet<String>,
@@ -327,6 +360,7 @@ impl TransactionControls {
             }
             CtlDirective::RequestBodyAccess(on) => self.request_body_access = Some(on),
             CtlDirective::RequestBodyProcessor(p) => self.request_body_processor = Some(p),
+            CtlDirective::AuditEngine(mode) => self.audit_engine = Some(mode),
             CtlDirective::Unsupported {
                 directive,
                 value,
@@ -462,6 +496,11 @@ impl TransactionControls {
     /// Body processor forced by `ctl:requestBodyProcessor`, if any.
     pub fn request_body_processor(&self) -> Option<&str> {
         self.request_body_processor.as_deref()
+    }
+
+    /// The audit setting `ctl:auditEngine` gave this transaction, if any.
+    pub fn audit_engine(&self) -> Option<AuditEngineMode> {
+        self.audit_engine
     }
 }
 
@@ -789,12 +828,26 @@ mod tests {
     }
 
     #[test]
+    fn audit_engine_is_held_for_the_application() {
+        let mut controls = TransactionControls::default();
+        assert_eq!(controls.audit_engine(), None);
+        for (value, mode) in [
+            ("Off", AuditEngineMode::Off),
+            ("on", AuditEngineMode::On),
+            ("RelevantOnly", AuditEngineMode::RelevantOnly),
+        ] {
+            controls.apply(CtlDirective::parse(&ctl("auditEngine", value)));
+            assert_eq!(controls.audit_engine(), Some(mode), "{value}");
+        }
+    }
+
+    #[test]
     fn unimplemented_features_are_reported_not_accepted() {
         // The whole point: a directive this engine cannot honour must not look
         // like it worked.
         for (directive, value) in [
             ("requestBodyProcessor", "YAML"),
-            ("auditEngine", "Off"),
+            ("auditEngine", "Sometimes"),
             ("auditLogParts", "+E"),
             ("forceRequestBodyVariable", "Maybe"),
             ("ruleRemoveByTag", ""),

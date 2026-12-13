@@ -535,6 +535,7 @@
     "quic_retry_unvalidated_limit": 256,
     "quic_retry_unvalidated_per_ip": 8,
     "quic_send_coalescing": true,
+    "redirect_hosts": [],
     "request_id_header": "",
     "resolve_dot_segments": true,
     "server_header": "pqcrypta",

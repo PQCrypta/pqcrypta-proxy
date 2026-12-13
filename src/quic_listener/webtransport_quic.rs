@@ -164,7 +164,19 @@ pub(super) async fn serve(arrival: Arrival, services: Services) {
     let wait = Duration::from_secs(config.server.max_idle_timeout_secs.max(1));
     let indication = match wt_quic::read_indication(&connection, wait).await {
         Ok(indication) => indication,
+        Err(why) if why.client_left() => {
+            debug!(
+                "WebTransport over QUIC connection from {}: {}",
+                arrival.remote_addr, why
+            );
+            return;
+        }
         Err(why) => {
+            let status = if why == wt_quic::IndicationError::Late {
+                http::StatusCode::REQUEST_TIMEOUT
+            } else {
+                http::StatusCode::BAD_REQUEST
+            };
             // Logged with no target: there is none to name
             let placeholder = http::Request::builder()
                 .method(http::Method::CONNECT)
@@ -175,7 +187,7 @@ pub(super) async fn serve(arrival: Arrival, services: Services) {
                 &placeholder,
                 arrival.server_name.as_deref(),
                 "-",
-                http::StatusCode::BAD_REQUEST,
+                status,
                 &why.to_string(),
             );
             return;

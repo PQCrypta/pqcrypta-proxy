@@ -208,6 +208,7 @@ impl Transaction {
     pub fn new(ruleset: Arc<CompiledRuleset>, default_status: u16) -> Self {
         let mut request = RequestData::new();
         request.unique_id = generate_unique_id();
+        request.limits = ruleset.body_limits();
         Self {
             ruleset,
             request,
@@ -362,10 +363,7 @@ impl Transaction {
                     self.request
                         .parse_multipart_body(content_type.as_deref().unwrap_or_default());
                 }
-                "URLENCODED" => {
-                    self.request.parse_form_body();
-                    self.request.body_processor = "URLENCODED".to_string();
-                }
+                "URLENCODED" => self.request.process_form_body(),
                 "JSON" => self.process_json_body(),
                 "XML" => self.process_xml_body(),
                 // CtlDirective::parse admits no other value.
@@ -392,13 +390,29 @@ impl Transaction {
             // to inspect. An injection payload was blocked in a form body and
             // passed unexamined in a JSON body.
             self.process_json_body();
+        } else if ct_lower.starts_with("application/x-www-form-urlencoded") {
+            self.request.process_form_body();
         } else {
-            self.request.parse_form_body();
-            if ct_lower.starts_with("application/x-www-form-urlencoded") {
-                self.request.body_processor = "URLENCODED".to_string();
-            }
+            // No processor: arguments are read as a form would carry them,
+            // within the same limit, and a body cut short by it is no
+            // processor's error
+            let _ = self.request.parse_form_body();
         }
 
+        self.run_phase(Phase::RequestBody)?;
+        Ok(())
+    }
+
+    /// Phase 2 for a request whose body never arrived: the client went
+    /// before sending it, or it was answered without it being read. The
+    /// rules run on the head and URI; no body processor runs, since there is
+    /// no body for one to read, so an absent body is not a body that failed
+    /// to parse (`REQBODY_ERROR`). `process_request_body` with nothing
+    /// appended ran the processor the Content-Type names on an empty body:
+    /// for a multipart upload the client gave up on, "no boundaries found",
+    /// which CRS's 200002 denies.
+    pub fn process_request_body_unread(&mut self) -> Result<()> {
+        self.phase = Phase::RequestBody;
         self.run_phase(Phase::RequestBody)?;
         Ok(())
     }
@@ -491,6 +505,12 @@ impl Transaction {
             }
             _ => false,
         }
+    }
+
+    /// The audit setting `ctl:auditEngine` gave this transaction, for the
+    /// embedding application's audit log; None where no rule set one.
+    pub fn audit_engine(&self) -> Option<super::control::AuditEngineMode> {
+        self.controls.audit_engine()
     }
 
     /// Check if there's an intervention.

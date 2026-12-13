@@ -68,6 +68,17 @@ pub struct ClientIndication {
 pub enum IndicationError {
     /// A field's header or value runs past the end
     Truncated,
+    /// The connection ended before an indication arrived: the client went,
+    /// which is no request to refuse (a client that only asks whether the
+    /// ALPN is spoken closes as soon as the handshake answers)
+    Closed,
+    /// None arrived within the time a request's head has
+    Late,
+    /// The client's first unidirectional stream is not stream 2 (section
+    /// 3.2: the indication is the first)
+    NotFirst,
+    /// The client reset the indication's stream before its FIN
+    Reset,
     /// A key used more than once (section 3.2: fields are unique)
     Duplicate(u16),
     /// No `Path` field (section 3.2.2: the user agent sends one)
@@ -79,10 +90,23 @@ pub enum IndicationError {
     TooLong,
 }
 
+impl IndicationError {
+    /// The client went before sending anything to refuse
+    pub fn client_left(self) -> bool {
+        self == Self::Closed
+    }
+}
+
 impl std::fmt::Display for IndicationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Truncated => f.write_str("a client indication field runs past its end"),
+            Self::Closed => f.write_str("the connection closed before a client indication arrived"),
+            Self::Late => f.write_str("no client indication arrived in time"),
+            Self::NotFirst => {
+                f.write_str("the client's first unidirectional stream is not its indication")
+            }
+            Self::Reset => f.write_str("the client reset its client indication stream"),
             Self::Duplicate(key) => write!(f, "client indication field {key:#06x} sent twice"),
             Self::NoPath => f.write_str("the client indication has no Path"),
             Self::Malformed(KEY_ORIGIN) => {
@@ -191,25 +215,35 @@ pub async fn read_indication(
     connection: &quinn::Connection,
     wait: Duration,
 ) -> Result<ClientIndication, IndicationError> {
+    // Each way of not getting one is its own error: every one of them was
+    // "a field runs past its end", a malformed indication refused 400 and
+    // logged as a warning, when what happened was mostly a client that
+    // closed without sending one.
     let read = async {
         let mut recv = connection
             .accept_uni()
             .await
-            .map_err(|_| IndicationError::Truncated)?;
+            .map_err(|_| IndicationError::Closed)?;
         // noq hands streams over in the order of their IDs, so the first
         // the client opened is the first accepted, and that is stream 2
         if recv.id() != quinn::StreamId::new(quinn::Side::Client, quinn::Dir::Uni, 0) {
-            return Err(IndicationError::Truncated);
+            return Err(IndicationError::NotFirst);
         }
         match recv.read_to_end(INDICATION_MAX).await {
             Ok(bytes) => ClientIndication::parse(&bytes),
             Err(quinn::ReadToEndError::TooLong) => Err(IndicationError::TooLong),
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::ConnectionLost(_))) => {
+                Err(IndicationError::Closed)
+            }
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_))) => {
+                Err(IndicationError::Reset)
+            }
             Err(quinn::ReadToEndError::Read(_)) => Err(IndicationError::Truncated),
         }
     };
     tokio::time::timeout(wait, read)
         .await
-        .unwrap_or(Err(IndicationError::Truncated))
+        .unwrap_or(Err(IndicationError::Late))
 }
 
 /// The longest reason phrase a CONNECTION_CLOSE carries here

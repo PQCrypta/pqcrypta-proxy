@@ -327,7 +327,13 @@ fn permissive_server_config(
     Arc::new(crate::tls::quic_server_config(config).expect("building the QUIC config"))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// One thread, so the early data is in the client's first flight: the
+// connection's driver cannot transmit until this task waits on the handshake,
+// by which time the stream is written. On two workers the driver could send
+// the Initial and get the server's answer back over loopback before the write,
+// and the "early" data then left on the 1-RTT keys: no 0-RTT packet to count,
+// now and then, under a loaded test run (2026-12-13).
+#[tokio::test(flavor = "current_thread")]
 async fn early_data_is_sent_counted_rejected_and_recovered_from() {
     let _ = rustls::crypto::CryptoProvider::install_default(crate::tls::build_pqc_provider());
 
@@ -414,7 +420,8 @@ async fn early_data_is_sent_counted_rejected_and_recovered_from() {
 /// If this fails, the harness is not producing early data and the rejection test
 /// above is proving nothing — so it is the first thing to read when that one
 /// starts passing suspiciously easily.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// One thread, as above: the early data is in the first flight.
+#[tokio::test(flavor = "current_thread")]
 async fn the_harness_really_does_send_early_data() {
     let _ = rustls::crypto::CryptoProvider::install_default(crate::tls::build_pqc_provider());
     let throwaway = throwaway_cert();

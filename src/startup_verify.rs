@@ -48,21 +48,16 @@ use tracing::{error, info, warn};
 /// appears in a log.
 pub(crate) const VERIFY_SNI: &str = "startup-verify.invalid";
 
-/// Key exchange groups that provide post-quantum security.
+/// Whether a handshake on `group` was post-quantum: ML-KEM, in a hybrid or
+/// alone, or one of the providers' key-encapsulation groups
+/// ([`crate::tls::is_post_quantum_group_name`]).
 ///
-/// Hybrids only. A pure classical group is not PQC no matter how large, and a pure
-/// ML-KEM group is not currently offered by the provider — so any group outside this
-/// set means the handshake completed without post-quantum protection.
+/// This listed four hybrids and nothing else, written when no pure ML-KEM
+/// group was offered. The listeners offer ML-KEM-1024 first now (CNSA 2.0's
+/// choice), the verification handshake took it, and the banner reported
+/// "FAILED — classical group" for a level-5 post-quantum exchange.
 fn is_post_quantum(group: &str) -> bool {
-    const PQ_GROUPS: &[&str] = &[
-        "X25519MLKEM768",
-        "SecP256r1MLKEM768",
-        "SecP384r1MLKEM1024",
-        "X448MLKEM1024",
-    ];
-    PQ_GROUPS
-        .iter()
-        .any(|g| g.eq_ignore_ascii_case(group.trim()))
+    crate::tls::is_post_quantum_group_name(group)
 }
 
 /// What the runtime actually did, as opposed to what it was asked to do.
@@ -697,13 +692,15 @@ mod tests {
         );
     }
 
-    /// Only hybrids count. A classical group must never satisfy the policy, and a
-    /// misspelling must not either.
+    /// A post-quantum exchange counts, hybrid or pure ML-KEM; a classical group
+    /// must never satisfy the policy, and a misspelling must not either.
     #[test]
-    fn only_hybrid_groups_count_as_post_quantum() {
+    fn post_quantum_groups_and_only_they_count() {
         assert!(is_post_quantum("X25519MLKEM768"));
         assert!(is_post_quantum("x25519mlkem768"));
         assert!(is_post_quantum(" SecP256r1MLKEM768 "));
+        assert!(is_post_quantum("MLKEM1024"));
+        assert!(!is_post_quantum("X25519MLKEM"));
         assert!(!is_post_quantum("X25519"));
         assert!(!is_post_quantum("secp384r1"));
         assert!(!is_post_quantum("MLKEM"));
@@ -1105,6 +1102,11 @@ impl ProbeOutcome {
 
 /// A request the WAF should have no reason to object to.
 ///
+/// It names its host, as every HTTP/1.1 request must: without one CRS's
+/// 920280 ("Request Missing a Host Header") refused the control on every
+/// node that runs CRS, and the banner read "inconclusive" from the day CRS
+/// was turned on.
+///
 /// The first version of these probes sent an empty header map, and every request —
 /// including a bare `GET /` — came back `WafBlock`, because this WAF rejects requests
 /// with no User-Agent. That made the WAF probe pass for entirely the wrong reason: it
@@ -1121,6 +1123,10 @@ fn probe_headers() -> http::HeaderMap {
         ),
     );
     h.insert(http::header::ACCEPT, http::HeaderValue::from_static("*/*"));
+    h.insert(
+        http::header::HOST,
+        http::HeaderValue::from_static("localhost"),
+    );
     h
 }
 

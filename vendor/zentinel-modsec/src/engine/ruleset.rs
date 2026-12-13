@@ -132,6 +132,9 @@ pub struct CompiledRuleset {
     rules: Rules,
     /// Rule engine mode.
     engine_mode: RuleEngineMode,
+    /// What a request body's processor may extract: `SecArgumentsLimit`
+    /// and `SecRequestBodyJsonDepthLimit`.
+    body_limits: crate::variables::BodyLimits,
 }
 
 /// Rule engine operating mode.
@@ -152,6 +155,7 @@ impl CompiledRuleset {
         Self {
             rules: Rules::new(),
             engine_mode: RuleEngineMode::default(),
+            body_limits: crate::variables::BodyLimits::default(),
         }
     }
 
@@ -196,6 +200,8 @@ impl CompiledRuleset {
                 continue;
             }
             match directive {
+                Directive::SecArgumentsLimit(n) => ruleset.body_limits.arguments = n,
+                Directive::SecRequestBodyJsonDepthLimit(n) => ruleset.body_limits.json_depth = n,
                 Directive::SecRuleEngine(mode) => {
                     ruleset.engine_mode = match mode {
                         ParserRuleEngineMode::On => RuleEngineMode::On,
@@ -321,6 +327,12 @@ impl CompiledRuleset {
     /// Get engine mode.
     pub fn engine_mode(&self) -> RuleEngineMode {
         self.engine_mode
+    }
+
+    /// What a request body's processor may extract (`SecArgumentsLimit`,
+    /// `SecRequestBodyJsonDepthLimit`).
+    pub fn body_limits(&self) -> crate::variables::BodyLimits {
+        self.body_limits
     }
 
     /// Get a marker's position within one phase.

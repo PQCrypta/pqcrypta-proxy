@@ -1600,6 +1600,22 @@ pub struct ServerConfig {
     #[serde(default)]
     pub tcp_only_hosts: Vec<String>,
 
+    /// Hosts a route's `redirect` may send a client to by absolute URL
+    /// (`https://pqcrypta.com/dns/`), besides a path on the request's own
+    /// host. A name server's root, served on its own name, redirects to the
+    /// site's page about it so. Empty (the default): relative paths only
+    /// (SEC-09).
+    ///
+    /// The target is the configuration's, never the request's: the request's
+    /// path and query are joined below it (`route_gate::redirect_target`),
+    /// so it cannot leave the host named here.
+    ///
+    /// ```toml
+    /// redirect_hosts = ["pqcrypta.com"]
+    /// ```
+    #[serde(default)]
+    pub redirect_hosts: Vec<String>,
+
     /// Value of the `Server` header on every response (SEC-08: product name,
     /// no version). An empty string leaves the backend's own `Server` header in
     /// place on proxied responses and sends none on the proxy's own — the
@@ -1767,6 +1783,7 @@ impl Default for ServerConfig {
             webtransport_port: 4433,
             webtransport_over_quic: true,
             tcp_only_hosts: Vec::new(),
+            redirect_hosts: Vec::new(),
             server_header: default_server_header(),
             request_id_header: String::new(),
             proxy_protocol_trusted: Vec::new(),
@@ -5764,17 +5781,30 @@ impl ProxyConfig {
                 }
             }
             // SEC-09: Validate redirect target to prevent open redirect.
-            // Only relative paths (starting with '/') are allowed by default.
-            // Absolute URLs pointing to unknown origins are rejected.
+            // A relative path, or an https URL on a host `server.redirect_hosts`
+            // names; any other absolute URL is rejected.
             if let Some(ref redirect_target) = route.redirect {
                 if !redirect_target.starts_with('/') {
-                    return Err(anyhow::anyhow!(
-                        "Route {:?}: redirect target '{}' must be a relative path starting with \
-                         '/' to prevent open redirect. Absolute URLs pointing to external \
-                         origins are not permitted.",
-                        route.name,
-                        redirect_target
-                    ));
+                    match absolute_redirect_host(redirect_target) {
+                        Some(host)
+                            if self
+                                .server
+                                .redirect_hosts
+                                .iter()
+                                .any(|h| h.eq_ignore_ascii_case(host)) =>
+                        {
+                            continue;
+                        }
+                        _ => {
+                            return Err(anyhow::anyhow!(
+                                "Route {:?}: redirect target '{}' must be a relative path \
+                                 starting with '/', or an https URL on a host server.redirect_hosts \
+                                 names, to prevent open redirect.",
+                                route.name,
+                                redirect_target
+                            ))
+                        }
+                    }
                 }
                 // Reject any attempt to embed absolute URL components in a relative path
                 if redirect_target.contains("://") || redirect_target.contains("//") {
@@ -6317,6 +6347,22 @@ impl ProxyConfig {
     pub fn get_backend(&self, name: &str) -> Option<&BackendConfig> {
         self.backends.get(name)
     }
+}
+
+/// The host of an absolute redirect target, when it is one a route may name:
+/// `https://`, a host with no user information and no port, and a path that
+/// is a path (not `//`). None for anything else.
+fn absolute_redirect_host(target: &str) -> Option<&str> {
+    let rest = target.strip_prefix("https://")?;
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let valid_host = !authority.is_empty()
+        && authority
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.');
+    (valid_host && !path.starts_with("//") && !path.contains("://")).then_some(authority)
 }
 
 /// A request's host with any port removed, as route hosts are written.
@@ -7214,6 +7260,39 @@ mod tests {
         if let Err(e) = c.validate() {
             assert!(!e.to_string().contains("redirect_status"), "{e}");
         }
+    }
+
+    /// A route redirects to a path on its own host, or to an https URL on a
+    /// host `server.redirect_hosts` names; no other absolute target loads.
+    #[test]
+    fn a_redirect_names_a_path_or_a_listed_host() {
+        let with = |target: &str, hosts: &[&str]| {
+            let mut c = ProxyConfig::default();
+            c.server.redirect_hosts = hosts.iter().map(|h| (*h).to_string()).collect();
+            let mut r: RouteConfig =
+                serde_json::from_str(r#"{"backend":""}"#).expect("minimal route");
+            r.name = Some("ns-root".into());
+            r.path_exact = Some("/".into());
+            r.redirect = Some(target.into());
+            c.routes = vec![r];
+            match c.validate() {
+                Ok(()) => true,
+                Err(e) => !e.to_string().contains("ns-root"),
+            }
+        };
+        assert!(with("/dns/", &[]));
+        assert!(with("https://pqcrypta.com/dns/", &["pqcrypta.com"]));
+        assert!(with("https://PQCRYPTA.com", &["pqcrypta.com"]));
+        assert!(!with("https://pqcrypta.com/dns/", &[]));
+        assert!(!with("https://evil.example/", &["pqcrypta.com"]));
+        assert!(!with("http://pqcrypta.com/dns/", &["pqcrypta.com"]));
+        assert!(!with("https://user@pqcrypta.com/", &["pqcrypta.com"]));
+        assert!(!with("https://pqcrypta.com:8443/", &["pqcrypta.com"]));
+        assert!(!with(
+            "https://pqcrypta.com//evil.example/",
+            &["pqcrypta.com"]
+        ));
+        assert!(!with("//pqcrypta.com/dns/", &["pqcrypta.com"]));
     }
 
     /// Build a route carrying just the matching fields under test.

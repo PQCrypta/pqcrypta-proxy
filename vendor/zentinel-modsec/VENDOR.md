@@ -86,6 +86,23 @@ The changes from that commit:
   `regex::Regex` starts with an empty cache pool: a 1,000-argument body under
   a `ctl:ruleRemoveTargetByTag` with an expression took ~0.2 s more. Rule
   exclusions (`!TARGET`) are parsed with the rule (`TargetExclusion`).
+- **`SecArgumentsLimit` and `SecRequestBodyJsonDepthLimit`**, ModSecurity
+  v3's directives, in place of constants (4096 arguments, 64 levels, still
+  the defaults): the limit bounds a JSON, form or multipart body's arguments,
+  and a body past it is a body-processor error (`REQBODY_ERROR`), as a JSON
+  body's was. A body no processor parses is read within it and is no error.
+- **A body that never arrived** (`Transaction::process_request_body_unread`):
+  phase 2 runs on the head with no body processor, where running the one the
+  Content-Type names on an empty body made an upload the client gave up on a
+  multipart parse error.
+- **The multipart boundary read as RFC 9110 reads a parameter**, anywhere
+  among the Content-Type's parameters and named in any case, and refused
+  where PHP's reading of the same Content-Type (`main/rfc1867.c`) differs;
+  v3's heuristics refused `charset=UTF-8; boundary=...` and a parameter after
+  a boundary holding the letters `boundary` (WebKit's).
+- **`ctl:auditEngine`** held for the embedding application
+  (`Transaction::audit_engine`), whose audit log it governs; it was reported
+  as unimplemented on every load (CRS's 905100 and 905110 use it).
 - **md-5, sha1, sha2 0.11**, the RustCrypto release the proxy builds with,
   in place of 0.10: one copy of each in the build.
 - **`benches/`** removed, with the bench target, its feature and `criterion`:
