@@ -3120,7 +3120,12 @@ mod tests {
     /// eleven were implemented (2026-11-02)
     #[test]
     fn the_docs_name_every_algorithm_and_count_them() {
-        let readme = include_str!("../README.md");
+        // The README and the features it points to (docs/FEATURES.md), read as one
+        let readme = concat!(
+            include_str!("../README.md"),
+            "\n",
+            include_str!("../docs/FEATURES.md")
+        );
         let config = include_str!("../docs/CONFIG.md");
         for algorithm in BackendPool::ALGORITHMS {
             let name = algorithm.split(':').next().unwrap();

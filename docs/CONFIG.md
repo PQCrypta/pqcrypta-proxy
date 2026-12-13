@@ -396,7 +396,7 @@ as_type = "style"
 Certificates from an ACME CA (RFC 8555), each domain its own pair in
 `certs_path`, renewed when the CA's renewal information says (ARI, RFC 9773)
 and served at once by every listener. README's
-[ACME Certificate Automation](../README.md#acme-certificate-automation) tells
+[ACME Certificate Automation](CERTIFICATES.md#acme-certificate-automation) tells
 how it runs.
 
 | Option | Type | Default | Description |
@@ -594,7 +594,7 @@ LoadCredentialEncrypted=admin-hmac
 
 ### Admin API Endpoints
 
-The README's [Admin API](../README.md#admin-api) tables list every route with its method; a test
+The [Admin API](ADMIN-API.md#admin-api) tables list every route with its method; a test
 (`tests/docs.rs`) holds them to the router, so they are the one list kept.
 
 ---
