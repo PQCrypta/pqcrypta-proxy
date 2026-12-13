@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.2](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.1...v0.36.2) (2026-12-13)
+
+
+### Bug Fixes
+
+* **quic:** a valid address-validation token is not refused as too far in past ([#399](https://github.com/PQCrypta/pqcrypta-proxy/issues/399)) ([aacdb78](https://github.com/PQCrypta/pqcrypta-proxy/commit/aacdb7869467780a8932c470584240edc7723118))
+
 ## [0.36.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.0...v0.36.1) (2026-12-13)
 
 
