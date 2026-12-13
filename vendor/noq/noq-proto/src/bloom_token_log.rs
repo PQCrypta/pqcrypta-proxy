@@ -93,10 +93,17 @@ impl TokenLog for BloomTokenLog {
             }
             _ => {
                 // turn over both filters
+                //
+                // Period 2 is the one this token expires in, and period 1 the one before it:
+                // every token still unexpired expires after now, and now is no earlier than
+                // this token's issue (`expires_at - lifetime`), so each falls in one of the two.
+                // Starting period 1 at this token's expiry instead put every token that was
+                // issued before it, and presented after it, "too far in past": a valid token
+                // refused, the first one presented after a restart deciding which.
                 state.filter_1 = Filter::default();
                 state.filter_2 = Filter::default();
-                state.period_1_start = expires_at;
-                &mut state.filter_1
+                state.period_1_start = expires_at.checked_sub(lifetime).unwrap_or(UNIX_EPOCH);
+                &mut state.filter_2
             }
         };
 
@@ -295,7 +302,8 @@ mod test {
             let token = rng.random::<u128>();
             let result = log.check_and_insert(token, issued, lifetime);
             {
-                let filter = &log.0.lock().unwrap().filter_1;
+                // The first token starts its own period, period 2
+                let filter = &log.0.lock().unwrap().filter_2;
                 if let Filter::Set(ref hset) = *filter {
                     assert!(hset.capacity() * size_of::<u64>() <= 800);
                     assert_eq!(hset.len(), i + 1);
@@ -308,9 +316,35 @@ mod test {
         }
 
         assert!(
-            matches!(log.0.get_mut().unwrap().filter_1, Filter::Bloom { .. }),
+            matches!(log.0.get_mut().unwrap().filter_2, Filter::Bloom { .. }),
             "didn't bloom"
         );
+    }
+
+    /// A token issued before the first one the log saw, and presented after it, is still
+    /// valid and is taken: the first token presented after a restart decided where the log's
+    /// periods began, and refused every older token "too far in past".
+    #[test]
+    fn an_older_token_presented_later_is_taken() {
+        let mut rng = new_rng();
+        let lifetime = Duration::from_secs(1_000);
+        let now = UNIX_EPOCH + lifetime * 50;
+        let log = BloomTokenLog::new_expected_items(800, 200);
+        // The first presented: issued just now
+        assert!(
+            log.check_and_insert(rng.random::<u128>(), now, lifetime)
+                .is_ok()
+        );
+        // Issued earlier, still unexpired, presented second
+        for age in [0.1, 0.5, 0.99] {
+            let nonce = rng.random::<u128>();
+            let issued = now - lifetime.mul_f32(age);
+            assert!(
+                log.check_and_insert(nonce, issued, lifetime).is_ok(),
+                "a token {age} lifetimes old was refused"
+            );
+            assert!(log.check_and_insert(nonce, issued, lifetime).is_err());
+        }
     }
 
     #[test]
