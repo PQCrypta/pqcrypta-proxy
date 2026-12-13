@@ -414,7 +414,7 @@ pub fn plan_every_group(
 /// A finite-field Diffie-Hellman group: RFC 7919's code points (0x0100 to
 /// 0x01FF, ffdhe2048 to ffdhe8192 and the private-use range).
 #[cfg(feature = "pqc")]
-const fn is_ffdhe(id: u16) -> bool {
+pub(crate) const fn is_ffdhe(id: u16) -> bool {
     matches!(id, 0x0100..=0x01FF)
 }
 

@@ -10,8 +10,9 @@
 //! TCP's alone: a scan read four groups accepted over TCP and refused over
 //! QUIC v1 and v2. Under `pqc.offer_every_group` every group the providers
 //! carry is offered on both, the key-agreement ones rustls does not implement
-//! (X448, P-521, the brainpool TLS 1.3 curves, the RFC 7919 finite-field
-//! groups, curveSM2) included.
+//! (X448, P-521, the brainpool TLS 1.3 curves, curveSM2) included, but RFC
+//! 7919's finite-field groups (`pqc_tls::plan_every_group` leaves them out;
+//! their key agreement here is kept and tested).
 //!
 //! A group's TLS code point, algorithm and kind are read from the provider
 //! that implements it (its TLS-GROUP capability), so they are the ones the
