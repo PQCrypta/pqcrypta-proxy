@@ -86,6 +86,13 @@ when the proxy builds noq as a dependency.
   a server following RFC 10069 does not negotiate. The platform's scanner fork
   carries the same change.
 
+- The address-validation token log (`BloomTokenLog`) starts its two periods
+  one lifetime before the expiry of the token that resets it, so every
+  unexpired token falls in one of them. Upstream starts them at that expiry:
+  a token issued earlier and presented later was refused "too far in past",
+  and so, by `validation_token_refused`, sent a Retry it had no need of; after
+  a restart the first token presented decided which.
+
 ## Updating it
 
 The fork was taken at upstream 5cf07f4 (1.1.0 and four commits) on 2026-07-24
