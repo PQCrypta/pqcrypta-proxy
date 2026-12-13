@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.1](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.0...v0.36.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **startup:** the rate-limit probe's own block is logged at debug ([#397](https://github.com/PQCrypta/pqcrypta-proxy/issues/397)) ([71b8eb2](https://github.com/PQCrypta/pqcrypta-proxy/commit/71b8eb25d632c9e7d08136beb0eb3b8b3d0ffdaa))
+
 ## [0.36.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.35.0...v0.36.0) (2026-12-13)
 
 
