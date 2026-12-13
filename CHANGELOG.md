@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.36.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.35.0...v0.36.0) (2026-12-13)
+
+
+### Features
+
+* **config:** a route's redirect may name an https URL on a host server.redirect_hosts lists ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+* **quic:** log a stalled request body's connection state ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+* **waf:** honour ctl:auditEngine in the audit log ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+* **waf:** SecArgumentsLimit and SecRequestBodyJsonDepthLimit ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+
+
+### Bug Fixes
+
+* **acme:** leave a CT log that declines this submitter ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+* **backend:** reuse an HTTP/1.1 connection only within the keep-alive its backend announces ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+* **logs:** an unrouted path is an ordinary 404, and refusals are timed in the access log ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+* **quic:** log peer-caused transport errors as peer violations ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+* **security:** one block per address, not one per connection in flight ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+* **startup:** the WAF probe's control names its host, and pure ML-KEM counts as post-quantum ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+* **waf:** judge a request whose body never arrived on its head, and name the parser's reason in a body error ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+* **waf:** read the multipart boundary as RFC 9110 reads a parameter ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+* **wt-quic:** a client that leaves before its client indication is not refused ([337ccb7](https://github.com/PQCrypta/pqcrypta-proxy/commit/337ccb70775e0ac4047c58ad7005706c813607c2))
+
 ## [0.35.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.34.1...v0.35.0) (2026-12-11)
 
 
