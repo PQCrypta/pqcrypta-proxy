@@ -511,6 +511,21 @@ All responses automatically include these security headers. The `Server` header 
 | `check_key_permissions` | bool | `true` | Check TLS key file permissions |
 | `strict_key_permissions` | bool | `false` | Fail if key permissions are too permissive |
 
+### PQC Shadow Policy
+
+```toml
+[pqc.shadow]
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | bool | `true` | Enable end-to-end HNDL posture tracking and shadow PQC simulation |
+| `require_pq_kem` | bool | `true` | Require a hybrid or pure ML-KEM key exchange in shadow simulation |
+| `require_ech` | bool | `false` | Require Encrypted Client Hello (`accepted`) in shadow simulation |
+| `min_security_level` | u8 | `3` | Minimum NIST PQC level (1, 3, or 5) evaluated by shadow policy |
+| `require_origin_tls` | bool | `false` | Flag non-loopback plaintext backend connections in shadow policy |
+| `max_breakage_percent` | f64 | `5.0` | Maximum projected breakage percent considered safe to promote to hard enforcement |
+
 ### PQC KEM Algorithms
 
 | Algorithm | Security Level | Type | Description |
@@ -1260,6 +1275,46 @@ Route configuration for request matching and forwarding.
 | `allow_headers` | array[string] | `[]` | Allowed request headers |
 | `allow_credentials` | bool | `false` | Allow credentials (cookies, auth headers) |
 | `max_age` | u64 | `0` | Preflight cache max age (seconds) |
+
+---
+
+## Federated Security Mesh
+
+```toml
+[security_mesh]
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | bool | `false` | Enable HMAC-SHA256 authenticated UDP gossip for IP blocks, unblocks, JA4 bans, and spent nonces |
+| `node_id` | string | `""` | Stable node identifier in gossip envelopes (empty = hostname or generated ID) |
+| `listen_addr` | string | `"127.0.0.1:9443"` | Local `ip:port` UDP socket for inbound and outbound mesh frames |
+| `peers` | array[string] | `[]` | Peer `host:port` or `ip:port` endpoints to broadcast security deltas to |
+| `shared_secret` | string | `""` | Pre-shared HMAC-SHA256 cluster secret (at least 32 characters when enabled) |
+| `sync_interval_ms` | u64 | `250` | Periodic batch flush interval in milliseconds |
+| `max_batch_size` | usize | `64` | Maximum security deltas packed into a single gossip envelope |
+| `skew_tolerance_secs` | u64 | `60` | Maximum clock skew tolerated on inbound signed envelopes |
+| `propagate_nonces` | bool | `true` | Propagate SHA-256 digests of spent route-gate HMAC nonces across peers |
+
+---
+
+## Transport Steering
+
+```toml
+[transport_steering]
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | bool | `true` | Enable QUIC path telemetry steering across load balancer, cache, compression, and origin pooling |
+| `constrained_rtt_ms` | u64 | `150` | Path RTT (ms) above which a QUIC connection is classified as constrained |
+| `moderate_rtt_ms` | u64 | `60` | Path RTT (ms) above which a QUIC connection is classified as moderate |
+| `constrained_loss_permille` | u32 | `20` | Path packet loss (per-mille, e.g. `20` = 2.0%) classifying a link as constrained |
+| `steer_constrained_to_fastest` | bool | `true` | Steer non-affinity pool choices for constrained links to the fastest healthy server |
+| `swr_grace_secs` | u64 | `15` | Stale-While-Revalidate cache grace window (seconds) for constrained clients |
+| `boost_compression_on_constrained` | bool | `true` | Slightly raise compression quality on constrained links |
+| `speculative_prewarm` | bool | `true` | Speculatively warm an idle HTTP/1.1 connection on cold pool misses |
+| `prewarm_cooldown_secs` | u64 | `5` | Minimum cooldown (seconds) between speculative pre-warm dials per backend |
 
 ---
 

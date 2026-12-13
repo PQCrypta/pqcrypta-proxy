@@ -1052,41 +1052,87 @@ impl QuicListener {
                 fingerprint.ja4_hash.clone(),
                 Some(limit.to_string()),
             );
-            if let RateLimitResult::Limited {
-                retry_after_ms,
-                limit,
-                ..
-            } = advanced_rate_limiter.check(&route_ctx).await
-            {
-                warn!("HTTP/3 route limit {} exceeded for {}", limit, ip);
-                let response = http::Response::builder()
-                    .status(http::StatusCode::TOO_MANY_REQUESTS)
-                    .server_header(&config)
-                    .header(
-                        header::ALT_SVC,
-                        conn_headers.alt_svc(&config, host.as_deref()),
-                    )
-                    .header("retry-after", (retry_after_ms / 1000).to_string())
-                    .header("x-ratelimit-limit", limit.to_string())
-                    .header("x-ratelimit-remaining", "0")
-                    .body(())?;
-                respond_and_finish(&mut stream, response).await?;
-                log_h3_refusal(
-                    remote_addr,
-                    method,
-                    &path,
-                    host.as_deref(),
-                    referer,
-                    user_agent,
-                    fingerprint.ja3_hash.as_deref(),
-                    fingerprint.ja4_hash.as_deref(),
-                    start_time,
-                    429,
-                );
-                metrics
-                    .requests
-                    .request_end_full(429, start_time.elapsed(), 0, 0, Some(&path));
-                return Ok(());
+            let verdict = advanced_rate_limiter.check(&route_ctx).await;
+            match verdict {
+                RateLimitResult::Allowed => {}
+                RateLimitResult::Limited {
+                    retry_after_ms,
+                    limit,
+                    reason,
+                } => {
+                    warn!("HTTP/3 route limit {} exceeded for {}", limit, ip);
+                    let req_origin_route = request
+                        .headers()
+                        .get("origin")
+                        .and_then(|v| v.to_str().ok());
+                    let retry_secs = (retry_after_ms / 1000).max(1);
+                    let mut builder = http::Response::builder()
+                        .status(http::StatusCode::TOO_MANY_REQUESTS)
+                        .server_header(&config)
+                        .header(
+                            header::ALT_SVC,
+                            conn_headers.alt_svc(&config, host.as_deref()),
+                        )
+                        .header("retry-after", retry_secs.to_string())
+                        .header("x-ratelimit-limit", limit.to_string())
+                        .header("x-ratelimit-remaining", "0")
+                        .header(
+                            "x-ratelimit-reason",
+                            format!("{:?}", reason).to_ascii_lowercase(),
+                        );
+                    let cors = {
+                        let sc = security.config.read();
+                        crate::security::cors_refusal_headers(
+                            &sc.refusal_cors_origins,
+                            req_origin_route,
+                        )
+                    };
+                    for (k, v) in cors {
+                        builder = builder.header(k, v);
+                    }
+                    let response = builder.body(())?;
+                    respond_and_finish(&mut stream, response).await?;
+                    log_h3_refusal(
+                        remote_addr,
+                        method,
+                        &path,
+                        host.as_deref(),
+                        referer,
+                        user_agent,
+                        fingerprint.ja3_hash.as_deref(),
+                        fingerprint.ja4_hash.as_deref(),
+                        start_time,
+                        429,
+                    );
+                    metrics
+                        .requests
+                        .request_end_full(429, start_time.elapsed(), 0, 0, Some(&path));
+                    return Ok(());
+                }
+                RateLimitResult::Blocked { reason } => {
+                    warn!("HTTP/3 route limit refused {} (reason: {})", ip, reason);
+                    let response = http::Response::builder()
+                        .status(http::StatusCode::FORBIDDEN)
+                        .server_header(&config)
+                        .body(())?;
+                    respond_and_finish(&mut stream, response).await?;
+                    log_h3_refusal(
+                        remote_addr,
+                        method,
+                        &path,
+                        host.as_deref(),
+                        referer,
+                        user_agent,
+                        fingerprint.ja3_hash.as_deref(),
+                        fingerprint.ja4_hash.as_deref(),
+                        start_time,
+                        403,
+                    );
+                    metrics
+                        .requests
+                        .request_end_full(403, start_time.elapsed(), 0, 0, Some(&path));
+                    return Ok(());
+                }
             }
         }
 
@@ -1540,11 +1586,17 @@ impl QuicListener {
             let body_route_policy = route_policy.get_or_insert_with(|| {
                 resolve_route_policy(&security, &request, host.as_deref(), &path)
             });
+            let raw_path = request.uri().path();
+            let waf_path: Cow<'_, str> = if raw_path.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(raw_path.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(raw_path)
+            };
             let body_view = crate::security::SecurityRequestView {
                 ip,
                 peer_port: Some(remote_addr.port()),
                 method,
-                path: &path,
+                path: &waf_path,
                 query: request.uri().query().unwrap_or(""),
                 headers: body_head,
                 body: Some(&body),
@@ -1617,21 +1669,29 @@ impl QuicListener {
             return Ok(());
         }
 
-        // Resolve per-request ID and compression inputs once for both cache hits and misses.
+        // Resolve per-request ID, QUIC transport telemetry profile, and compression inputs once.
         let request_id =
             crate::request_id::header_name(&config.server.request_id_header).map(|name| {
                 let id = crate::request_id::resolve(request.headers(), &name);
                 (name, id)
             });
-        let comp_req = crate::compression::CompressionRequest::from_parts(
+        let transport_profile = crate::transport_steering::TransportProfile::from_quinn(
+            &quic,
+            conn_headers.pqc_enabled == "true",
+            request.headers().contains_key("x-tls-early-data"),
+        );
+        crate::transport_steering::shared().observe(&transport_profile);
+        let mut comp_req = crate::compression::CompressionRequest::from_parts(
             request.method(),
             &path,
             request.headers(),
             host.as_deref(),
         );
+        comp_req.boost_quality =
+            crate::transport_steering::shared().should_boost_compression(&transport_profile);
 
         // Shared response cache lookup (GET / HEAD), using the same lookup and
-        // compression pipeline as the TCP listener.
+        // compression pipeline as the TCP listener plus transport-aware SWR grace.
         let cache_plan = cache.plan(
             request.method(),
             request.headers(),
@@ -1639,11 +1699,21 @@ impl QuicListener {
             &path,
             request.uri().query(),
         );
+        let swr_grace = crate::transport_steering::shared().swr_grace(&transport_profile);
         let leading: Option<crate::cache::Leading> =
             if let Some(plan) = cache_plan.as_ref().filter(|plan| plan.lookup) {
-                let (cached, leading) = cache
-                    .lookup_response(plan, request.method(), &path, request.headers())
+                let (cached, leading, stale_swr) = cache
+                    .lookup_response_with_grace(
+                        plan,
+                        request.method(),
+                        &path,
+                        request.headers(),
+                        swr_grace,
+                    )
                     .await;
+                if stale_swr {
+                    crate::transport_steering::shared().record_swr_hit();
+                }
                 if let Some(mut response) = cached {
                     let status = response.status().as_u16();
                     debug!(
@@ -1731,7 +1801,7 @@ impl QuicListener {
             Option<Arc<crate::load_balancer::BackendServer>>,
         ) = {
             if let Some(pool) = load_balancer.get_pool(&route.backend) {
-                let ctx = SelectionContext::for_request(
+                let mut ctx = SelectionContext::for_request(
                     &pool,
                     &load_balancer.cookie_config,
                     request.headers(),
@@ -1740,6 +1810,7 @@ impl QuicListener {
                     host.as_deref().unwrap_or_default(),
                     request.uri().query(),
                 );
+                ctx.transport_tier = Some(transport_profile.tier);
                 let chosen = pool.select_queued(&ctx).await;
                 pool_choice = Some((Arc::clone(&pool), ctx));
                 match chosen {
@@ -1990,6 +2061,30 @@ impl QuicListener {
             }
         }
         let mut backend = with_route_timeout(backend, route.timeout_override_ms);
+
+        // End-to-end HNDL posture assessment & speculative pool pre-warming.
+        let effective_tls_mode = if backend.wants_tls() {
+            crate::config::TlsMode::Reencrypt
+        } else {
+            backend.tls_mode.clone()
+        };
+        crate::hndl_posture::shared().record_request(&crate::hndl_posture::PostureObservation {
+            host: host.as_deref().unwrap_or_default(),
+            route: route.name.as_deref().unwrap_or(route.backend.as_str()),
+            ja4: fingerprint.ja4_hash.as_deref(),
+            kex_group: handshake.kex_group.as_deref(),
+            ech: handshake.ech,
+            backend_address: &backend.address,
+            backend_tls_mode: effective_tls_mode,
+            is_post_quantum_kex: conn_headers.pqc_enabled == "true",
+        });
+        if crate::transport_steering::shared().try_claim_prewarm(&backend.name) {
+            let bp = Arc::clone(&backend_pool);
+            let prewarm_backend = backend.clone().into_owned();
+            tokio::spawn(async move {
+                bp.prewarm(&prewarm_backend).await;
+            });
+        }
 
         // Proxy to backend (include query string in path).
         // Use the streaming path for all requests: inspect content-type from response

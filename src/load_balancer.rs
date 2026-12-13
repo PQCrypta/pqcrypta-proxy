@@ -121,6 +121,8 @@ pub struct SelectionContext {
     /// algorithm needs (`BackendPool::hash_header_name`), so cloning the rest of
     /// them into every selection would be waste.
     pub hash_header: Option<String>,
+    /// Live QUIC link quality tier from transport telemetry (`None` over TCP).
+    pub transport_tier: Option<crate::transport_steering::NetworkTier>,
 }
 
 impl SelectionContext {
@@ -169,6 +171,7 @@ impl SelectionContext {
             cohort_header: header(canary.and_then(CanaryPoolConfig::cohort_header)),
             query: query.map(String::from),
             hash_header: header(pool.hash_header_name()),
+            transport_tier: None,
         }
     }
 }
@@ -1354,6 +1357,35 @@ impl BackendPool {
         if let Some(server) = self.check_sticky_session(ctx) {
             if server.has_capacity() {
                 return Some((server, None));
+            }
+        }
+
+        // Constrained QUIC link steering: for non-affinity, non-hash pools, prefer
+        // the lowest-latency non-ramping healthy backend over round-robin/random so
+        // packet-lossy clients don't hit sluggish origin members.
+        if ctx
+            .transport_tier
+            .is_some_and(|tier| crate::transport_steering::shared().should_steer_fastest(tier))
+            && self.affinity == AffinityMode::None
+            && !matches!(
+                self.algorithm.name(),
+                "ip_hash" | "uri_hash" | "least_response_time"
+            )
+            && !self.algorithm.name().starts_with("url_param:")
+            && !self.algorithm.name().starts_with("header:")
+        {
+            if let Some(fastest) = self
+                .get_healthy_servers()
+                .into_iter()
+                .filter(|s| s.ramp_factor().is_none())
+                .min_by_key(|s| {
+                    let conns = u64::from(s.active_connections.load(Ordering::Relaxed)).max(1);
+                    let rtt_us = s.avg_response_time_us.load(Ordering::Relaxed).max(1);
+                    conns.saturating_mul(rtt_us)
+                })
+            {
+                crate::transport_steering::shared().record_lb_fast_steer();
+                return Some((fastest, None));
             }
         }
 
@@ -3403,6 +3435,7 @@ mod tests {
             query: None,
             cohort_header: None,
             hash_header: None,
+            transport_tier: None,
         }
     }
 
@@ -4070,6 +4103,7 @@ mod reservation_and_rollback_tests {
             query: None,
             cohort_header: None,
             hash_header: None,
+            transport_tier: None,
         }
     }
 
@@ -4416,6 +4450,7 @@ mod rollout_tests {
             query: None,
             cohort_header: None,
             hash_header: None,
+            transport_tier: None,
         }
     }
 
@@ -4680,5 +4715,34 @@ mod rollout_tests {
         assert_eq!(ctx.canary_cookie.as_deref(), Some("c1"));
         assert_eq!(ctx.affinity_header.as_deref(), Some("t9"));
         assert_eq!(ctx.query.as_deref(), Some("q=1"));
+    }
+
+    #[test]
+    fn constrained_transport_tier_steers_round_robin_to_fastest_member() {
+        let cfg: BackendPoolConfig = toml::from_str(
+            r#"
+            name = "steer"
+            algorithm = "round_robin"
+            health_aware = true
+            [[servers]]
+            address = "127.0.0.1:9301"
+            [[servers]]
+            address = "127.0.0.1:9302"
+            "#,
+        )
+        .unwrap();
+        let pool = BackendPool::from_config(&cfg, &LoadBalancerConfig::default());
+        let slow = pool.member("127.0.0.1:9301").unwrap();
+        let fast = pool.member("127.0.0.1:9302").unwrap();
+        pool.record_response(&slow, Duration::from_millis(120), 200);
+        pool.record_response(&fast, Duration::from_millis(4), 200);
+
+        let ctx = SelectionContext {
+            transport_tier: Some(crate::transport_steering::NetworkTier::Constrained),
+            ..rollout_tests::ctx()
+        };
+        for _ in 0..5 {
+            assert_eq!(pool.select(&ctx).unwrap().server.id, fast.id);
+        }
     }
 }

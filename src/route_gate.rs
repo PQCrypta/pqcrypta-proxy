@@ -604,6 +604,9 @@ fn hmac_gate(cx: &GateContext<'_>) -> Option<GateOutcome> {
         );
         return refuse(StatusCode::UNAUTHORIZED);
     }
+    crate::security_mesh::notify_nonce_spent(
+        crate::tls_acceptor::HmacNonceStore::digest(nonce_val),
+    );
     None
 }
 

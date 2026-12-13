@@ -111,6 +111,8 @@ struct CacheEntry {
     /// (`max-age`, `s-maxage`, `Expires` or `public`); otherwise it is kept
     /// for the default lifetime, and only for requests without credentials.
     explicit: bool,
+    /// Whether `must-revalidate` or `proxy-revalidate` forbids stale grace serving.
+    must_revalidate: bool,
     /// What the entry counts for against the cache's size
     cost: usize,
     /// Which insertion of its key this is; a queue slot names it, so a slot
@@ -137,6 +139,22 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(10);
 impl CacheEntry {
     fn is_expired(&self) -> bool {
         Instant::now() >= self.expires_at
+    }
+
+    fn is_within_grace(&self, grace: Duration) -> bool {
+        !self.must_revalidate
+            && !grace.is_zero()
+            && Instant::now() < self.expires_at.saturating_add(grace)
+    }
+}
+
+trait SaturatingAddInstant {
+    fn saturating_add(self, dur: Duration) -> Self;
+}
+
+impl SaturatingAddInstant for Instant {
+    fn saturating_add(self, dur: Duration) -> Self {
+        self.checked_add(dur).unwrap_or(self)
     }
 }
 
@@ -192,6 +210,13 @@ pub enum CacheLookup {
         /// Seconds elapsed since the entry was stored (for the `Age` header)
         age_secs: u64,
     },
+    /// Stale cache hit within transport-aware SWR grace window
+    StaleHit {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+        age_secs: u64,
+    },
     /// Conditional request — resource not modified, return 304
     NotModified {
         etag: Option<String>,
@@ -213,6 +238,7 @@ struct CacheControlDirectives {
     no_cache: bool,
     is_private: bool,
     is_public: bool,
+    must_revalidate: bool,
     max_age: Option<u64>,
     s_maxage: Option<u64>,
 }
@@ -240,6 +266,8 @@ impl CacheControlDirectives {
                 self.is_private = true;
             } else if part == "public" {
                 self.is_public = true;
+            } else if part == "must-revalidate" || part == "proxy-revalidate" {
+                self.must_revalidate = true;
             } else if let Some(val) = part.strip_prefix("max-age=") {
                 self.max_age = val.trim_matches('"').parse::<u64>().ok();
             } else if let Some(val) = part.strip_prefix("s-maxage=") {
@@ -580,17 +608,45 @@ impl ResponseCache {
         path: &str,
         request_headers: &HeaderMap,
     ) -> (Option<Response<Body>>, Option<Leading>) {
+        let (stored, leading, _) = self
+            .lookup_response_with_grace(plan, method, path, request_headers, Duration::ZERO)
+            .await;
+        (stored, leading)
+    }
+
+    /// Cache lookup supporting an optional Stale-While-Revalidate grace window
+    /// for constrained transports. Returns `(response, leading, is_stale_swr)`.
+    pub async fn lookup_response_with_grace(
+        &self,
+        plan: &CachePlan,
+        method: &Method,
+        path: &str,
+        request_headers: &HeaderMap,
+        swr_grace: Duration,
+    ) -> (Option<Response<Body>>, Option<Leading>, bool) {
         let conditional =
             |name: HeaderName| request_headers.get(name).and_then(|v| v.to_str().ok());
-        let (found, leading) = self
-            .lookup(
-                plan,
-                method,
-                path,
-                conditional(header::IF_NONE_MATCH),
-                conditional(header::IF_MODIFIED_SINCE),
-            )
-            .await;
+        let first = self.get_for_with_grace(
+            &plan.key,
+            plan.credentialed,
+            conditional(header::IF_NONE_MATCH),
+            conditional(header::IF_MODIFIED_SINCE),
+            swr_grace,
+        );
+        let (found, leading) = match first {
+            CacheLookup::Miss if plan.lookup => {
+                self.lookup(
+                    plan,
+                    method,
+                    path,
+                    conditional(header::IF_NONE_MATCH),
+                    conditional(header::IF_MODIFIED_SINCE),
+                )
+                .await
+            }
+            other => (other, None),
+        };
+        let mut stale_swr = false;
         let stored = match found {
             CacheLookup::Hit {
                 status,
@@ -604,6 +660,22 @@ impl ResponseCache {
                 body,
                 age_secs,
             )),
+            CacheLookup::StaleHit {
+                status,
+                headers,
+                body,
+                age_secs,
+            } => {
+                stale_swr = true;
+                Some(hit_response_with_mode(
+                    *method == Method::HEAD,
+                    status,
+                    &headers,
+                    body,
+                    age_secs,
+                    true,
+                ))
+            }
             CacheLookup::NotModified {
                 etag,
                 last_modified,
@@ -617,7 +689,7 @@ impl ResponseCache {
             )),
             CacheLookup::Miss => None,
         };
-        (stored, leading)
+        (stored, leading, stale_swr)
     }
 
     /// Look up a response for a request without credentials.
@@ -641,6 +713,25 @@ impl ResponseCache {
         if_none_match: Option<&str>,
         if_modified_since: Option<&str>,
     ) -> CacheLookup {
+        self.get_for_with_grace(
+            key,
+            credentialed,
+            if_none_match,
+            if_modified_since,
+            Duration::ZERO,
+        )
+    }
+
+    /// Look up an entry, allowing recently expired responses within `swr_grace`
+    /// when `must-revalidate` is absent.
+    pub fn get_for_with_grace(
+        &self,
+        key: &str,
+        credentialed: bool,
+        if_none_match: Option<&str>,
+        if_modified_since: Option<&str>,
+        swr_grace: Duration,
+    ) -> CacheLookup {
         if !self.config.enabled {
             return CacheLookup::Miss;
         }
@@ -649,7 +740,9 @@ impl ResponseCache {
             return CacheLookup::Miss;
         };
 
-        if entry.is_expired() {
+        let expired = entry.is_expired();
+        let stale_hit = expired && entry.is_within_grace(swr_grace);
+        if expired && !stale_hit {
             // The map's guard goes before `queues` is taken (see the type).
             drop(entry);
             self.remove_expired(key);
@@ -713,16 +806,26 @@ impl ResponseCache {
         }
 
         debug!(
-            "Cache HIT: {} (age {}s, {} bytes)",
+            "Cache {}: {} (age {}s, {} bytes)",
+            if stale_hit { "STALE-SWR" } else { "HIT" },
             key,
             age_secs,
             entry.body.len()
         );
-        CacheLookup::Hit {
-            status: entry.status,
-            headers: entry.headers.clone(),
-            body: entry.body.clone(),
-            age_secs,
+        if stale_hit {
+            CacheLookup::StaleHit {
+                status: entry.status,
+                headers: entry.headers.clone(),
+                body: entry.body.clone(),
+                age_secs,
+            }
+        } else {
+            CacheLookup::Hit {
+                status: entry.status,
+                headers: entry.headers.clone(),
+                body: entry.body.clone(),
+                age_secs,
+            }
         }
     }
 
@@ -987,6 +1090,7 @@ impl ResponseCache {
                     .checked_add(ttl)
                     .unwrap_or_else(|| now + Duration::from_secs(DELTA_SECONDS_MAX)),
                 explicit,
+                must_revalidate: directives.must_revalidate,
                 cost,
                 id: self.next_id.fetch_add(1, Ordering::Relaxed),
                 freq: AtomicU8::new(0),
@@ -1130,12 +1234,13 @@ impl ResponseCache {
     /// Matches exact hostname or any subdomain of an entry that starts with `.`
     /// (e.g., ".example.com" excludes "api.example.com" and "www.example.com").
     pub fn is_excluded_host(&self, host: &str) -> bool {
-        let host = crate::config::host_without_port(host);
+        let host = crate::config::host_without_port(host).to_ascii_lowercase();
         self.config.excluded_hosts.iter().any(|h| {
-            if h.starts_with('.') {
-                host.ends_with(h.as_str()) || host == &h[1..]
+            let h = h.to_ascii_lowercase();
+            if let Some(suffix) = h.strip_prefix('.') {
+                host.ends_with(&h) || host == suffix
             } else {
-                host == h.as_str()
+                host == h
             }
         })
     }
@@ -1233,8 +1338,11 @@ impl ResponseCache {
     /// host when building the key, and an operator typing `Example.com` should
     /// not silently purge nothing.
     pub fn purge_host(&self, host: &str) -> usize {
-        let needle = format!("|{}|", host.to_lowercase());
-        let n = self.purge_where(|key| key.contains(&needle));
+        let host_lower = host.to_ascii_lowercase();
+        let n = self.purge_where(|key| {
+            // key is METHOD|host|path — match the host field exactly.
+            key.splitn(3, '|').nth(1) == Some(host_lower.as_str())
+        });
         info!("Cache purged for host {host}: {n} entries");
         n
     }
@@ -1271,8 +1379,13 @@ impl ResponseCache {
 
     /// Drop one host's entry for one exact path, across every method.
     pub fn purge_url(&self, host: &str, path: &str) -> usize {
-        let needle = format!("|{}|{}", host.to_lowercase(), path);
-        let n = self.purge_where(|key| key.ends_with(&needle));
+        let host_lower = host.to_ascii_lowercase();
+        let n = self.purge_where(|key| {
+            // key is METHOD|host|path
+            let mut parts = key.splitn(3, '|');
+            parts.next();
+            parts.next() == Some(host_lower.as_str()) && parts.next() == Some(path)
+        });
         info!("Cache purged {host}{path}: {n} entries");
         n
     }
@@ -1403,6 +1516,17 @@ pub fn hit_response(
     body: Bytes,
     age_secs: u64,
 ) -> Response<Body> {
+    hit_response_with_mode(is_head, status, headers, body, age_secs, false)
+}
+
+fn hit_response_with_mode(
+    is_head: bool,
+    status: u16,
+    headers: &[(String, String)],
+    body: Bytes,
+    age_secs: u64,
+    stale_swr: bool,
+) -> Response<Body> {
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     let mut builder = Response::builder().status(status_code);
     for (k, v) in headers {
@@ -1416,7 +1540,10 @@ pub fn hit_response(
     builder = builder
         .header("content-length", body.len().to_string())
         .header("age", age_secs.to_string())
-        .header("x-cache", "HIT");
+        .header("x-cache", if stale_swr { "STALE-SWR" } else { "HIT" });
+    if stale_swr {
+        builder = builder.header("warning", "110 - \"Response is Stale\"");
+    }
     let resp_body = if is_head {
         Body::empty()
     } else {
@@ -2425,5 +2552,76 @@ mod purge_tests {
         );
         a.purge_all();
         assert_eq!(b.stats().0, 0);
+    }
+
+    #[test]
+    fn excluded_hosts_matches_case_and_port_insensitively() {
+        let cfg = ResponseCacheConfig {
+            enabled: true,
+            excluded_hosts: vec!["Admin.Example.COM".into(), ".Internal.Local".into()],
+            ..Default::default()
+        };
+        let c = ResponseCache::new(&cfg);
+        assert!(c.is_excluded_host("admin.example.com"));
+        assert!(c.is_excluded_host("ADMIN.EXAMPLE.COM:8443"));
+        assert!(c.is_excluded_host("api.internal.local:443"));
+        assert!(c.is_excluded_host("INTERNAL.LOCAL"));
+        assert!(!c.is_excluded_host("notinternal.local"));
+    }
+
+    #[test]
+    fn host_and_url_purge_match_exact_key_fields() {
+        let c = cache();
+        seed(&c, "GET", "pqcrypta.com", "/proxy/|pqpdf.com|/robots.txt");
+        seed(&c, "GET", "pqpdf.com", "/robots.txt");
+
+        assert_eq!(c.purge_url("pqpdf.com", "/robots.txt"), 1);
+        assert_eq!(c.stats().0, 1);
+
+        assert_eq!(c.purge_host("pqpdf.com"), 0);
+        assert_eq!(c.stats().0, 1);
+    }
+
+    #[test]
+    fn swr_grace_serves_expired_without_must_revalidate() {
+        let cfg = ResponseCacheConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let c = ResponseCache::new(&cfg);
+        c.put(
+            "GET|example.com|/feed",
+            200,
+            &[("cache-control".into(), "max-age=1".into())],
+            Bytes::from_static(b"fresh-body"),
+        );
+        if let Some(mut entry) = c.store.get_mut("GET|example.com|/feed") {
+            let created = entry.created_at;
+            entry.expires_at = created;
+        }
+        assert!(matches!(
+            c.get_for("GET|example.com|/feed", false, None, None),
+            CacheLookup::Miss
+        ));
+        c.put(
+            "GET|example.com|/feed",
+            200,
+            &[("cache-control".into(), "max-age=1".into())],
+            Bytes::from_static(b"fresh-body"),
+        );
+        if let Some(mut entry) = c.store.get_mut("GET|example.com|/feed") {
+            let created = entry.created_at;
+            entry.expires_at = created;
+        }
+        assert!(matches!(
+            c.get_for_with_grace(
+                "GET|example.com|/feed",
+                false,
+                None,
+                None,
+                Duration::from_secs(10)
+            ),
+            CacheLookup::StaleHit { .. }
+        ));
     }
 }

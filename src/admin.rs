@@ -340,6 +340,11 @@ impl AdminServer {
             .route("/moq/sessions", get(moq_sessions_handler))
             .route("/moq/tracks", get(moq_tracks_handler))
             .route("/moq/namespaces", get(moq_namespaces_handler))
+            .route("/pqc/posture", get(pqc_posture_handler))
+            .route("/pqc/shadow/reset", post(pqc_shadow_reset_handler))
+            .route("/mesh/status", get(mesh_status_handler))
+            .route("/mesh/sync", post(mesh_sync_handler))
+            .route("/steering", get(steering_handler))
             .layer(axum::middleware::from_fn_with_state(
                 auth_state,
                 auth_middleware,
@@ -2547,6 +2552,73 @@ async fn waf_explain_handler(
         "body_bytes_inspected": body.as_ref().map_or(0, Vec::len),
         "rules_loaded": waf.rule_count(),
     })))
+}
+
+async fn pqc_posture_handler() -> Json<crate::hndl_posture::HndlPostureReport> {
+    Json(crate::hndl_posture::shared().report())
+}
+
+async fn pqc_shadow_reset_handler(
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AdminState>>,
+) -> Json<serde_json::Value> {
+    crate::hndl_posture::shared().reset();
+    if let Some(ref logger) = state.audit_logger {
+        logger.log(AuditEvent::AdminAction {
+            ip: remote_addr.ip().to_string(),
+            action: "pqc_shadow_reset".to_string(),
+            success: true,
+            detail: None,
+        });
+    }
+    Json(serde_json::json!({
+        "success": true,
+        "message": "HNDL posture & shadow PQC telemetry reset",
+    }))
+}
+
+async fn mesh_status_handler() -> Json<crate::security_mesh::MeshStatusReport> {
+    Json(crate::security_mesh::shared().status())
+}
+
+async fn mesh_sync_handler(
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AdminState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let active_blocks = state
+        .security
+        .as_ref()
+        .map_or(0, |sec| sec.blocked_ips.len());
+    match crate::security_mesh::shared()
+        .trigger_sync(active_blocks)
+        .await
+    {
+        Ok(peers_notified) => {
+            if let Some(ref logger) = state.audit_logger {
+                logger.log(AuditEvent::AdminAction {
+                    ip: remote_addr.ip().to_string(),
+                    action: "mesh_sync".to_string(),
+                    success: true,
+                    detail: Some(format!("peers_notified={peers_notified}")),
+                });
+            }
+            Ok(Json(serde_json::json!({
+                "success": true,
+                "peers_notified": peers_notified,
+            })))
+        }
+        Err(reason) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "success": false,
+                "error": reason,
+            })),
+        )),
+    }
+}
+
+async fn steering_handler() -> Json<crate::transport_steering::TransportSteeringReport> {
+    Json(crate::transport_steering::shared().snapshot())
 }
 
 /// The public `/health`: liveness, and nothing else about the node

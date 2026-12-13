@@ -3793,14 +3793,25 @@ async fn proxy_handler(
                     "Rate limit exceeded for this endpoint",
                 )
                     .into_response();
+                let retry_secs = (retry_after_ms / 1000).max(1);
+                let req_origin = headers.get("origin").and_then(|v| v.to_str().ok());
+                let cors = {
+                    let sc = state.security.config.read();
+                    crate::security::cors_refusal_headers(&sc.refusal_cors_origins, req_origin)
+                };
                 let h = resp.headers_mut();
-                if let Ok(v) = HeaderValue::from_str(&(retry_after_ms / 1000).to_string()) {
+                if let Ok(v) = HeaderValue::from_str(&retry_secs.to_string()) {
                     h.insert("retry-after", v);
                 }
                 if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
                     h.insert("x-ratelimit-limit", v);
                 }
                 h.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+                for (k, v) in cors {
+                    if let Ok(hv) = HeaderValue::from_str(&v) {
+                        h.insert(k, hv);
+                    }
+                }
                 return resp;
             }
         }
@@ -4065,6 +4076,23 @@ async fn proxy_handler(
                 "Invalid backend configuration",
             )
                 .into_response();
+        }
+
+        // End-to-end HNDL cryptographic posture assessment across TCP listeners.
+        {
+            let h_val = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+            crate::hndl_posture::shared().record_request(
+                &crate::hndl_posture::PostureObservation {
+                    host: &host,
+                    route: route.name.as_deref().unwrap_or(route.backend.as_str()),
+                    ja4: h_val("x-ja4-hash"),
+                    kex_group: h_val("x-tls-group"),
+                    ech: h_val("x-tls-ech").unwrap_or("not-offered"),
+                    backend_address,
+                    backend_tls_mode: tls_mode.clone(),
+                    is_post_quantum_kex: h_val("x-pqc-enabled") == Some("true"),
+                },
+            );
         }
 
         debug!(

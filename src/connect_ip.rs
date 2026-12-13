@@ -204,7 +204,7 @@ pub async fn destinations(
     let mut allowed: BTreeMap<IpAddr, Option<BTreeSet<u16>>> = BTreeMap::new();
     let mut resolved: HashMap<String, Vec<IpAddr>> = HashMap::new();
     for entry in &masque.allowed_targets {
-        let Some((host, port)) = entry.rsplit_once(':') else {
+        let Some((host, port)) = MasqueConfig::split_target(entry) else {
             continue;
         };
         // An address range is what a route names: "any host" has none
@@ -1292,6 +1292,16 @@ mod tests {
         assert_eq!(
             destinations(&private, &any, client).await,
             Err(Refusal::Scope)
+        );
+        // Bracketed IPv6 literals are unbracketed rather than fed to DNS as "[...]"
+        let v6_masque = MasqueConfig {
+            enabled: true,
+            allowed_targets: vec!["[2606:4700:4700::1111]:443".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            destinations(&v6_masque, &any, client).await.unwrap(),
+            vec![dest("2606:4700:4700::1111", &[443])]
         );
     }
 

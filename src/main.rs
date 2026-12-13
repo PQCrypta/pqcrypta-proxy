@@ -647,9 +647,13 @@ async fn run() -> anyhow::Result<()> {
     } else {
         warn!("OpenSSL allocates through its own allocator: it had allocated before main could route it");
     }
-    // What a classical key exchange means on every listener (pqc_policy.rs).
+    // What a classical key exchange means on every listener (pqc_policy.rs),
+    // plus shadow HNDL telemetry, cross-layer transport steering, and federated security mesh.
     pqcrypta_proxy::pqc_policy::configure(&config.pqc);
     pqcrypta_proxy::pqc_policy::set_audit_logger(audit_logger.clone());
+    pqcrypta_proxy::hndl_posture::configure(&config.pqc.shadow);
+    pqcrypta_proxy::transport_steering::configure(&config.transport_steering);
+    pqcrypta_proxy::security_mesh::configure(&config.security_mesh);
 
     // One advanced rate limiter for the process: every TCP listener, every QUIC
     // port and the admin API. Each listener used to build its own, so a client
@@ -1068,6 +1072,9 @@ async fn run() -> anyhow::Result<()> {
                     );
                     pqcrypta_proxy::host_names::watch("masque", new_config.masque.client_names());
                     pqcrypta_proxy::pqc_policy::configure(&new_config.pqc);
+                    pqcrypta_proxy::hndl_posture::configure(&new_config.pqc.shadow);
+                    pqcrypta_proxy::transport_steering::configure(&new_config.transport_steering);
+                    pqcrypta_proxy::security_mesh::configure(&new_config.security_mesh);
                     pqcrypta_proxy::http_listener::passthrough::configure(&new_config);
                     pqcrypta_proxy::backend_limits::configure(&new_config);
                     pqcrypta_proxy::cache::shared(&new_config.cache)
@@ -1404,6 +1411,17 @@ async fn run() -> anyhow::Result<()> {
         passthrough_shutdown_rx,
     );
     redirect_shutdown_senders.push(passthrough_shutdown_tx);
+
+    if config.security_mesh.enabled {
+        let (mesh_shutdown_tx, mesh_shutdown_rx) = tokio::sync::watch::channel(());
+        redirect_shutdown_senders.push(mesh_shutdown_tx);
+        let mesh_security = security_state.clone();
+        tokio::spawn(async move {
+            pqcrypta_proxy::security_mesh::shared()
+                .run_loop(mesh_security, mesh_shutdown_rx)
+                .await;
+        });
+    }
 
     // Start HTTPS reverse proxy listeners (TCP) on all ports
     // Priority: PQC+fingerprinting > fingerprinting-only > PQC-only > standard rustls

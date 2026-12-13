@@ -161,6 +161,15 @@ impl MetricsRegistry {
         // QUIC address validation (quic_retry.rs)
         crate::quic_retry::export_prometheus(&mut output);
 
+        // End-to-end HNDL posture & shadow PQC metrics
+        crate::hndl_posture::shared().export_prometheus(&mut output);
+
+        // Cross-layer QUIC transport steering metrics
+        crate::transport_steering::shared().export_prometheus(&mut output);
+
+        // Federated edge security mesh metrics
+        crate::security_mesh::shared().export_prometheus(&mut output);
+
         // The process's memory against its cgroup's limits
         export_memory(&mut output, &crate::memory_pressure::snapshot());
 

@@ -954,11 +954,15 @@ impl FingerprintExtractor {
                             ja3_hash, client_ip
                         );
                     }
+                    let dur = Duration::from_secs(config.malicious_block_duration_secs);
                     security.block_ip(
                         client_ip,
                         BlockReason::SuspiciousFingerprint,
-                        Some(Duration::from_secs(config.malicious_block_duration_secs)),
+                        Some(dur),
                     );
+                    if let Some(ref ja4) = ja4_hash {
+                        crate::security_mesh::notify_ja4_ban(ja4, "malicious_fingerprint", dur);
+                    }
                     false
                 }
                 FingerprintClass::Malicious => {

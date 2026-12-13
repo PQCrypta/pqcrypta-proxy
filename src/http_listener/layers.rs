@@ -762,8 +762,10 @@ pub(super) async fn advanced_rate_limit_middleware(
 
             let resp_headers = response.headers_mut();
 
+            let retry_secs = (retry_after_ms / 1000).max(1);
+
             // Standard rate limit headers
-            if let Ok(v) = HeaderValue::from_str(&(retry_after_ms / 1000).to_string()) {
+            if let Ok(v) = HeaderValue::from_str(&retry_secs.to_string()) {
                 resp_headers.insert("retry-after", v);
             }
             if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
@@ -776,7 +778,7 @@ pub(super) async fn advanced_rate_limit_middleware(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs()
-                + (retry_after_ms / 1000);
+                + retry_secs;
             if let Ok(v) = HeaderValue::from_str(&reset_time.to_string()) {
                 resp_headers.insert("x-ratelimit-reset", v);
             }

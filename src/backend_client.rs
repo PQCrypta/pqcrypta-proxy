@@ -981,6 +981,23 @@ where
         }
     }
 
+    /// Store an already-handshaked HTTP/1.1 connection in the idle pool without
+    /// exceeding `max_idle`. Used by speculative pre-warming when the pool is cold.
+    pub async fn prewarm(&self, backend: &BackendConfig) {
+        let Ok(origin) = self.origin(backend) else {
+            return;
+        };
+        if origin.wire != Wire::Http1 || !origin.pooling {
+            return;
+        }
+        if !origin.idle.lock().is_empty() {
+            return;
+        }
+        if let Ok(tx) = Box::pin(self.connect(&origin)).await {
+            origin.put(tx, None);
+        }
+    }
+
     /// The pool for `backend`, created on first use and rebuilt if the
     /// backend's address or transport has changed under the same name.
     fn origin(&self, backend: &BackendConfig) -> anyhow::Result<Arc<Origin<B>>> {

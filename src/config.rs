@@ -243,6 +243,12 @@ pub struct ProxyConfig {
     /// listener and at a WebTransport path
     #[serde(default)]
     pub moq: MoqConfig,
+    /// Federated edge security gossip mesh ([security_mesh])
+    #[serde(default)]
+    pub security_mesh: crate::security_mesh::SecurityMeshConfig,
+    /// Cross-layer QUIC transport-aware backend steering ([transport_steering])
+    #[serde(default)]
+    pub transport_steering: crate::transport_steering::TransportSteeringConfig,
 }
 
 /// Current config schema version supported by this binary
@@ -942,6 +948,8 @@ impl Default for ProxyConfig {
             doh: DohConfig::default(),
             doq: DoqConfig::default(),
             moq: MoqConfig::default(),
+            security_mesh: crate::security_mesh::SecurityMeshConfig::default(),
+            transport_steering: crate::transport_steering::TransportSteeringConfig::default(),
         }
     }
 }
@@ -1170,10 +1178,25 @@ impl MasqueConfig {
                 || listed(&self.private_target_clients))
     }
 
+    /// Split a `host:port` target rule (supporting bracketed IPv6 literals
+    /// like `[2001:db8::1]:443`) into unbracketed host and port strings.
+    pub fn split_target(entry: &str) -> Option<(&str, &str)> {
+        let (h, p) = entry.rsplit_once(':')?;
+        let h = h
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(h);
+        Some((h, p))
+    }
+
     /// Returns true if the given target host/port is permitted by the allowlist.
     pub fn is_target_allowed(&self, host: &str, port: u16) -> bool {
+        let host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
         self.allowed_targets.iter().any(|entry| {
-            let Some((h, p)) = entry.rsplit_once(':') else {
+            let Some((h, p)) = Self::split_target(entry) else {
                 return false;
             };
             let host_ok = h == "*" || h.eq_ignore_ascii_case(host);
@@ -2394,6 +2417,9 @@ pub struct PqcConfig {
     /// Fail startup if key permissions are insecure (vs just warning)
     #[serde(default)]
     pub strict_key_permissions: bool,
+    /// Shadow PQC enforcement simulation & HNDL posture tracking (`[pqc.shadow]`)
+    #[serde(default)]
+    pub shadow: crate::hndl_posture::PqcShadowPolicy,
 }
 
 fn default_min_security_level() -> u8 {
@@ -2429,6 +2455,7 @@ impl Default for PqcConfig {
             verify_provider: true,
             check_key_permissions: true,
             strict_key_permissions: false,
+            shadow: crate::hndl_posture::PqcShadowPolicy::default(),
         }
     }
 }
@@ -4590,7 +4617,6 @@ pub const RESTART_BOUND_SETTINGS: &[&str] = &[
     "admin.require_loopback",
     "http_redirect.enabled",
     "http_redirect.port",
-    "passthrough_routes",
     "logging",
     "otel",
     "ocsp",
@@ -4599,6 +4625,8 @@ pub const RESTART_BOUND_SETTINGS: &[&str] = &[
     "conformance",
     "doh",
     "load_balancer",
+    "security_mesh.enabled",
+    "security_mesh.listen_addr",
 ];
 
 /// Which of [`RESTART_BOUND_SETTINGS`] differ between two configurations.
@@ -5538,6 +5566,38 @@ impl ProxyConfig {
                 "pqc.downgrade_action = \"{}\" is not one of \"allow\", \"log\", \"block\"",
                 self.pqc.downgrade_action
             ));
+        }
+
+        if ![1, 3, 5].contains(&self.pqc.shadow.min_security_level) {
+            return Err(anyhow::anyhow!(
+                "pqc.shadow.min_security_level = {} is not a NIST level; use 1, 3 or 5",
+                self.pqc.shadow.min_security_level
+            ));
+        }
+        if !self.pqc.shadow.max_breakage_percent.is_finite()
+            || !(0.0..=100.0).contains(&self.pqc.shadow.max_breakage_percent)
+        {
+            return Err(anyhow::anyhow!(
+                "pqc.shadow.max_breakage_percent must be between 0.0 and 100.0"
+            ));
+        }
+        if self.security_mesh.enabled {
+            if self.security_mesh.shared_secret.len() < MIN_SECRET_CHARS {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.shared_secret must be at least {} characters when security_mesh is enabled",
+                    MIN_SECRET_CHARS
+                ));
+            }
+            self.security_mesh
+                .listen_addr
+                .parse::<std::net::SocketAddr>()
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "security_mesh.listen_addr {:?} is not ip:port: {}",
+                        self.security_mesh.listen_addr,
+                        e
+                    )
+                })?;
         }
 
         // [pqc] group settings that contradict each other or name nothing.
@@ -7619,5 +7679,18 @@ mod pool_validation_tests {
         assert!(validate_retry_on(None).is_ok());
         assert!(validate_retry_on(Some(&["connect-failure".into(), "5XX".into()])).is_ok());
         assert!(validate_retry_on(Some(&["connect_failure".into()])).is_err());
+    }
+
+    #[test]
+    fn masque_allowed_targets_supports_ipv6_brackets() {
+        let masque = MasqueConfig {
+            enabled: true,
+            allowed_targets: vec!["[2001:db8::1]:443".into(), "[::1]:*".into()],
+            ..Default::default()
+        };
+        assert!(masque.is_target_allowed("2001:db8::1", 443));
+        assert!(masque.is_target_allowed("[2001:db8::1]", 443));
+        assert!(!masque.is_target_allowed("2001:db8::1", 80));
+        assert!(masque.is_target_allowed("::1", 8080));
     }
 }

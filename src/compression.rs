@@ -1118,6 +1118,8 @@ pub struct CompressionRequest {
     pub host: Option<String>,
     pub path: String,
     pub skip_for_breach: bool,
+    /// Raised by cross-layer transport steering for constrained QUIC links.
+    pub boost_quality: bool,
 }
 
 /// Combine every `Accept-Encoding` header field per RFC 9110 §5.3 without
@@ -1163,6 +1165,7 @@ impl CompressionRequest {
                 .filter(|h| !h.is_empty()),
             path: path.to_string(),
             skip_for_breach: exposes_secrets_to_compression(headers),
+            boost_quality: false,
         }
     }
 }
@@ -1395,10 +1398,20 @@ pub async fn compress_response(
     response: Response,
     state: &CompressionState,
 ) -> Response {
-    let config = &state.config;
-    if !config.enabled || req.skip_for_breach {
+    let boosted;
+    let config = if !state.config.enabled || req.skip_for_breach {
         return response;
-    }
+    } else if req.boost_quality {
+        boosted = CompressionConfig {
+            brotli_quality: state.config.brotli_quality.saturating_add(2).min(6),
+            zstd_level: state.config.zstd_level.saturating_add(2).min(6),
+            gzip_level: state.config.gzip_level.saturating_add(1).min(7),
+            ..state.config.clone()
+        };
+        &boosted
+    } else {
+        &state.config
+    };
 
     let status = response.status();
     if req.is_head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {

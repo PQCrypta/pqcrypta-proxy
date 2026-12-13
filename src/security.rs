@@ -448,6 +448,8 @@ pub enum BlockReason {
     GeoBlocked,
     /// Synced from database blocklist
     DatabaseSync,
+    /// Propagated from a federated peer via the security gossip mesh
+    MeshGossip,
 }
 
 /// Entry from the database-synced blocklist JSON file
@@ -1786,6 +1788,49 @@ impl SecurityState {
                 block_count,
             },
         );
+
+        if !matches!(
+            reason,
+            BlockReason::Configured | BlockReason::DatabaseSync | BlockReason::MeshGossip
+        ) && !crate::startup_verify::is_probe_source(&ip.to_string())
+        {
+            crate::security_mesh::notify_ip_block(ip, reason, duration, detail);
+        }
+    }
+
+    /// Apply an IP block received from a federated security mesh peer without re-emitting it.
+    pub fn apply_mesh_block(&self, ip: IpAddr, duration: Duration, detail: Option<&str>) {
+        if self.is_trusted(&ip) || crate::startup_verify::is_probe_source(&ip.to_string()) {
+            return;
+        }
+        let now = Instant::now();
+        let expires_at = Some(now + duration);
+        if let Some(current) = self.blocked_ips.get(&ip) {
+            let covered = match current.expires_at {
+                None => true,
+                Some(ends) => ends >= now + duration,
+            };
+            if covered {
+                return;
+            }
+        }
+        if let Some(detail) = detail {
+            debug!("SecurityMesh blocking {} ({})", ip, detail);
+        }
+        self.blocked_ips.insert(
+            ip,
+            BlockedIpInfo {
+                blocked_at: now,
+                expires_at,
+                reason: BlockReason::MeshGossip,
+                block_count: 1,
+            },
+        );
+    }
+
+    /// Remove an IP from the local blocklist at a mesh peer's request without re-emitting it.
+    pub fn apply_mesh_unblock(&self, ip: IpAddr) -> usize {
+        self.unblock_ip_inner(ip, false)
     }
 
     /// Remove an IP from the in-memory blocklist, including any CIDR entry that
@@ -1796,6 +1841,10 @@ impl SecurityState {
     /// blocked in memory: the row stops being synced, but the running proxy keeps
     /// the entry until it expires. Removing it here takes effect immediately.
     pub fn unblock_ip(&self, ip: IpAddr) -> usize {
+        self.unblock_ip_inner(ip, true)
+    }
+
+    fn unblock_ip_inner(&self, ip: IpAddr, notify_mesh: bool) -> usize {
         let mut removed = 0;
         if self.blocked_ips.remove(&ip).is_some() {
             removed += 1;
@@ -1806,6 +1855,9 @@ impl SecurityState {
         removed += before - cidrs.len();
         if removed > 0 {
             info!("Unblocked IP {} ({} entry/entries removed)", ip, removed);
+            if notify_mesh && !crate::startup_verify::is_probe_source(&ip.to_string()) {
+                crate::security_mesh::notify_ip_unblock(ip);
+            }
         }
         removed
     }
@@ -1822,18 +1874,31 @@ impl SecurityState {
         self.connection_rates.remove(&ip);
     }
 
-    /// The synced fingerprint ban that refuses `ja4` from `ip`, if one does.
+    /// The synced or mesh-gossiped fingerprint ban that refuses `ja4` from `ip`, if one does.
     pub fn ja4_ban(&self, ip: IpAddr, ja4: &str) -> Option<BlockedIpInfo> {
-        let bans = self.synced_ja4.get(ja4)?;
         let now = Instant::now();
-        bans.iter()
-            .find(|(net, expires)| {
-                expires.is_none_or(|at| at > now) && net.is_none_or(|net| net.contains(&ip))
-            })
+        if let Some(bans) = self.synced_ja4.get(ja4) {
+            if let Some(info) = bans
+                .iter()
+                .find(|(net, expires)| {
+                    expires.is_none_or(|at| at > now) && net.is_none_or(|net| net.contains(&ip))
+                })
+                .map(|(_, expires)| BlockedIpInfo {
+                    blocked_at: now,
+                    expires_at: *expires,
+                    reason: BlockReason::DatabaseSync,
+                    block_count: 1,
+                })
+            {
+                return Some(info);
+            }
+        }
+        crate::security_mesh::shared()
+            .ja4_ban_reason(ja4)
             .map(|(_, expires)| BlockedIpInfo {
                 blocked_at: now,
-                expires_at: *expires,
-                reason: BlockReason::DatabaseSync,
+                expires_at: Some(expires),
+                reason: BlockReason::MeshGossip,
                 block_count: 1,
             })
     }
@@ -1859,6 +1924,9 @@ impl SecurityState {
                     .collect::<Vec<_>>()
             })
             .collect();
+        for (ja4, reason) in crate::security_mesh::shared().active_ja4_bans() {
+            out.push((ja4, format!("mesh ({reason})")));
+        }
         out.sort();
         out
     }

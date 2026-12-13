@@ -347,6 +347,11 @@ impl BackendPool {
     pub const fn health(&self) -> &Arc<HealthMonitor> {
         &self.health
     }
+
+    /// Speculatively warm an idle keep-alive connection for `backend` if its pool is cold.
+    pub async fn prewarm(&self, backend: &BackendConfig) {
+        self.client.prewarm(backend).await;
+    }
 }
 
 /// A failed send as the pool reports it: a timeout as [`BackendTimeout`],

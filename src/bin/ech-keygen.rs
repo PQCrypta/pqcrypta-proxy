@@ -155,7 +155,10 @@ fn main() {
         .expect("HPKE key generation must succeed");
 
     fs::create_dir_all(&args.out_dir).expect("failed to create --out-dir");
-    let config_id = pick_unused_config_id(&args.out_dir);
+    let config_id = pick_unused_config_id(&args.out_dir).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
 
     let contents = EchConfigContents {
         key_config: HpkeKeyConfig {
@@ -219,7 +222,7 @@ fn main() {
 /// - collisions here would make a stale client pick the wrong (newly
 ///   rotated-in) key and fail decryption, so this reads whatever `.ech` files
 ///   are still on disk and avoids their IDs.
-fn pick_unused_config_id(out_dir: &std::path::Path) -> u8 {
+fn pick_unused_config_id(out_dir: &std::path::Path) -> Result<u8, String> {
     let used: std::collections::HashSet<u8> = fs::read_dir(out_dir)
         .into_iter()
         .flatten()
@@ -232,12 +235,14 @@ fn pick_unused_config_id(out_dir: &std::path::Path) -> u8 {
         })
         .collect();
 
-    loop {
-        let candidate = rand::random_range(0..=u8::MAX);
-        if !used.contains(&candidate) {
-            return candidate;
-        }
+    let unused: Vec<u8> = (0..=u8::MAX).filter(|id| !used.contains(id)).collect();
+    if unused.is_empty() {
+        return Err(format!(
+            "all 256 ECH config IDs (0x00..=0xff) are already present in {}; prune older entries first",
+            out_dir.display()
+        ));
     }
+    Ok(unused[rand::random_range(0..unused.len())])
 }
 
 /// Delete all but the `retain` most recently generated `.key`/`.ech` pairs of

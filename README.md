@@ -2033,6 +2033,7 @@ src/
 ├── fuzz_support.rs         # Mutation fuzzing for the parsers that read raw client bytes
 ├── fuzzing.rs              # Entry points for the coverage-guided fuzz targets in fuzz/ (built under cfg(fuzzing))
 ├── health.rs               # Backend health probes on each backend's interval; what the admin API reports
+├── hndl_posture.rs         # End-to-end HNDL exposure telemetry & shadow PQC enforcement simulator
 ├── host_names.rs           # Host names in security.pentest_bypass_ips and the [masque] client lists
 ├── http3_features.rs       # HTTP/3 Advanced Features Module
 ├── http_listener/          # HTTP/1.1 and HTTP/2 reverse proxy with TLS termination, re-encryption, and passthrough
@@ -2064,6 +2065,7 @@ src/
 ├── secret_source.rs        # Secret settings named by systemd credential or file rather than written in the configuration
 ├── secure_random.rs        # Keys, nonces and tokens, from AWS-LC's DRBG
 ├── security.rs             # Security middleware module
+├── security_mesh.rs        # Authenticated federated edge security gossip mesh over UDP
 ├── service_notify.rs       # The service manager's notification protocol (sd_notify(3))
 ├── speedtest.rs            # Native speed test session handler for WebTransport connections on /speedtest
 ├── speedtest_budget.rs     # What one client may take of the speed test
@@ -2075,6 +2077,7 @@ src/
 ├── tls.rs                  # TLS configuration with Post-Quantum Cryptography (PQC) support
 ├── tls_acceptor.rs         # Custom TLS Acceptor with ClientHello Capture
 ├── traffic_shape.rs        # Requests by country and declared body size, exported for baselining
+├── transport_steering.rs   # Cross-layer QUIC transport-aware backend steering, SWR grace & origin pre-warm
 ├── waf.rs                  # Web Application Firewall (WAF) module
 ├── waf_crs.rs              # The OWASP Core Rule Set beside the native WAF rules ([waf.crs])
 ├── webtransport_server.rs  # WebTransport sessions on every QUIC port: their admission (Origin, per-client and per-origin caps) and serving
@@ -2353,6 +2356,11 @@ the client certificate; with `hmac_secret`, a signed request; `GET` of the three
 | `/moq/sessions` | GET | MoQ sessions open now: peer, transport, version, the peer's MOQT_IMPLEMENTATION, path |
 | `/moq/tracks` | GET | Tracks the relay holds: Largest Object, publishers, subscribers, cached bytes |
 | `/moq/namespaces` | GET | Namespaces publishers advertise (serialized form, draft-ietf-moq-transport section 8.8) |
+| `/pqc/posture` | GET | End-to-end HNDL exposure report, origin cleartext gaps, and shadow PQC readiness gate |
+| `/pqc/shadow/reset` | POST | Reset accumulated shadow PQC and HNDL posture telemetry — audit logged |
+| `/mesh/status` | GET | Federated security mesh node state, peer health, deltas emitted/applied, and drop counters |
+| `/mesh/sync` | POST | Immediately flush queued federated security mesh deltas to configured peers — audit logged |
+| `/steering` | GET | Cross-layer QUIC transport steering tier distribution, LB steers, SWR hits, and pre-warm metrics |
 
 ### Example
 

@@ -499,7 +499,15 @@ impl HmacNonceStore {
         self.seen.check_at(Self::digest(nonce), now) != Seen::New
     }
 
-    fn digest(nonce: &str) -> [u8; 32] {
+    /// Record a pre-hashed nonce digest (e.g. from federated mesh gossip)
+    /// without revealing the raw nonce value across peers.
+    pub fn insert_digest(&self, digest: [u8; 32]) -> bool {
+        self.seen.check(digest) != Seen::New
+    }
+
+    /// SHA-256 digest of a raw nonce string for federated deduplication.
+    #[must_use]
+    pub fn digest(nonce: &str) -> [u8; 32] {
         Sha256::digest(nonce.as_bytes()).into()
     }
 }
