@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.3](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.2...v0.36.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* **tls:** offer_every_group leaves out the RFC 7919 finite-field groups; the README a landing page ([#402](https://github.com/PQCrypta/pqcrypta-proxy/issues/402)) ([c52cfae](https://github.com/PQCrypta/pqcrypta-proxy/commit/c52cfae80d3882d0dd7ddcac05f48c7ee0e8dc8e))
+
 ## [0.36.2](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.1...v0.36.2) (2026-12-13)
 
 
