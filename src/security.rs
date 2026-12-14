@@ -3456,7 +3456,8 @@ pub async fn security_middleware(
     // the per-route override logic; the middleware keeps no second copy.
 
     // Extract path once here so it's available to both WAF and size checks.
-    let request_path = waf_path(request.uri().path());
+    // Owned: the request moves on below
+    let request_path = waf_path(request.uri().path()).into_owned();
 
     // Checks 1-5 (blocklist, JA3 allowlist, GeoIP, rate limits, header size,
     // WAF) live in SecurityState::evaluate, which the HTTP/3 handler calls too.
