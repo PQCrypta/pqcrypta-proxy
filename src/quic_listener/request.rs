@@ -68,7 +68,74 @@ where
     stream.stop_sending(h3::error::Code::H3_NO_ERROR);
 }
 
-/// Send a body-less response and close the stream cleanly.
+/// What a request answered here sent, taken before the answer is given.
+enum RequestBody {
+    /// It ended, or ran past `DRAIN_TIME` or `DRAIN_BYTES` and the client was
+    /// asked to stop sending it (STOP_SENDING, H3_NO_ERROR): the answer stands
+    Taken,
+    /// It broke HTTP/3's message rules or framing: a body that does not add up
+    /// to its content-length, a frame where none may be (RFC 9114 section
+    /// 4.1.2). Answered 400 where the stream can still answer; otherwise h3
+    /// has reset it with the error
+    Malformed { answerable: bool },
+    /// The client reset its stream or went away: nobody to answer
+    Gone,
+}
+
+/// Take a request's body before answering it here. A malformed request must
+/// be refused (RFC 9114 section 4.1.2), and one answered before its body was
+/// read never was: the name servers' 307 for `/` answered a POST whose
+/// content-length said 10 bytes with 4 of DATA, where pqcrypta.com, whose `/`
+/// is proxied and so read, answered 400. Bounded as `drain_request` is: a
+/// body still coming after `DRAIN_TIME` or past `DRAIN_BYTES` is not needed
+/// by the answer, and the client is told to stop sending it.
+async fn take_request_body<S>(stream: &mut h3::server::RequestStream<S, Bytes>) -> RequestBody
+where
+    S: h3::quic::BidiStream<Bytes>,
+{
+    let until = tokio::time::Instant::now() + DRAIN_TIME;
+    let mut taken = 0usize;
+    loop {
+        match tokio::time::timeout_at(until, stream.recv_data()).await {
+            Ok(Ok(Some(mut chunk))) => {
+                taken = taken.saturating_add(chunk.remaining());
+                chunk.advance(chunk.remaining());
+                if taken > DRAIN_BYTES {
+                    break;
+                }
+            }
+            Ok(Ok(None)) => return RequestBody::Taken,
+            Ok(Err(e)) => {
+                return match body_read_failure_status(&e) {
+                    (http::StatusCode::BAD_REQUEST, answerable) => {
+                        RequestBody::Malformed { answerable }
+                    }
+                    (_, true) => RequestBody::Taken,
+                    (_, false) => RequestBody::Gone,
+                };
+            }
+            Err(_) => break,
+        }
+    }
+    stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+    RequestBody::Taken
+}
+
+/// When a request answered here is answered: after its body has been taken
+/// (`BodyFirst`), so that a malformed one is refused, or at once
+/// (`AnswerFirst`) where the body has already been read, or where the client
+/// waits for an answer before sending it (`Expect: 100-continue`, RFC 9110
+/// section 10.1.1)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    BodyFirst,
+    AnswerFirst,
+}
+
+/// Send a body-less response and close the stream cleanly, returning the
+/// status sent: a 400 in place of `response` where the request turned out
+/// malformed (`Answer::BodyFirst`), logged here since the caller may have
+/// recorded its own decision already.
 ///
 /// The drain is the point. An early return answers without ever reading the
 /// request body, which leaves the receive side of the bidirectional stream open;
@@ -81,10 +148,38 @@ where
 async fn respond_and_finish<S>(
     stream: &mut h3::server::RequestStream<S, Bytes>,
     response: http::Response<()>,
-) -> anyhow::Result<()>
+    when: Answer,
+) -> anyhow::Result<http::StatusCode>
 where
     S: h3::quic::BidiStream<Bytes>,
 {
+    if when == Answer::BodyFirst {
+        let decided = response.status();
+        match take_request_body(stream).await {
+            RequestBody::Taken => {
+                stream.send_response(response).await?;
+                stream.finish().await?;
+                return Ok(decided);
+            }
+            RequestBody::Gone => return Ok(decided),
+            RequestBody::Malformed { answerable } => {
+                info!(
+                    "[QUIC/H3] malformed request body (RFC 9114 section 4.1.2): {} in place of {}",
+                    if answerable { "400" } else { "stream reset" },
+                    decided.as_u16()
+                );
+                if answerable {
+                    let refusal = http::Response::builder()
+                        .status(http::StatusCode::BAD_REQUEST)
+                        .body(())?;
+                    stream.send_response(refusal).await?;
+                    stream.finish().await?;
+                }
+                return Ok(http::StatusCode::BAD_REQUEST);
+            }
+        }
+    }
+    let status = response.status();
     stream.send_response(response).await?;
     // Whatever the client already sent, take it: a GET usually has nothing and
     // this returns immediately (drain_request bounds the rest). Errors are
@@ -92,7 +187,7 @@ where
     // of this response.
     drain_request(stream).await;
     stream.finish().await?;
-    Ok(())
+    Ok(status)
 }
 
 /// [`respond_and_finish`] with a body.
@@ -100,10 +195,38 @@ async fn respond_with_body_and_finish<S>(
     stream: &mut h3::server::RequestStream<S, Bytes>,
     response: http::Response<()>,
     body: String,
+    when: Answer,
 ) -> anyhow::Result<()>
 where
     S: h3::quic::BidiStream<Bytes>,
 {
+    if when == Answer::BodyFirst {
+        match take_request_body(stream).await {
+            RequestBody::Taken => {}
+            RequestBody::Gone => return Ok(()),
+            RequestBody::Malformed { answerable } => {
+                info!(
+                    "[QUIC/H3] malformed request body (RFC 9114 section 4.1.2): {} in place of {}",
+                    if answerable { "400" } else { "stream reset" },
+                    response.status().as_u16()
+                );
+                if answerable {
+                    let refusal = http::Response::builder()
+                        .status(http::StatusCode::BAD_REQUEST)
+                        .body(())?;
+                    stream.send_response(refusal).await?;
+                    stream.finish().await?;
+                }
+                return Ok(());
+            }
+        }
+        stream.send_response(response).await?;
+        if !body.is_empty() {
+            stream.send_data(Bytes::from(body)).await?;
+        }
+        stream.finish().await?;
+        return Ok(());
+    }
     stream.send_response(response).await?;
     if !body.is_empty() {
         stream.send_data(Bytes::from(body)).await?;
@@ -291,6 +414,19 @@ impl QuicListener {
         S: h3::quic::BidiStream<Bytes>,
     {
         let start_time = std::time::Instant::now();
+        // How an answer given here meets the request's body (Answer): taken
+        // first, so a malformed request is refused, unless the client waits
+        // for an answer before sending it
+        let local_answer = if request
+            .headers()
+            .get(http::header::EXPECT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+        {
+            Answer::AnswerFirst
+        } else {
+            Answer::BodyFirst
+        };
 
         // RFC 9218: the client's Priority for this request, or the default
         // (u=3, not incremental), orders its response beside the
@@ -365,7 +501,7 @@ impl QuicListener {
                         .status(http::StatusCode::BAD_REQUEST)
                         .server_header(&config)
                         .body(())?;
-                    respond_and_finish(&mut stream, response).await?;
+                    respond_and_finish(&mut stream, response, local_answer).await?;
                     return Ok(());
                 }
             };
@@ -380,7 +516,7 @@ impl QuicListener {
                 .status(http::StatusCode::MISDIRECTED_REQUEST)
                 .server_header(&config)
                 .body(())?;
-            respond_and_finish(&mut stream, response).await?;
+            respond_and_finish(&mut stream, response, local_answer).await?;
             return Ok(());
         }
         let user_agent = request
@@ -516,7 +652,7 @@ impl QuicListener {
                             builder_adv = builder_adv.header(k, v);
                         }
                         let response = builder_adv.body(())?;
-                        respond_and_finish(&mut stream, response).await?;
+                        respond_and_finish(&mut stream, response, local_answer).await?;
                         return Ok(());
                     }
                     RateLimitResult::Blocked { reason } => {
@@ -547,7 +683,7 @@ impl QuicListener {
                             .status(http::StatusCode::FORBIDDEN)
                             .server_header(&config)
                             .body(())?;
-                        respond_and_finish(&mut stream, response).await?;
+                        respond_and_finish(&mut stream, response, local_answer).await?;
                         return Ok(());
                     }
                 }
@@ -627,9 +763,15 @@ impl QuicListener {
                     // The challenge's page and resources are the response
                     // itself; every other refusal is its status
                     if rendering.carries_body && method != "HEAD" {
-                        respond_with_body_and_finish(&mut stream, response, rendering.body).await?;
+                        respond_with_body_and_finish(
+                            &mut stream,
+                            response,
+                            rendering.body,
+                            local_answer,
+                        )
+                        .await?;
                     } else {
-                        respond_and_finish(&mut stream, response).await?;
+                        respond_and_finish(&mut stream, response, local_answer).await?;
                     }
                     return Ok(());
                 }
@@ -660,7 +802,7 @@ impl QuicListener {
                         .status(http::StatusCode::SERVICE_UNAVAILABLE)
                         .server_header(&config)
                         .body(())?;
-                    respond_and_finish(&mut stream, response).await?;
+                    respond_and_finish(&mut stream, response, local_answer).await?;
                     return Ok(());
                 }
             }
@@ -969,7 +1111,7 @@ impl QuicListener {
                     .server_header(&config)
                     .header(header::ALT_SVC, conn_headers.alt_svc(&config, Some(h)))
                     .body(())?;
-                respond_and_finish(&mut stream, response).await?;
+                respond_and_finish(&mut stream, response, local_answer).await?;
                 return Ok(());
             }
         }
@@ -1021,7 +1163,7 @@ impl QuicListener {
                     )
                     .body(())?;
 
-                respond_and_finish(&mut stream, response).await?;
+                respond_and_finish(&mut stream, response, local_answer).await?;
                 return Ok(());
             }
         };
@@ -1099,7 +1241,7 @@ impl QuicListener {
                 for (k, v) in cors {
                     builder = builder.header(k, v);
                 }
-                respond_and_finish(&mut stream, builder.body(())?).await?;
+                respond_and_finish(&mut stream, builder.body(())?, local_answer).await?;
                 log_h3_refusal(
                     remote_addr,
                     method,
@@ -1146,9 +1288,9 @@ impl QuicListener {
                         conn_headers.alt_svc(&config, host.as_deref()),
                     )
                     .body(())?;
-                respond_and_finish(&mut stream, response).await?;
+                let sent = respond_and_finish(&mut stream, response, local_answer).await?;
                 metrics.requests.request_end_full(
-                    status.as_u16(),
+                    sent.as_u16(),
                     start_time.elapsed(),
                     0,
                     0,
@@ -1222,10 +1364,10 @@ impl QuicListener {
                 }
 
                 let response = response_builder.body(())?;
-                respond_and_finish(&mut stream, response).await?;
+                let sent = respond_and_finish(&mut stream, response, local_answer).await?;
                 metrics
                     .requests
-                    .request_end_full(200, start_time.elapsed(), 0, 0, None);
+                    .request_end_full(sent.as_u16(), start_time.elapsed(), 0, 0, None);
                 return Ok(());
             }
             // If no CORS config, fall through to normal handling / backend
@@ -1276,9 +1418,9 @@ impl QuicListener {
                 for (k, v) in extra {
                     builder = builder.header(k, v);
                 }
-                respond_and_finish(&mut stream, builder.body(())?).await?;
+                let sent = respond_and_finish(&mut stream, builder.body(())?, local_answer).await?;
                 metrics.requests.request_end_full(
-                    status.as_u16(),
+                    sent.as_u16(),
                     start_time.elapsed(),
                     0,
                     0,
@@ -1331,7 +1473,7 @@ impl QuicListener {
                     .status(http::StatusCode::REQUEST_TIMEOUT)
                     .server_header(&config)
                     .body(())?;
-                respond_and_finish(&mut stream, response).await?;
+                respond_and_finish(&mut stream, response, Answer::AnswerFirst).await?;
                 return Ok(());
             };
             match part {
@@ -1366,7 +1508,7 @@ impl QuicListener {
                             .header("retry-after", "5")
                             .server_header(&config)
                             .body(())?;
-                        respond_and_finish(&mut stream, response).await?;
+                        respond_and_finish(&mut stream, response, Answer::AnswerFirst).await?;
                         return Ok(());
                     }
                     while chunk.has_remaining() {
@@ -1398,7 +1540,7 @@ impl QuicListener {
                             .status(http::StatusCode::PAYLOAD_TOO_LARGE)
                             .body(())?;
 
-                        respond_and_finish(&mut stream, response).await?;
+                        respond_and_finish(&mut stream, response, Answer::AnswerFirst).await?;
                         return Ok(());
                     }
                 }
@@ -1473,7 +1615,7 @@ impl QuicListener {
                     .status(http::StatusCode::BAD_REQUEST)
                     .server_header(&config)
                     .body(())?;
-                respond_and_finish(&mut stream, response).await?;
+                respond_and_finish(&mut stream, response, Answer::AnswerFirst).await?;
                 return Ok(());
             }
         }
@@ -1536,7 +1678,7 @@ impl QuicListener {
                         crate::request_encoding::ACCEPTED,
                     );
                 }
-                respond_and_finish(&mut stream, response.body(())?).await?;
+                respond_and_finish(&mut stream, response.body(())?, Answer::AnswerFirst).await?;
                 return Ok(());
             }
         }
@@ -1623,7 +1765,7 @@ impl QuicListener {
                     builder = builder.header(k, v);
                 }
                 let response = builder.body(())?;
-                respond_and_finish(&mut stream, response).await?;
+                respond_and_finish(&mut stream, response, Answer::AnswerFirst).await?;
                 return Ok(());
             }
         }
@@ -1645,7 +1787,7 @@ impl QuicListener {
                     conn_headers.alt_svc(&config, host.as_deref()),
                 )
                 .body(())?;
-            respond_and_finish(&mut stream, response).await?;
+            respond_and_finish(&mut stream, response, Answer::AnswerFirst).await?;
             return Ok(());
         }
 
@@ -1797,7 +1939,7 @@ impl QuicListener {
                             .status(http::StatusCode::SERVICE_UNAVAILABLE)
                             .server_header(&config)
                             .body(())?;
-                        respond_and_finish(&mut stream, response).await?;
+                        respond_and_finish(&mut stream, response, Answer::AnswerFirst).await?;
                         return Ok(());
                     }
                 }
@@ -1831,7 +1973,7 @@ impl QuicListener {
                             .status(http::StatusCode::SERVICE_UNAVAILABLE)
                             .server_header(&config)
                             .body(())?;
-                        respond_and_finish(&mut stream, response).await?;
+                        respond_and_finish(&mut stream, response, Answer::AnswerFirst).await?;
                         return Ok(());
                     }
                     Some(b) => (Cow::Borrowed(b), None, None),
@@ -1848,7 +1990,7 @@ impl QuicListener {
                             .status(http::StatusCode::BAD_GATEWAY)
                             .server_header(&config)
                             .body(())?;
-                        respond_and_finish(&mut stream, response).await?;
+                        respond_and_finish(&mut stream, response, Answer::AnswerFirst).await?;
                         return Ok(());
                     }
                 }
@@ -2173,7 +2315,7 @@ impl QuicListener {
                     .status(status)
                     .server_header(&config)
                     .body(())?;
-                respond_and_finish(&mut stream, response).await?;
+                respond_and_finish(&mut stream, response, Answer::AnswerFirst).await?;
                 return Ok(());
             }
         };
