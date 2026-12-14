@@ -1238,7 +1238,7 @@ impl ResponseCache {
         // The key's host field, as purge_host_prefix reads it: a substring
         // also matched a path that held "|host|", on another host
         let host = host.to_lowercase();
-        let n = self.purge_where(|key| key.splitn(3, '|').nth(1) == Some(host.as_str()));
+        let n = self.purge_where(|key| key.split('|').nth(1) == Some(host.as_str()));
         info!("Cache purged for host {host}: {n} entries");
         n
     }

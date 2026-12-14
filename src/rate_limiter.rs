@@ -1946,10 +1946,11 @@ pub enum RateLimitResult {
     },
 }
 
-/// The Retry-After a refusal carries, in whole seconds (RFC 9110 section
-/// 10.2.3): the wait rounded up, and at least one. Truncating told a client
-/// whose window reopens in 400 ms to retry at once (0), and one 1,500 ms away
-/// to retry after 1 s, before it reopened.
+/// The Retry-After a refusal carries, in whole seconds (RFC 9110 section 10.2.3).
+///
+/// The wait rounded up, and at least one. Truncating told a client whose
+/// window reopens in 400 ms to retry at once (0), and one 1,500 ms away to
+/// retry after 1 s, before it reopened.
 #[must_use]
 pub fn retry_after_secs(retry_after_ms: u64) -> u64 {
     retry_after_ms.div_ceil(1000).max(1)
