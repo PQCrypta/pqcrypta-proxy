@@ -155,7 +155,10 @@ fn main() {
         .expect("HPKE key generation must succeed");
 
     fs::create_dir_all(&args.out_dir).expect("failed to create --out-dir");
-    let config_id = pick_unused_config_id(&args.out_dir);
+    let config_id = pick_unused_config_id(&args.out_dir).unwrap_or_else(|err| {
+        eprintln!("ech-keygen: {err}");
+        std::process::exit(1);
+    });
 
     let contents = EchConfigContents {
         key_config: HpkeKeyConfig {
@@ -219,7 +222,10 @@ fn main() {
 /// - collisions here would make a stale client pick the wrong (newly
 ///   rotated-in) key and fail decryption, so this reads whatever `.ech` files
 ///   are still on disk and avoids their IDs.
-fn pick_unused_config_id(out_dir: &std::path::Path) -> u8 {
+///
+/// With all 256 IDs on disk there is none to pick: an error, where drawing at
+/// random until an unused one came up never returned.
+fn pick_unused_config_id(out_dir: &std::path::Path) -> Result<u8, String> {
     let used: std::collections::HashSet<u8> = fs::read_dir(out_dir)
         .into_iter()
         .flatten()
@@ -232,12 +238,14 @@ fn pick_unused_config_id(out_dir: &std::path::Path) -> u8 {
         })
         .collect();
 
-    loop {
-        let candidate = rand::random_range(0..=u8::MAX);
-        if !used.contains(&candidate) {
-            return candidate;
-        }
+    let unused: Vec<u8> = (0..=u8::MAX).filter(|id| !used.contains(id)).collect();
+    if unused.is_empty() {
+        return Err(format!(
+            "all 256 ECH config IDs are in use in {}: retain fewer configs (--retain) first",
+            out_dir.display()
+        ));
     }
+    Ok(unused[rand::random_range(0..unused.len())])
 }
 
 /// Delete all but the `retain` most recently generated `.key`/`.ech` pairs of
@@ -331,4 +339,24 @@ fn prune_and_rebuild_list(out_dir: &std::path::Path, retain: usize) {
         out_dir.join("ech-config-list.b64").display()
     );
     println!("DNS HTTPS record ech= value:\n{b64}");
+}
+
+#[cfg(test)]
+mod config_id_tests {
+    use super::pick_unused_config_id;
+
+    #[test]
+    fn an_unused_id_is_picked_and_a_full_directory_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("ech-keygen-ids-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in 0..=u8::MAX {
+            if id != 0x2a {
+                std::fs::write(dir.join(format!("{id:02x}.ech")), b"").unwrap();
+            }
+        }
+        assert_eq!(pick_unused_config_id(&dir), Ok(0x2a));
+        std::fs::write(dir.join("2a.ech"), b"").unwrap();
+        assert!(pick_unused_config_id(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

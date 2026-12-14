@@ -1946,6 +1946,16 @@ pub enum RateLimitResult {
     },
 }
 
+/// The Retry-After a refusal carries, in whole seconds (RFC 9110 section 10.2.3).
+///
+/// The wait rounded up, and at least one. Truncating told a client whose
+/// window reopens in 400 ms to retry at once (0), and one 1,500 ms away to
+/// retry after 1 s, before it reopened.
+#[must_use]
+pub fn retry_after_secs(retry_after_ms: u64) -> u64 {
+    retry_after_ms.div_ceil(1000).max(1)
+}
+
 /// Reason for rate limiting
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LimitReason {
@@ -4973,6 +4983,17 @@ mod route_limit_tests {
 
 #[cfg(test)]
 mod trust_tests {
+
+    #[test]
+    fn retry_after_rounds_up_to_at_least_a_second() {
+        use super::retry_after_secs;
+        assert_eq!(retry_after_secs(0), 1);
+        assert_eq!(retry_after_secs(400), 1);
+        assert_eq!(retry_after_secs(1000), 1);
+        assert_eq!(retry_after_secs(1001), 2);
+        assert_eq!(retry_after_secs(1500), 2);
+        assert_eq!(retry_after_secs(60_000), 60);
+    }
     use super::*;
 
     fn route(key_override: Option<RateLimitKeyType>, exempt: &str) -> RouteLimits {

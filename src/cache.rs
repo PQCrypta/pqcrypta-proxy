@@ -1130,12 +1130,14 @@ impl ResponseCache {
     /// Matches exact hostname or any subdomain of an entry that starts with `.`
     /// (e.g., ".example.com" excludes "api.example.com" and "www.example.com").
     pub fn is_excluded_host(&self, host: &str) -> bool {
-        let host = crate::config::host_without_port(host);
+        // Host names compare without regard to case (RFC 4343), as sent and as
+        // configured
+        let host = crate::config::host_without_port(host).to_ascii_lowercase();
         self.config.excluded_hosts.iter().any(|h| {
-            if h.starts_with('.') {
-                host.ends_with(h.as_str()) || host == &h[1..]
-            } else {
-                host == h.as_str()
+            let h = h.to_ascii_lowercase();
+            match h.strip_prefix('.') {
+                Some(apex) => host.ends_with(&h) || host == apex,
+                None => host == h,
             }
         })
     }
@@ -1233,8 +1235,10 @@ impl ResponseCache {
     /// host when building the key, and an operator typing `Example.com` should
     /// not silently purge nothing.
     pub fn purge_host(&self, host: &str) -> usize {
-        let needle = format!("|{}|", host.to_lowercase());
-        let n = self.purge_where(|key| key.contains(&needle));
+        // The key's host field, as purge_host_prefix reads it: a substring
+        // also matched a path that held "|host|", on another host
+        let host = host.to_lowercase();
+        let n = self.purge_where(|key| key.split('|').nth(1) == Some(host.as_str()));
         info!("Cache purged for host {host}: {n} entries");
         n
     }
@@ -1271,8 +1275,14 @@ impl ResponseCache {
 
     /// Drop one host's entry for one exact path, across every method.
     pub fn purge_url(&self, host: &str, path: &str) -> usize {
-        let needle = format!("|{}|{}", host.to_lowercase(), path);
-        let n = self.purge_where(|key| key.ends_with(&needle));
+        let host = host.to_lowercase();
+        // The key's host and path fields exactly: a suffix also matched a key
+        // whose path ended in "|host|path", on another host
+        let n = self.purge_where(|key| {
+            let mut fields = key.splitn(3, '|');
+            fields.next();
+            fields.next() == Some(host.as_str()) && fields.next() == Some(path)
+        });
         info!("Cache purged {host}{path}: {n} entries");
         n
     }
@@ -2425,5 +2435,32 @@ mod purge_tests {
         );
         a.purge_all();
         assert_eq!(b.stats().0, 0);
+    }
+
+    /// A host or URL purge selects by the key's own fields: a path holding
+    /// "|host|" on another host is not that host's
+    #[test]
+    fn host_and_url_purges_match_the_keys_fields() {
+        let c = cache();
+        seed(&c, "GET", "pqcrypta.com", "/proxy/|pqpdf.com|/robots.txt");
+        seed(&c, "GET", "pqpdf.com", "/robots.txt");
+        assert_eq!(c.purge_url("pqpdf.com", "/robots.txt"), 1);
+        assert_eq!(c.purge_host("pqpdf.com"), 0);
+        assert_eq!(c.purge_host("pqcrypta.com"), 1);
+    }
+
+    /// Excluded hosts compare without regard to case or port, as host names do
+    #[test]
+    fn excluded_hosts_match_without_case_or_port() {
+        let c = ResponseCache::new(ResponseCacheConfig {
+            enabled: true,
+            excluded_hosts: vec!["Admin.Example.COM".into(), ".Internal.Local".into()],
+            ..Default::default()
+        });
+        assert!(c.is_excluded_host("admin.example.com"));
+        assert!(c.is_excluded_host("ADMIN.EXAMPLE.COM:8443"));
+        assert!(c.is_excluded_host("api.internal.local:443"));
+        assert!(c.is_excluded_host("INTERNAL.LOCAL"));
+        assert!(!c.is_excluded_host("notinternal.local"));
     }
 }

@@ -3773,34 +3773,59 @@ async fn proxy_handler(
                 Some(limit.to_string()),
             );
             let verdict = state.rate_limiter.check(&route_ctx).await;
-            if let RateLimitResult::Blocked { reason } = &verdict {
-                warn!(
-                    "route limit {:?} refused {}: {}",
+            let mut refused = match verdict {
+                RateLimitResult::Allowed { .. } => None,
+                RateLimitResult::Blocked { reason } => {
+                    warn!(
+                        "route limit {:?} refused {}: {}",
+                        limit,
+                        client_addr.ip(),
+                        reason
+                    );
+                    Some((StatusCode::FORBIDDEN, "Forbidden").into_response())
+                }
+                RateLimitResult::Limited {
+                    retry_after_ms,
                     limit,
-                    client_addr.ip(),
-                    reason
-                );
-                return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-            }
-            if let RateLimitResult::Limited {
-                retry_after_ms,
-                limit,
-                ..
-            } = verdict
-            {
-                let mut resp = (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "Rate limit exceeded for this endpoint",
-                )
-                    .into_response();
+                    ..
+                } => {
+                    let mut resp = (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Rate limit exceeded for this endpoint",
+                    )
+                        .into_response();
+                    let h = resp.headers_mut();
+                    if let Ok(v) = HeaderValue::from_str(
+                        &crate::rate_limiter::retry_after_secs(retry_after_ms).to_string(),
+                    ) {
+                        h.insert("retry-after", v);
+                    }
+                    if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
+                        h.insert("x-ratelimit-limit", v);
+                    }
+                    h.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+                    Some(resp)
+                }
+            };
+            if let Some(resp) = refused.as_mut() {
+                // The refusal CORS headers every other refusal carries, so a
+                // page on an allowed origin reads the status rather than an
+                // opaque CORS failure
+                let cors = {
+                    let sc = state.security.config.read();
+                    crate::security::cors_refusal_headers(
+                        &sc.refusal_cors_origins,
+                        headers.get("origin").and_then(|v| v.to_str().ok()),
+                    )
+                };
                 let h = resp.headers_mut();
-                if let Ok(v) = HeaderValue::from_str(&(retry_after_ms / 1000).to_string()) {
-                    h.insert("retry-after", v);
+                for (k, v) in cors {
+                    if let Ok(v) = HeaderValue::from_str(&v) {
+                        h.insert(k, v);
+                    }
                 }
-                if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
-                    h.insert("x-ratelimit-limit", v);
-                }
-                h.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+            }
+            if let Some(resp) = refused {
                 return resp;
             }
         }

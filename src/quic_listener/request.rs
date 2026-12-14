@@ -494,7 +494,7 @@ impl QuicListener {
                             .headers()
                             .get("origin")
                             .and_then(|v| v.to_str().ok());
-                        let retry_secs = (retry_after_ms / 1000).max(1);
+                        let retry_secs = crate::rate_limiter::retry_after_secs(retry_after_ms);
                         let mut builder_adv = http::Response::builder()
                             .status(http::StatusCode::TOO_MANY_REQUESTS)
                             .header("retry-after", retry_secs.to_string())
@@ -568,12 +568,7 @@ impl QuicListener {
             });
 
             {
-                let raw_path = request.uri().path();
-                let waf_path: Cow<'_, str> = if raw_path.bytes().any(|b| b.is_ascii_uppercase()) {
-                    Cow::Owned(raw_path.to_ascii_lowercase())
-                } else {
-                    Cow::Borrowed(raw_path)
-                };
+                let waf_path = crate::security::waf_path(request.uri().path());
                 let view = crate::security::SecurityRequestView {
                     ip,
                     peer_port: Some(remote_addr.port()),
@@ -1052,25 +1047,59 @@ impl QuicListener {
                 fingerprint.ja4_hash.clone(),
                 Some(limit.to_string()),
             );
-            if let RateLimitResult::Limited {
-                retry_after_ms,
-                limit,
-                ..
-            } = advanced_rate_limiter.check(&route_ctx).await
-            {
-                warn!("HTTP/3 route limit {} exceeded for {}", limit, ip);
-                let response = http::Response::builder()
-                    .status(http::StatusCode::TOO_MANY_REQUESTS)
-                    .server_header(&config)
-                    .header(
-                        header::ALT_SVC,
-                        conn_headers.alt_svc(&config, host.as_deref()),
+            // Every verdict, as the TCP path takes them: a blocked key (a
+            // blocked fingerprint) is 403 here too, where matching `Limited`
+            // alone let it through the route's limit
+            let refused = match advanced_rate_limiter.check(&route_ctx).await {
+                RateLimitResult::Allowed { .. } => None,
+                RateLimitResult::Blocked { reason } => {
+                    warn!("HTTP/3 route limit {} refused {}: {}", limit, ip, reason);
+                    Some((
+                        http::Response::builder().status(http::StatusCode::FORBIDDEN),
+                        403,
+                    ))
+                }
+                RateLimitResult::Limited {
+                    retry_after_ms,
+                    limit,
+                    ..
+                } => {
+                    warn!("HTTP/3 route limit {} exceeded for {}", limit, ip);
+                    Some((
+                        http::Response::builder()
+                            .status(http::StatusCode::TOO_MANY_REQUESTS)
+                            .header(
+                                "retry-after",
+                                crate::rate_limiter::retry_after_secs(retry_after_ms).to_string(),
+                            )
+                            .header("x-ratelimit-limit", limit.to_string())
+                            .header("x-ratelimit-remaining", "0"),
+                        429,
+                    ))
+                }
+            };
+            if let Some((builder, status)) = refused {
+                // The refusal CORS headers every other refusal carries, so a
+                // page on an allowed origin reads the status rather than an
+                // opaque CORS failure
+                let cors = {
+                    let sc = security.config.read();
+                    crate::security::cors_refusal_headers(
+                        &sc.refusal_cors_origins,
+                        request
+                            .headers()
+                            .get("origin")
+                            .and_then(|v| v.to_str().ok()),
                     )
-                    .header("retry-after", (retry_after_ms / 1000).to_string())
-                    .header("x-ratelimit-limit", limit.to_string())
-                    .header("x-ratelimit-remaining", "0")
-                    .body(())?;
-                respond_and_finish(&mut stream, response).await?;
+                };
+                let mut builder = builder.server_header(&config).header(
+                    header::ALT_SVC,
+                    conn_headers.alt_svc(&config, host.as_deref()),
+                );
+                for (k, v) in cors {
+                    builder = builder.header(k, v);
+                }
+                respond_and_finish(&mut stream, builder.body(())?).await?;
                 log_h3_refusal(
                     remote_addr,
                     method,
@@ -1081,11 +1110,11 @@ impl QuicListener {
                     fingerprint.ja3_hash.as_deref(),
                     fingerprint.ja4_hash.as_deref(),
                     start_time,
-                    429,
+                    status,
                 );
                 metrics
                     .requests
-                    .request_end_full(429, start_time.elapsed(), 0, 0, Some(&path));
+                    .request_end_full(status, start_time.elapsed(), 0, 0, Some(&path));
                 return Ok(());
             }
         }
@@ -1540,11 +1569,14 @@ impl QuicListener {
             let body_route_policy = route_policy.get_or_insert_with(|| {
                 resolve_route_policy(&security, &request, host.as_deref(), &path)
             });
+            // The path the head pass scored (security::waf_path), as the TCP
+            // listener's body pass scores it
+            let body_waf_path = crate::security::waf_path(request.uri().path());
             let body_view = crate::security::SecurityRequestView {
                 ip,
                 peer_port: Some(remote_addr.port()),
                 method,
-                path: &path,
+                path: &body_waf_path,
                 query: request.uri().query().unwrap_or(""),
                 headers: body_head,
                 body: Some(&body),
