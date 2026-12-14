@@ -930,7 +930,7 @@ fn html_entity_decode(input: &str) -> String {
                 "lpar" => Some('('),
                 "rpar" => Some(')'),
                 "sol" => Some('/'),
-                "newline" | "NewLine" => Some('\n'),
+                "newline" => Some('\n'),
                 "tab" => Some('\t'),
                 _ => None,
             }

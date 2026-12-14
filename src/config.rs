@@ -1170,10 +1170,22 @@ impl MasqueConfig {
                 || listed(&self.private_target_clients))
     }
 
+    /// An `allowed_targets` entry as (host, port): `host:port`, with `*` for
+    /// either, and an IPv6 literal in brackets (`[2001:db8::1]:443`), whose host
+    /// is the address without them. Split at its last colon alone, a bracketed
+    /// entry's host kept the brackets: it matched no target and was looked up
+    /// as a name.
+    pub fn split_target(entry: &str) -> Option<(&str, &str)> {
+        match entry.strip_prefix('[') {
+            Some(rest) => rest.split_once("]:"),
+            None => entry.rsplit_once(':'),
+        }
+    }
+
     /// Returns true if the given target host/port is permitted by the allowlist.
     pub fn is_target_allowed(&self, host: &str, port: u16) -> bool {
         self.allowed_targets.iter().any(|entry| {
-            let Some((h, p)) = entry.rsplit_once(':') else {
+            let Some((h, p)) = Self::split_target(entry) else {
                 return false;
             };
             let host_ok = h == "*" || h.eq_ignore_ascii_case(host);
@@ -4593,7 +4605,6 @@ pub const RESTART_BOUND_SETTINGS: &[&str] = &[
     "admin.require_loopback",
     "http_redirect.enabled",
     "http_redirect.port",
-    "passthrough_routes",
     "logging",
     "otel",
     "ocsp",
@@ -6551,6 +6562,33 @@ mod tests {
         ));
     }
     use super::*;
+
+    /// An allowed target splits at its port, a bracketed IPv6 literal without
+    /// its brackets, and the allowlist matches it
+    #[test]
+    fn masque_targets_split_bracketed_ipv6() {
+        assert_eq!(
+            MasqueConfig::split_target("[2001:db8::1]:443"),
+            Some(("2001:db8::1", "443"))
+        );
+        assert_eq!(
+            MasqueConfig::split_target("[2001:db8::1]:*"),
+            Some(("2001:db8::1", "*"))
+        );
+        assert_eq!(
+            MasqueConfig::split_target("example.com:53"),
+            Some(("example.com", "53"))
+        );
+        assert_eq!(MasqueConfig::split_target("*:443"), Some(("*", "443")));
+        assert_eq!(MasqueConfig::split_target("[2001:db8::1]"), None);
+        assert_eq!(MasqueConfig::split_target("no-port"), None);
+        let masque = MasqueConfig {
+            allowed_targets: vec!["[2001:db8::1]:443".into()],
+            ..Default::default()
+        };
+        assert!(masque.is_target_allowed("2001:db8::1", 443));
+        assert!(!masque.is_target_allowed("2001:db8::1", 80));
+    }
 
     /// Every listed setting names a real key: a typo would be a setting that
     /// silently never reports its change.

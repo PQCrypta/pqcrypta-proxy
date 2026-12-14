@@ -3456,7 +3456,7 @@ pub async fn security_middleware(
     // the per-route override logic; the middleware keeps no second copy.
 
     // Extract path once here so it's available to both WAF and size checks.
-    let request_path = request.uri().path().to_ascii_lowercase();
+    let request_path = waf_path(request.uri().path());
 
     // Checks 1-5 (blocklist, JA3 allowlist, GeoIP, rate limits, header size,
     // WAF) live in SecurityState::evaluate, which the HTTP/3 handler calls too.
@@ -3759,6 +3759,19 @@ pub async fn security_middleware(
 /// both rate limiters — reads this one list. There used to be three copies,
 /// and the TCP rate limiter's alone admitted pqpdf.com, so the same 429 was
 /// readable over HTTP/2 and opaque over HTTP/3.
+/// The path the WAF scores: the request's own path, lowercased, before any
+/// canonicalisation, which resolves away the `../` a traversal rule looks
+/// for. The head and the body pass of both listeners score this one; the
+/// HTTP/3 body pass scored the canonical path, so a body's verdict over QUIC
+/// read another path than over TCP.
+pub fn waf_path(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(raw.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
 pub fn cors_refusal_headers(
     allowed: &[String],
     request_origin: Option<&str>,
