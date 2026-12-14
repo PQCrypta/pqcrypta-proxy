@@ -2339,8 +2339,11 @@ pub struct PqcConfig {
     /// every NIST level from `min_security_level`), every other
     /// key-encapsulation group a provider adds (FrodoKEM, HQC, BIKE and their
     /// hybrids; `experimental_groups` lead that tuple as listed), and every
-    /// classical group (X448, P-521, the brainpool TLS 1.3 curves, the RFC
-    /// 7919 finite-field groups, curveSM2 after P-384, P-256 and X25519).
+    /// elliptic-curve group (X448, P-521, the brainpool TLS 1.3 curves,
+    /// curveSM2 after P-384, P-256 and X25519). RFC 7919's finite-field
+    /// groups are not offered: their shares cost far more to compute than an
+    /// elliptic curve's of the same strength, and a TLS 1.3 client that offers
+    /// one also offers an elliptic curve.
     /// The list is the providers' own statement (their TLS-GROUP
     /// capability), read at startup, so it follows the library rather than
     /// a table. The tuples keep the configured offer's order of preference:
@@ -5802,7 +5805,7 @@ impl ProxyConfig {
                                  names, to prevent open redirect.",
                                 route.name,
                                 redirect_target
-                            ))
+                            ));
                         }
                     }
                 }

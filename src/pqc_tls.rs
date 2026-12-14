@@ -384,10 +384,15 @@ pub fn plan_every_group(
     }
 
     if config.fallback_to_classical && !config.require_hybrid {
+        // Every elliptic-curve group, and none of RFC 7919's finite-field
+        // ones: a finite-field share costs a modular exponentiation as wide as
+        // the group (8,192 bits for ffdhe8192), far more than an elliptic
+        // curve of the same strength, and a TLS 1.3 client that offers one
+        // also offers an elliptic curve.
         let mut classical: Vec<&crate::provider_kx::ProviderGroup> = unique
             .iter()
             .copied()
-            .filter(|g| !g.kem && standard_pq_group(g.id).is_none())
+            .filter(|g| !g.kem && standard_pq_group(g.id).is_none() && !is_ffdhe(g.id))
             .collect();
         classical.sort_by_key(|g| {
             (
@@ -404,6 +409,13 @@ pub fn plan_every_group(
         }
     }
     tuples
+}
+
+/// A finite-field Diffie-Hellman group: RFC 7919's code points (0x0100 to
+/// 0x01FF, ffdhe2048 to ffdhe8192 and the private-use range).
+#[cfg(feature = "pqc")]
+pub(crate) const fn is_ffdhe(id: u16) -> bool {
+    matches!(id, 0x0100..=0x01FF)
 }
 
 /// The `experimental_groups` entries a listener offers, in the order listed.
@@ -2416,8 +2428,8 @@ mod tests {
                     "x25519",
                     "secp521r1",
                     "x448",
-                    "brainpoolP256r1tls13",
-                    "ffdhe2048"
+                    // ffdhe2048, stated, is not offered: see plan_every_group
+                    "brainpoolP256r1tls13"
                 ],
             ]
         );

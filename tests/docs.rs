@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The README's lists that name code are held to the code: a command-line
-//! option, an admin route or a source module the README leaves out, or names
+//! The documents' lists that name code are held to the code: a command-line
+//! option (README), an admin route (docs/ADMIN-API.md) or a source module
+//! (docs/ARCHITECTURE.md) a document leaves out, or names
 //! when the code no longer has it, fails the build. Each of the three had
 //! drifted (an option table without four options, an admin table without
 //! eighteen routes, a module tree without forty modules).
@@ -21,7 +22,7 @@ fn read(relative: &str) -> String {
 fn block_after(text: &str, heading: &str) -> String {
     let at = text
         .find(heading)
-        .unwrap_or_else(|| panic!("README has no {heading:?}"));
+        .unwrap_or_else(|| panic!("the document has no {heading:?}"));
     let rest = &text[at..];
     let fenced = &rest[rest.find("```").expect("a fenced block after the heading")..];
     let body = &fenced[fenced.find('\n').expect("the fence's line") + 1..];
@@ -32,7 +33,7 @@ fn block_after(text: &str, heading: &str) -> String {
 fn section<'a>(text: &'a str, heading: &str) -> &'a str {
     let at = text
         .find(heading)
-        .unwrap_or_else(|| panic!("README has no {heading:?}"));
+        .unwrap_or_else(|| panic!("the document has no {heading:?}"));
     let rest = &text[at + heading.len()..];
     let level = heading.split(' ').next().unwrap_or("##");
     let next = rest.find(&format!("\n{level} ")).unwrap_or(rest.len());
@@ -69,7 +70,7 @@ fn the_cli_block_is_the_help() {
     );
 }
 
-/// Every route the admin router registers is in the README's admin tables,
+/// Every route the admin router registers is in docs/ADMIN-API.md's tables,
 /// with its method, and every route those tables name is registered.
 #[test]
 fn the_admin_tables_list_every_route() {
@@ -107,7 +108,7 @@ fn the_admin_tables_list_every_route() {
     }
     assert!(registered.len() > 20, "the route scan found {registered:?}");
 
-    let readme = read("README.md");
+    let readme = read("docs/ADMIN-API.md");
     let documented: BTreeSet<(String, String)> = section(&readme, "## Admin API\n")
         .lines()
         .filter_map(|line| {
@@ -122,15 +123,15 @@ fn the_admin_tables_list_every_route() {
     let gone: Vec<_> = documented.difference(&registered).collect();
     assert!(
         missing.is_empty() && gone.is_empty(),
-        "admin routes the README does not list: {missing:?}; listed but not registered: {gone:?}"
+        "admin routes docs/ADMIN-API.md does not list: {missing:?}; listed but not registered: {gone:?}"
     );
 }
 
-/// The README's module tree names every file and directory in src/, and
+/// docs/ARCHITECTURE.md's module tree names every file and directory in src/, and
 /// nothing src/ does not have.
 #[test]
 fn the_module_tree_names_every_module() {
-    let readme = read("README.md");
+    let readme = read("docs/ARCHITECTURE.md");
     let tree = block_after(&readme, "## Module Structure");
     let named: BTreeSet<String> = tree
         .lines()
@@ -154,7 +155,7 @@ fn the_module_tree_names_every_module() {
     let gone: Vec<_> = named.difference(&present).collect();
     assert!(
         missing.is_empty() && gone.is_empty(),
-        "modules the README's tree leaves out: {missing:?}; in the tree but not in src/: {gone:?}"
+        "modules docs/ARCHITECTURE.md's tree leaves out: {missing:?}; in the tree but not in src/: {gone:?}"
     );
 }
 

@@ -2285,8 +2285,9 @@ mod server_policy_tests {
     }
 
     /// Under `offer_every_group` the rustls listeners offer every TLS 1.3
-    /// group the providers state, each once, in exactly the tuples of the
-    /// plan the OpenSSL listener's groups string is written from.
+    /// group the providers state but RFC 7919's finite-field ones, each once,
+    /// in exactly the tuples of the plan the OpenSSL listener's groups string
+    /// is written from.
     #[cfg(feature = "pqc")]
     #[test]
     fn every_group_is_offered_in_the_plans_tuples() {
@@ -2307,14 +2308,17 @@ mod server_policy_tests {
         assert_eq!(tuples, planned, "QUIC's tuples are the plan's");
         let mut stated: Vec<u16> = crate::provider_kx::provider_groups()
             .iter()
-            .filter(|g| g.tls13)
+            .filter(|g| g.tls13 && !crate::pqc_tls::is_ffdhe(g.id))
             .map(|g| g.id)
             .collect();
         stated.sort_unstable();
         stated.dedup();
         let mut offered = planned.concat();
         offered.sort_unstable();
-        assert_eq!(offered, stated, "every group the providers state, once");
+        assert_eq!(
+            offered, stated,
+            "every group the providers state but the finite-field ones, once"
+        );
     }
 
     /// An OpenSSL client offering one group, its key share in it, completes a
