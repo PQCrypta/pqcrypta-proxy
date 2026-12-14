@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.4](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.3...v0.36.4) (2026-12-14)
+
+
+### Bug Fixes
+
+* route limits answer every verdict on both listeners, Retry-After rounds up, cache purges match their fields, MASQUE takes bracketed IPv6, ech-keygen stops at 256 IDs ([#417](https://github.com/PQCrypta/pqcrypta-proxy/issues/417)) ([ac2e342](https://github.com/PQCrypta/pqcrypta-proxy/commit/ac2e34269929f8a8f5857225d9fd238cf83d71cb))
+
 ## [0.36.3](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.2...v0.36.3) (2026-12-14)
 
 
