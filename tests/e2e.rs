@@ -4260,7 +4260,8 @@ async fn run_stale_if_error_scenario(use_h3: bool, path: &str) {
         if use_h3 {
             proxy.h3(path, &[]).await
         } else {
-            proxy.tcp(true, path, &[]).await
+            let (status, headers, body) = proxy.tcp(true, path, &[]).await;
+            (status, headers, body.to_vec())
         }
     };
 
