@@ -1813,91 +1813,160 @@ impl QuicListener {
             &path,
             request.uri().query(),
         );
-        let leading: Option<crate::cache::Leading> =
-            if let Some(plan) = cache_plan.as_ref().filter(|plan| plan.lookup) {
-                let (cached, leading) = cache
-                    .lookup_response(plan, request.method(), &path, request.headers())
-                    .await;
-                if let Some(mut response) = cached {
-                    let status = response.status().as_u16();
-                    debug!(
-                        "HTTP/3 cache HIT ({}): {} {}",
-                        status, method, path_with_query
-                    );
-                    {
-                        let h = response.headers_mut();
-                        for key in &route.remove_headers {
-                            if let Ok(name) = HeaderName::from_bytes(key.as_bytes()) {
-                                h.remove(&name);
-                            }
-                        }
-                        super::apply_response_policy_headers_to_map(
-                            h,
-                            Some(route),
-                            &conn_headers.response_headers,
-                            conn_headers.server.as_ref(),
-                            host.as_deref(),
-                            &path,
-                        );
-                        h.insert(
-                            header::ALT_SVC,
-                            conn_headers.alt_svc(&config, host.as_deref()),
-                        );
-                        if let Some((name, id)) = &request_id {
-                            h.insert(name.clone(), id.clone());
-                        }
-                        if config.headers.server_timing_enabled {
-                            let processing_time = start_time.elapsed();
-                            let server_timing = format!(
-                                "proxy;dur={:.2};desc=\"{}\", quic;desc=\"QUIC v1\"",
-                                processing_time.as_secs_f64() * 1000.0,
-                                config.headers.server_timing_desc.replace('"', "'")
+        let leading: Option<crate::cache::Leading> = if let Some(plan) =
+            cache_plan.as_ref().filter(|plan| plan.lookup)
+        {
+            let (cached, leading) = cache
+                .lookup_response(plan, request.method(), &path, request.headers())
+                .await;
+            if let Some(mut response) = cached {
+                if response
+                    .extensions()
+                    .get::<crate::cache::StaleWhileRevalidatePending>()
+                    .is_some()
+                {
+                    let swr_cache = Arc::clone(&cache);
+                    let swr_pool = Arc::clone(&backend_pool);
+                    let swr_lb = Arc::clone(&load_balancer);
+                    let swr_cfg = Arc::clone(&config);
+                    let swr_backend_name = route.backend.clone();
+                    let swr_timeout_ms = route.timeout_override_ms;
+                    let swr_method = request.method().clone();
+                    let swr_path_q = path_with_query.clone();
+                    let swr_key = plan.key.clone();
+                    let swr_cred = plan.credentialed;
+                    let swr_hdrs = request.headers().clone();
+                    tokio::spawn(async move {
+                        let bg_backend = if let Some(pool) = swr_lb.get_pool(&swr_backend_name) {
+                            let ctx = SelectionContext::for_request(
+                                &pool,
+                                &swr_lb.cookie_config,
+                                &swr_hdrs,
+                                remote_addr.ip(),
+                                &swr_path_q,
+                                "",
+                                None,
                             );
-                            if let Ok(v) = HeaderValue::from_str(&server_timing) {
-                                h.insert("server-timing", v);
+                            pool.select(&ctx).map(|r| {
+                                with_route_timeout(
+                                    Cow::Owned(r.server.backend_config()),
+                                    swr_timeout_ms,
+                                )
+                            })
+                        } else {
+                            swr_cfg
+                                .get_backend(&swr_backend_name)
+                                .map(|b| with_route_timeout(Cow::Borrowed(b), swr_timeout_ms))
+                        };
+                        if let Some(b) = bg_backend {
+                            if let Ok((status, hdrs, body, lease)) = swr_pool
+                                .proxy_stream(&b, &swr_method, &swr_path_q, swr_hdrs, Bytes::new())
+                                .await
+                            {
+                                use http_body_util::BodyExt as _;
+                                let collected = body.collect().await.map(|c| c.to_bytes());
+                                lease.release();
+                                if let Ok(bytes) = collected {
+                                    let pairs: Vec<(String, String)> = hdrs
+                                        .iter()
+                                        .filter_map(|(k, v)| {
+                                            v.to_str()
+                                                .ok()
+                                                .map(|s| (k.as_str().to_string(), s.to_string()))
+                                        })
+                                        .collect();
+                                    swr_cache.put_for(
+                                        &swr_key,
+                                        swr_cred,
+                                        status.as_u16(),
+                                        &pairs,
+                                        bytes,
+                                    );
+                                }
                             }
+                        }
+                        swr_cache.finish_revalidation(&swr_key);
+                    });
+                }
+                let status = response.status().as_u16();
+                debug!(
+                    "HTTP/3 cache HIT ({}): {} {}",
+                    status, method, path_with_query
+                );
+                {
+                    let h = response.headers_mut();
+                    for key in &route.remove_headers {
+                        if let Ok(name) = HeaderName::from_bytes(key.as_bytes()) {
+                            h.remove(&name);
                         }
                     }
-                    let response = crate::compression::compress_response(
-                        &comp_req,
-                        response,
-                        &conn_headers.compression,
-                    )
-                    .await;
-                    let body_size = send_h3_response(&mut stream, response).await?;
-                    let latency = start_time.elapsed();
-                    metrics.requests.request_end_full(
-                        status,
-                        latency,
-                        body.len() as u64,
-                        body_size as u64,
-                        Some(&path),
+                    super::apply_response_policy_headers_to_map(
+                        h,
+                        Some(route),
+                        &conn_headers.response_headers,
+                        conn_headers.server.as_ref(),
+                        host.as_deref(),
+                        &path,
                     );
-                    log_access(&AccessLogEntry {
-                        ja3: fingerprint.ja3_hash.as_deref(),
-                        ja4: fingerprint.ja4_hash.as_deref(),
-                        backend: Some("cache"),
-                        remote_addr,
-                        method,
-                        path: &path,
-                        protocol: "HTTP/3",
-                        status,
-                        body_size,
-                        referer,
-                        user_agent,
-                        host: host.as_deref(),
-                        response_time_ms: latency.as_millis().try_into().unwrap_or(u64::MAX),
-                    });
-                    return Ok(());
+                    h.insert(
+                        header::ALT_SVC,
+                        conn_headers.alt_svc(&config, host.as_deref()),
+                    );
+                    if let Some((name, id)) = &request_id {
+                        h.insert(name.clone(), id.clone());
+                    }
+                    if config.headers.server_timing_enabled {
+                        let processing_time = start_time.elapsed();
+                        let server_timing = format!(
+                            "proxy;dur={:.2};desc=\"{}\", quic;desc=\"QUIC v1\"",
+                            processing_time.as_secs_f64() * 1000.0,
+                            config.headers.server_timing_desc.replace('"', "'")
+                        );
+                        if let Ok(v) = HeaderValue::from_str(&server_timing) {
+                            h.insert("server-timing", v);
+                        }
+                    }
                 }
-                leading
-            } else {
-                None
-            };
+                let response = crate::compression::compress_response(
+                    &comp_req,
+                    response,
+                    &conn_headers.compression,
+                )
+                .await;
+                let body_size = send_h3_response(&mut stream, response).await?;
+                let latency = start_time.elapsed();
+                metrics.requests.request_end_full(
+                    status,
+                    latency,
+                    body.len() as u64,
+                    body_size as u64,
+                    Some(&path),
+                );
+                log_access(&AccessLogEntry {
+                    ja3: fingerprint.ja3_hash.as_deref(),
+                    ja4: fingerprint.ja4_hash.as_deref(),
+                    backend: Some("cache"),
+                    remote_addr,
+                    method,
+                    path: &path,
+                    protocol: "HTTP/3",
+                    status,
+                    body_size,
+                    referer,
+                    user_agent,
+                    host: host.as_deref(),
+                    response_time_ms: latency.as_millis().try_into().unwrap_or(u64::MAX),
+                });
+                return Ok(());
+            }
+            leading
+        } else {
+            None
+        };
 
         // Pool-aware backend selection on cache miss, matching the TCP listener order.
         let path_telemetry = crate::transport_steering::PathTelemetry::from_quinn_connection(&quic);
-        let (steered_link, mut pool_steering_active) =
+        let (mut steered_link, mut pool_steering_active) =
             (crate::transport_steering::LinkClass::Unknown, false);
         let mut pool_slot: Option<crate::load_balancer::ConnectionSlot> = None;
         let mut pool_choice: Option<(Arc<crate::load_balancer::BackendPool>, SelectionContext)> =
@@ -1923,6 +1992,7 @@ impl QuicListener {
                         has_affinity,
                         has_custom_weights,
                     );
+                    steered_link = link;
                     pool_steering_active =
                         eligible && link == crate::transport_steering::LinkClass::Constrained;
                 }
@@ -1935,7 +2005,11 @@ impl QuicListener {
                     host.as_deref().unwrap_or_default(),
                     request.uri().query(),
                 );
-                let chosen = pool.select_queued(&ctx).await;
+                let chosen = if pool_steering_active {
+                    pool.select_steered(&ctx).await
+                } else {
+                    pool.select_queued(&ctx).await
+                };
                 pool_choice = Some((Arc::clone(&pool), ctx));
                 match chosen {
                     Some(result) => {
@@ -2195,15 +2269,44 @@ impl QuicListener {
         let request_body_len = request_body.len() as u64;
 
         let backend_start = std::time::Instant::now();
+        let mut coalesce_leader: Option<crate::transport_steering::CoalesceLeader> = None;
         if pool_steering_active
             && matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
         {
-            let _ = crate::transport_steering::shared().try_coalesce(
-                &path_with_query,
-                crate::transport_steering::LinkClass::Constrained,
-            );
+            match crate::transport_steering::shared()
+                .coalesce_flight(&path_with_query, steered_link)
+            {
+                crate::transport_steering::CoalesceFlight::Bypass => {}
+                crate::transport_steering::CoalesceFlight::Leader(leader) => {
+                    coalesce_leader = Some(leader);
+                }
+                crate::transport_steering::CoalesceFlight::Waiter(mut rx) => {
+                    let wait_ms = crate::transport_steering::shared()
+                        .config()
+                        .coalesce_window_ms
+                        .max(50);
+                    let got = tokio::time::timeout(
+                        std::time::Duration::from_millis(wait_ms),
+                        rx.wait_for(|v| v.is_some()),
+                    )
+                    .await;
+                    if let Ok(Ok(guard)) = got {
+                        if let Some(outcome) = guard.as_ref() {
+                            let mut builder = http::Response::builder().status(outcome.status);
+                            for (k, v) in &outcome.headers {
+                                builder = builder.header(k, v);
+                            }
+                            if let Ok(resp) =
+                                builder.body(axum::body::Body::from(outcome.body.clone()))
+                            {
+                                let _ = send_h3_response(&mut stream, resp).await?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
         }
-        let _ = steered_link;
         // Kept for another member of a pool, should the first be unreachable
         let headers_again = pool_choice.as_ref().map(|_| headers.clone());
         let mut proxied = backend_pool
@@ -2300,8 +2403,29 @@ impl QuicListener {
             }
         };
         let (stream_status, mut stream_headers, stream_body, backend_lease) = match proxied {
+            Ok((status, hdrs, body, lease)) if status.is_server_error() => {
+                if let Some(stale) = cache_plan.as_ref().filter(|p| p.lookup).and_then(|p| {
+                    cache.lookup_stale_on_error(&p.key, *request.method() == http::Method::HEAD)
+                }) {
+                    if let Some(leader) = coalesce_leader.take() {
+                        leader.finish(None);
+                    }
+                    let _ = send_h3_response(&mut stream, stale).await?;
+                    return Ok(());
+                }
+                (status, hdrs, body, lease)
+            }
             Ok(r) => r,
             Err(e) => {
+                if let Some(leader) = coalesce_leader.take() {
+                    leader.finish(None);
+                }
+                if let Some(stale) = cache_plan.as_ref().filter(|p| p.lookup).and_then(|p| {
+                    cache.lookup_stale_on_error(&p.key, *request.method() == http::Method::HEAD)
+                }) {
+                    let _ = send_h3_response(&mut stream, stale).await?;
+                    return Ok(());
+                }
                 // A failed backend request is answered, not dropped. The `?`
                 // here reset the stream with no final response at all, so a
                 // client saw nothing — or only the 103 sent ahead of it —
@@ -2513,6 +2637,22 @@ impl QuicListener {
                 )
             })?;
             axum::body::Body::from(stripped)
+        } else if let Some(leader) = coalesce_leader.take() {
+            let whole = http_body_util::Limited::new(stream_body, crate::json_strip::MAX_BYTES)
+                .collect()
+                .await
+                .map_err(|e| {
+                    body_failed();
+                    anyhow::anyhow!("Failed to read coalesced response body: {}", e)
+                })?
+                .to_bytes();
+            backend_lease.release();
+            leader.finish(Some(crate::transport_steering::CoalescedOutcome {
+                status: stream_status,
+                headers: stream_headers.clone(),
+                body: whole.clone(),
+            }));
+            axum::body::Body::from(whole)
         } else {
             let leased = crate::backend_client::ReleaseOnEnd::new(stream_body, backend_lease);
             axum::body::Body::new(crate::http_listener::HeldBody {

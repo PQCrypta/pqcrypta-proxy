@@ -215,6 +215,32 @@ impl StaleGrant {
         }
         false
     }
+
+    /// Join or lead a single-flight coalescing group for safe GET/HEAD requests
+    /// on constrained connections when `coalescing_enabled` is true.
+    pub fn coalesce_flight(&self, key: &str, link: LinkClass) -> CoalesceFlight {
+        let cfg = self.config.load();
+        if !cfg.enabled || !cfg.coalescing_enabled || link != LinkClass::Constrained {
+            return CoalesceFlight::Bypass;
+        }
+        if let Some(rx) = self.coalesce_flights.get(key) {
+            self.coalesced_requests.fetch_add(1, Ordering::Relaxed);
+            return CoalesceFlight::Waiter(rx.clone());
+        }
+        if !self
+            .coalesce_cap
+            .admits(self.coalesce_flights.len(), || self.coalesce_flights.len())
+        {
+            return CoalesceFlight::Bypass;
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        self.coalesce_flights.insert(key.to_string(), rx);
+        CoalesceFlight::Leader(CoalesceLeader {
+            key: key.to_string(),
+            tx,
+            flights: Arc::clone(&self.coalesce_flights),
+        })
+    }
 }
 
 /// Snapshot of transport steering activity and guardrail skips.
@@ -232,6 +258,45 @@ pub struct TransportSteeringSnapshot {
     pub coalesced_requests: u64,
 }
 
+/// Outcome published by a single-flight coalescing leader to waiting requests.
+#[derive(Debug, Clone)]
+pub struct CoalescedOutcome {
+    pub status: http::StatusCode,
+    pub headers: http::HeaderMap,
+    pub body: bytes::Bytes,
+}
+
+/// Role in a single-flight coalescing group for identical GET/HEAD requests on
+/// constrained connections.
+pub enum CoalesceFlight {
+    /// Coalescing is inactive or bypassed; execute normally.
+    Bypass,
+    /// This request leads the upstream fetch and publishes its outcome on drop/finish.
+    Leader(CoalesceLeader),
+    /// Another constrained request is already fetching this key; wait for its outcome.
+    Waiter(tokio::sync::watch::Receiver<Option<CoalescedOutcome>>),
+}
+
+/// Guard held by the single-flight leader; publishes the outcome or clears the slot.
+pub struct CoalesceLeader {
+    key: String,
+    tx: tokio::sync::watch::Sender<Option<CoalescedOutcome>>,
+    flights: Arc<DashMap<String, tokio::sync::watch::Receiver<Option<CoalescedOutcome>>>>,
+}
+
+impl CoalesceLeader {
+    pub fn finish(self, outcome: Option<CoalescedOutcome>) {
+        self.flights.remove(&self.key);
+        let _ = self.tx.send(outcome);
+    }
+}
+
+impl Drop for CoalesceLeader {
+    fn drop(&mut self) {
+        self.flights.remove(&self.key);
+    }
+}
+
 /// Process-wide transport-aware steering coordinator.
 pub struct TransportSteering {
     config: ArcSwap<TransportSteeringConfig>,
@@ -242,6 +307,7 @@ pub struct TransportSteering {
     rfc5861_stale_denied: AtomicU64,
     coalesced_requests: AtomicU64,
     coalesce_keys: DashMap<String, Instant>,
+    coalesce_flights: Arc<DashMap<String, tokio::sync::watch::Receiver<Option<CoalescedOutcome>>>>,
     coalesce_cap: Ceiling,
 }
 
@@ -262,6 +328,7 @@ impl TransportSteering {
             rfc5861_stale_denied: AtomicU64::new(0),
             coalesced_requests: AtomicU64::new(0),
             coalesce_keys: DashMap::new(),
+            coalesce_flights: Arc::new(DashMap::new()),
             coalesce_cap: Ceiling::new(MAX_COALESCE_KEYS, SWEEP_GAP),
         }
     }
@@ -333,6 +400,32 @@ impl TransportSteering {
             self.coalesce_keys.insert(key.to_string(), now);
         }
         false
+    }
+
+    /// Join or lead a single-flight coalescing group for safe GET/HEAD requests
+    /// on constrained connections when `coalescing_enabled` is true.
+    pub fn coalesce_flight(&self, key: &str, link: LinkClass) -> CoalesceFlight {
+        let cfg = self.config.load();
+        if !cfg.enabled || !cfg.coalescing_enabled || link != LinkClass::Constrained {
+            return CoalesceFlight::Bypass;
+        }
+        if let Some(rx) = self.coalesce_flights.get(key) {
+            self.coalesced_requests.fetch_add(1, Ordering::Relaxed);
+            return CoalesceFlight::Waiter(rx.clone());
+        }
+        if !self
+            .coalesce_cap
+            .admits(self.coalesce_flights.len(), || self.coalesce_flights.len())
+        {
+            return CoalesceFlight::Bypass;
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        self.coalesce_flights.insert(key.to_string(), rx);
+        CoalesceFlight::Leader(CoalesceLeader {
+            key: key.to_string(),
+            tx,
+            flights: Arc::clone(&self.coalesce_flights),
+        })
     }
 
     /// Evaluate strict RFC 5861 stale eligibility for an entry past freshness lifetime.
@@ -481,5 +574,105 @@ mod tests {
             .classify(&steering.config()),
             LinkClass::Constrained
         );
+    }
+
+    #[tokio::test]
+    async fn constrained_connection_steers_and_coalesces_while_unconstrained_does_not() {
+        use crate::config::{BackendPoolConfig, PoolServerConfig};
+        use crate::load_balancer::{BackendPool, SelectionContext};
+
+        let steering = TransportSteering::new();
+        steering.configure(&TransportSteeringConfig {
+            enabled: true,
+            coalescing_enabled: true,
+            ..TransportSteeringConfig::default()
+        });
+
+        let pool = BackendPool::from_config(
+            "api-pool",
+            &BackendPoolConfig {
+                algorithm: "round_robin".into(),
+                servers: vec![
+                    PoolServerConfig {
+                        id: Some("slow".into()),
+                        address: "127.0.0.1:19001".into(),
+                        ..PoolServerConfig::default()
+                    },
+                    PoolServerConfig {
+                        id: Some("fast".into()),
+                        address: "127.0.0.1:19002".into(),
+                        ..PoolServerConfig::default()
+                    },
+                ],
+                ..BackendPoolConfig::default()
+            },
+            None,
+        );
+        for s in pool.get_healthy_servers() {
+            if s.id == "slow" {
+                s.avg_response_time_us
+                    .store(80_000, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                s.avg_response_time_us
+                    .store(1_000, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        let ctx = SelectionContext::default();
+        let constrained = PathTelemetry {
+            rtt_ms: Some(250),
+            packet_loss_bps: Some(0),
+            cwnd_bytes: Some(65_536),
+        };
+        let unconstrained = PathTelemetry {
+            rtt_ms: Some(10),
+            packet_loss_bps: Some(0),
+            cwnd_bytes: Some(65_536),
+        };
+
+        let (c_link, c_steerable) =
+            steering.evaluate_path(&constrained, "round_robin", false, false, false);
+        assert_eq!(c_link, LinkClass::Constrained);
+        assert!(c_steerable);
+
+        let (u_link, u_steerable) =
+            steering.evaluate_path(&unconstrained, "round_robin", false, false, false);
+        assert_eq!(u_link, LinkClass::Unconstrained);
+        assert!(!u_steerable);
+
+        // Constrained connection repeatedly steers to "fast" (lowest avg_response_time_us).
+        for _ in 0..4 {
+            let chosen = pool.select_steered(&ctx).await.unwrap();
+            assert_eq!(chosen.server.id, "fast");
+        }
+
+        // Unconstrained connection on the exact same pool uses round_robin (hits both "slow" and "fast").
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let chosen = pool.select_queued(&ctx).await.unwrap();
+            seen.insert(chosen.server.id.clone());
+        }
+        assert!(seen.contains("slow") && seen.contains("fast"));
+
+        // Single-flight coalescing: first constrained request leads, second awaits leader's outcome.
+        let CoalesceFlight::Leader(leader) = steering.coalesce_flight("/items?q=1", c_link) else {
+            panic!("expected Leader");
+        };
+        let CoalesceFlight::Waiter(mut waiter_rx) = steering.coalesce_flight("/items?q=1", c_link)
+        else {
+            panic!("expected Waiter");
+        };
+        assert!(matches!(
+            steering.coalesce_flight("/items?q=1", u_link),
+            CoalesceFlight::Bypass
+        ));
+        leader.finish(Some(CoalescedOutcome {
+            status: http::StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            body: bytes::Bytes::from_static(b"coalesced-ok"),
+        }));
+        waiter_rx.changed().await.unwrap();
+        let outcome = waiter_rx.borrow().clone().unwrap();
+        assert_eq!(outcome.body.as_ref(), b"coalesced-ok");
     }
 }

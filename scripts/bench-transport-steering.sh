@@ -4,12 +4,12 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # Self-contained reproducible benchmark for [transport_steering] (#421):
-# 1. Builds pqcrypta-proxy and starts both an ephemeral local HTTP origin
-#    and the proxy itself.
-# 2. Measures TTFB (curl time_starttransfer), proxy CPU time per request
+# 1. Builds pqcrypta-proxy and h3-get and starts both an ephemeral local HTTP
+#    origin and the proxy itself.
+# 2. Measures HTTP/3 request latency, proxy CPU time per request
 #    (/proc/<pid>/stat), and origin connections with steering OFF.
-# 3. Reloads the proxy via /reload with [transport_steering] enabled and
-#    re-runs constrained (delayed) and unconstrained workloads.
+# 3. Shapes a constrained HTTP/3 client with `tc netem` (delay + loss) and
+#    reloads the proxy via /reload with [transport_steering] enabled.
 # 4. Prints a side-by-side comparison.
 
 set -euo pipefail
@@ -22,15 +22,20 @@ PROXY_PORT="${PROXY_PORT:-18443}"
 ADMIN_PORT="${ADMIN_PORT:-18081}"
 ORIGIN_PORT="${ORIGIN_PORT:-18080}"
 CONSTRAINED_DELAY_MS="${CONSTRAINED_DELAY_MS:-180}"
+CONSTRAINED_LOSS_PCT="${CONSTRAINED_LOSS_PCT:-2}"
 ADMIN_TOKEN="bench-token-0123456789abcdef"
+NETEM_ACTIVE=0
 
-if [[ ! -x "$ROOT_DIR/target/release/pqcrypta-proxy" ]]; then
-  echo "Building release pqcrypta-proxy..."
-  cargo build --release --bin pqcrypta-proxy
+if [[ ! -x "$ROOT_DIR/target/release/pqcrypta-proxy" || ! -x "$ROOT_DIR/target/release/h3-get" ]]; then
+  echo "Building release pqcrypta-proxy and h3-get..."
+  cargo build --release --bin pqcrypta-proxy --bin h3-get
 fi
 
 TMP_DIR="$(mktemp -d)"
 cleanup() {
+  if [[ "$NETEM_ACTIVE" -eq 1 ]]; then
+    tc qdisc del dev lo root >/dev/null 2>&1 || true
+  fi
   if [[ -n "${PROXY_PID:-}" ]]; then
     kill "$PROXY_PID" >/dev/null 2>&1 || true
   fi
@@ -114,22 +119,42 @@ cpu_ticks() {
   awk '{print $14 + $15}' "/proc/$PROXY_PID/stat" 2>/dev/null || echo 0
 }
 
+apply_netem() {
+  local mode="$1"
+  if [[ "$mode" == "constrained" ]]; then
+    if command -v tc >/dev/null 2>&1 && tc qdisc replace dev lo root netem delay "${CONSTRAINED_DELAY_MS}ms" loss "${CONSTRAINED_LOSS_PCT}%" 2>/dev/null; then
+      NETEM_ACTIVE=1
+    else
+      echo "WARN: tc netem unavailable (requires CAP_NET_ADMIN); running unshaped HTTP/3 fallback" >&2
+    fi
+  elif [[ "$NETEM_ACTIVE" -eq 1 ]]; then
+    tc qdisc del dev lo root >/dev/null 2>&1 || true
+    NETEM_ACTIVE=0
+  fi
+}
+
 run_phase() {
   local label="$1"
-  local extra_delay_ms="$2"
+  local mode="$2"
   local lat_file="$TMP_DIR/${label}.lat"
   : > "$lat_file"
+
+  apply_netem "$mode"
 
   local c0 c1 ticks_per_sec
   c0="$(cpu_ticks)"
   ticks_per_sec="$(getconf CLK_TCK 2>/dev/null || echo 100)"
 
   for _ in $(seq 1 "$REQUESTS"); do
-    if (( extra_delay_ms > 0 )); then
-      sleep "0.$(printf '%03d' "$extra_delay_ms")"
-    fi
-    curl -k -s -o /dev/null -w '%{time_starttransfer}\n' "https://127.0.0.1:$PROXY_PORT/" >> "$lat_file" || true
+    local t0 t1 elapsed_s
+    t0="$(date +%s%N)"
+    "$ROOT_DIR/target/release/h3-get" --insecure "https://127.0.0.1:$PROXY_PORT/" >/dev/null 2>&1 || true
+    t1="$(date +%s%N)"
+    elapsed_s="$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.6f", (b - a) / 1000000000.0 }')"
+    printf '%s\n' "$elapsed_s" >> "$lat_file"
   done
+
+  apply_netem "unconstrained"
 
   c1="$(cpu_ticks)"
   sort -n "$lat_file" -o "$lat_file"
@@ -147,11 +172,11 @@ run_phase() {
     "$label" "$total" "${p50:-0}" "${p95:-0}" "${p99:-0}" "$cpu_ms_per_req" "${origin_conns:-0}"
 }
 
-echo "=== Transport Steering Reproducible Benchmark (OFF vs ON) ==="
-run_phase "off_unconstrained" 0
-run_phase "off_constrained_shim" "$CONSTRAINED_DELAY_MS"
+echo "=== Transport Steering HTTP/3 Benchmark (OFF vs ON, tc netem) ==="
+run_phase "off_h3_unconstrained" "unconstrained"
+run_phase "off_h3_constrained_netem" "constrained"
 
 write_cfg "true"
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "http://127.0.0.1:$ADMIN_PORT/reload" >/dev/null
-run_phase "on_unconstrained" 0
-run_phase "on_constrained_shim" "$CONSTRAINED_DELAY_MS"
+run_phase "on_h3_unconstrained" "unconstrained"
+run_phase "on_h3_constrained_netem" "constrained"

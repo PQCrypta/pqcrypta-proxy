@@ -333,7 +333,14 @@ pub struct ResponseCache {
     inflight: Arc<DashMap<String, InFlight>>,
     /// How misses are collapsed (`http3.coalescing_*`), as last configured
     collapse: parking_lot::RwLock<CollapseSettings>,
+    /// Keys currently undergoing a single-flight `stale-while-revalidate` refresh.
+    revalidating: Arc<DashMap<String, ()>>,
 }
+
+/// Response extension attached when a `stale-while-revalidate` hit should
+/// trigger one background origin refresh.
+#[derive(Clone, Copy, Debug)]
+pub struct StaleWhileRevalidatePending;
 
 /// A miss being fetched: the requests waiting on it watch `done`, which
 /// closes when the fetch has stored its response or given up.
@@ -407,6 +414,7 @@ impl ResponseCache {
             config,
             inflight: Arc::new(DashMap::new()),
             collapse: parking_lot::RwLock::new(CollapseSettings::default()),
+            revalidating: Arc::new(DashMap::new()),
         }
     }
 
@@ -597,13 +605,16 @@ impl ResponseCache {
                 headers,
                 body,
                 age_secs,
-            } => Some(hit_response(
-                *method == Method::HEAD,
-                status,
-                &headers,
-                body,
-                age_secs,
-            )),
+            } => {
+                let mut resp =
+                    hit_response(*method == Method::HEAD, status, &headers, body, age_secs);
+                if self.store.get(&plan.key).is_some_and(|e| e.is_expired())
+                    && self.revalidating.insert(plan.key.clone(), ()).is_none()
+                {
+                    resp.extensions_mut().insert(StaleWhileRevalidatePending);
+                }
+                Some(resp)
+            }
             CacheLookup::NotModified {
                 etag,
                 last_modified,
@@ -618,6 +629,41 @@ impl ResponseCache {
             CacheLookup::Miss => None,
         };
         (stored, leading)
+    }
+
+    /// Mark a background `stale-while-revalidate` refresh for `key` complete.
+    pub fn finish_revalidation(&self, key: &str) {
+        self.revalidating.remove(key);
+    }
+
+    /// Consult `stale-if-error` for an expired cache entry when the origin fails
+    /// or returns a 5xx response.
+    pub fn lookup_stale_on_error(&self, key: &str, head_only: bool) -> Option<Response<Body>> {
+        let entry = self.store.get(key)?;
+        if !entry.is_expired() {
+            return None;
+        }
+        let stale_age_secs = Instant::now()
+            .saturating_duration_since(entry.expires_at)
+            .as_secs();
+        let granted = entry.cache_control.as_deref().is_some_and(|cc| {
+            crate::transport_steering::shared().check_stale_grant(cc, stale_age_secs, true)
+        });
+        if !granted {
+            return None;
+        }
+        let mut resp = hit_response(
+            head_only,
+            entry.status,
+            &entry.headers,
+            entry.body.clone(),
+            entry.created_at.elapsed().as_secs(),
+        );
+        resp.headers_mut().insert(
+            header::WARNING,
+            axum::http::HeaderValue::from_static("110 - \"Response is Stale\""),
+        );
+        Some(resp)
     }
 
     /// Look up a response for a request without credentials.
