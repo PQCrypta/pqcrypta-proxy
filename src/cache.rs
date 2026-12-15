@@ -699,13 +699,23 @@ impl ResponseCache {
             let stale_age_secs = Instant::now()
                 .saturating_duration_since(entry.expires_at)
                 .as_secs();
-            let granted = entry.cache_control.as_deref().is_some_and(|cc| {
-                crate::transport_steering::shared().check_stale_grant(cc, stale_age_secs, false)
-            });
+            let steering = crate::transport_steering::shared();
+            let granted = entry
+                .cache_control
+                .as_deref()
+                .is_some_and(|cc| steering.check_stale_grant(cc, stale_age_secs, false));
             if !granted {
+                // Keep expired entries that remain eligible for `stale-if-error`
+                // so a 5xx or origin failure on this miss can still fall back.
+                let keep_for_stale_on_error = entry
+                    .cache_control
+                    .as_deref()
+                    .is_some_and(|cc| steering.can_serve_stale_on_error(cc, stale_age_secs));
                 // The map's guard goes before `queues` is taken (see the type).
                 drop(entry);
-                self.remove_expired(key);
+                if !keep_for_stale_on_error {
+                    self.remove_expired(key);
+                }
                 return CacheLookup::Miss;
             }
         }

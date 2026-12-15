@@ -420,6 +420,13 @@ impl TransportSteering {
         }
     }
 
+    /// Return whether an expired entry is within its `stale-if-error` window so
+    /// a cache miss keeps it available if the origin attempt fails or 5xxs.
+    pub fn can_serve_stale_on_error(&self, cache_control: &str, stale_age_secs: u64) -> bool {
+        let cfg = self.config.load();
+        StaleGrant::parse_cache_control(cache_control).allows_stale(stale_age_secs, true, &cfg)
+    }
+
     pub fn snapshot(&self) -> TransportSteeringSnapshot {
         let cfg = self.config.load();
         TransportSteeringSnapshot {
