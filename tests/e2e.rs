@@ -4249,6 +4249,19 @@ async fn start_stale_if_error_backend() -> (
     (addr, fail_503, hits, shutdown_tx)
 }
 
+async fn fetch_for_stale_test(
+    proxy: &Proxy,
+    use_h3: bool,
+    path: &str,
+) -> (StatusCode, hyper::HeaderMap, Vec<u8>) {
+    if use_h3 {
+        proxy.h3(path, &[]).await
+    } else {
+        let (status, headers, body) = proxy.tcp(true, path, &[]).await;
+        (status, headers, body.to_vec())
+    }
+}
+
 async fn run_stale_if_error_scenario(use_h3: bool, path: &str) {
     let (origin, fail_503, hits, shutdown_tx) = start_stale_if_error_backend().await;
     let proxy = Proxy::start_with(origin, |config, _| {
@@ -4256,16 +4269,7 @@ async fn run_stale_if_error_scenario(use_h3: bool, path: &str) {
     })
     .await;
 
-    let fetch = |proxy: &Proxy| async move {
-        if use_h3 {
-            proxy.h3(path, &[]).await
-        } else {
-            let (status, headers, body) = proxy.tcp(true, path, &[]).await;
-            (status, headers, body.to_vec())
-        }
-    };
-
-    let (status, _, body) = fetch(&proxy).await;
+    let (status, _, body) = fetch_for_stale_test(&proxy, use_h3, path).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, b"cached-v1");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -4274,7 +4278,7 @@ async fn run_stale_if_error_scenario(use_h3: bool, path: &str) {
     tokio::time::sleep(Duration::from_millis(1250)).await;
 
     fail_503.store(true, Ordering::SeqCst);
-    let (status, headers, body) = fetch(&proxy).await;
+    let (status, headers, body) = fetch_for_stale_test(&proxy, use_h3, path).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -4290,7 +4294,7 @@ async fn run_stale_if_error_scenario(use_h3: bool, path: &str) {
     // Tear down the origin listener to force an origin connection error.
     let _ = shutdown_tx.send(());
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let (status, headers, body) = fetch(&proxy).await;
+    let (status, headers, body) = fetch_for_stale_test(&proxy, use_h3, path).await;
     assert_eq!(
         status,
         StatusCode::OK,
