@@ -3461,6 +3461,103 @@ pub(crate) fn copy_forwardable_headers(src: &http::HeaderMap, dst: &mut http::He
     }
 }
 
+struct CachedReplyMeta<'a> {
+    headers: &'a HeaderMap,
+    client_addr: SocketAddr,
+    method: &'a Method,
+    method_str: &'a str,
+    path: &'a str,
+    protocol_str: &'a str,
+    referer: Option<&'a str>,
+    user_agent: Option<&'a str>,
+    host_str: &'a str,
+    request_id: Option<&'a (header::HeaderName, HeaderValue)>,
+}
+
+fn finish_cached_response(
+    state: &HttpListenerState,
+    route: &crate::config::RouteConfig,
+    mut resp: Response,
+    meta: &CachedReplyMeta<'_>,
+    elapsed: std::time::Duration,
+) -> Response {
+    // The entry may have been stored by another transport, as the
+    // backend sent it: what the route does to a response's
+    // headers is done to this one too.
+    {
+        let h = resp.headers_mut();
+        for key in &route.remove_headers {
+            if let Ok(name) = header::HeaderName::from_bytes(key.as_bytes()) {
+                h.remove(&name);
+            }
+        }
+        for (key, value) in &route.headers_override {
+            if let (Ok(name), Ok(val)) = (
+                header::HeaderName::from_bytes(key.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                h.insert(name, val);
+            }
+        }
+        if route.stripe_compatibility {
+            h.remove("cross-origin-embedder-policy");
+            h.remove("cross-origin-opener-policy");
+        }
+        if let Some(server) = &state.server_header_value {
+            h.insert(header::SERVER, server.clone());
+        }
+    }
+    if let Some((name, id)) = meta.request_id {
+        resp.headers_mut().insert(name.clone(), id.clone());
+    }
+    // The security layer leaves what the route decided alone, on
+    // a stored response as on a new one.
+    let owned = layers::RouteOwnedHeaders::of(route);
+    if !owned.is_empty() {
+        resp.extensions_mut().insert(owned);
+    }
+    let status = resp.status().as_u16();
+    state
+        .metrics
+        .requests
+        .request_end_full(status, elapsed, 0, 0, Some(meta.path));
+    log_access(&AccessLogEntry {
+        ja3: meta.headers.get("x-ja3-hash").and_then(|v| v.to_str().ok()),
+        ja4: meta.headers.get("x-ja4-hash").and_then(|v| v.to_str().ok()),
+        backend: Some("cache"),
+        remote_addr: meta.client_addr,
+        method: meta.method_str,
+        path: meta.path,
+        protocol: meta.protocol_str,
+        status,
+        body_size: if *meta.method == Method::HEAD {
+            0
+        } else {
+            crate::access_logger::declared_body_size(resp.headers())
+        },
+        referer: meta.referer,
+        user_agent: meta.user_agent,
+        host: Some(meta.host_str),
+        response_time_ms: elapsed.as_millis().try_into().unwrap_or(u64::MAX),
+    });
+    resp
+}
+
+fn try_serve_stale_on_error(
+    state: &HttpListenerState,
+    route: &crate::config::RouteConfig,
+    cache_plan: Option<&crate::cache::CachePlan>,
+    meta: &CachedReplyMeta<'_>,
+    elapsed: std::time::Duration,
+) -> Option<Response> {
+    let stale = cache_plan.filter(|p| p.lookup).and_then(|p| {
+        state
+            .cache
+            .lookup_stale_on_error(&p.key, *meta.method == Method::HEAD)
+    })?;
+    Some(finish_cached_response(state, route, stale, meta, elapsed))
+}
+
 /// Main proxy handler - routes requests to appropriate backends
 async fn proxy_handler(
     State(state): State<Arc<HttpListenerState>>,
@@ -3901,6 +3998,18 @@ async fn proxy_handler(
             .cache
             .plan(&method, &headers, &host, &path, uri.query())
             .filter(|_| !is_ws_upgrade);
+        let cached_meta = CachedReplyMeta {
+            headers: &headers,
+            client_addr,
+            method: &method,
+            method_str: &method_str,
+            path: &path,
+            protocol_str,
+            referer: referer.as_deref(),
+            user_agent: user_agent.as_deref(),
+            host_str: &host_str,
+            request_id: request_id.as_ref(),
+        };
         // The fetch this request leads, when it is the first to miss: held
         // until its response is stored, so identical requests wait for it
         // rather than each going to the backend (ResponseCache::lookup).
@@ -3937,73 +4046,13 @@ async fn proxy_handler(
                         )),
                     });
                 }
-                // The entry may have been stored by another transport, as the
-                // backend sent it: what the route does to a response's
-                // headers is done to this one too.
-                {
-                    let h = resp.headers_mut();
-                    for key in &route.remove_headers {
-                        if let Ok(name) = header::HeaderName::from_bytes(key.as_bytes()) {
-                            h.remove(&name);
-                        }
-                    }
-                    for (key, value) in &route.headers_override {
-                        if let (Ok(name), Ok(val)) = (
-                            header::HeaderName::from_bytes(key.as_bytes()),
-                            HeaderValue::from_str(value),
-                        ) {
-                            h.insert(name, val);
-                        }
-                    }
-                    if route.stripe_compatibility {
-                        h.remove("cross-origin-embedder-policy");
-                        h.remove("cross-origin-opener-policy");
-                    }
-                    if let Some(server) = &state.server_header_value {
-                        h.insert(header::SERVER, server.clone());
-                    }
-                }
-                if let Some((name, id)) = &request_id {
-                    resp.headers_mut().insert(name.clone(), id.clone());
-                }
-                // The security layer leaves what the route decided alone, on
-                // a stored response as on a new one.
-                let owned = layers::RouteOwnedHeaders::of(route);
-                if !owned.is_empty() {
-                    resp.extensions_mut().insert(owned);
-                }
-                let status = resp.status().as_u16();
-                state.metrics.requests.request_end_full(
-                    status,
+                return finish_cached_response(
+                    &state,
+                    route,
+                    resp,
+                    &cached_meta,
                     request_start.elapsed(),
-                    0,
-                    0,
-                    Some(&path),
                 );
-                log_access(&AccessLogEntry {
-                    ja3: headers.get("x-ja3-hash").and_then(|v| v.to_str().ok()),
-                    ja4: headers.get("x-ja4-hash").and_then(|v| v.to_str().ok()),
-                    backend: Some("cache"),
-                    remote_addr: client_addr,
-                    method: &method_str,
-                    path: &path,
-                    protocol: protocol_str,
-                    status,
-                    body_size: if method == Method::HEAD {
-                        0
-                    } else {
-                        crate::access_logger::declared_body_size(resp.headers())
-                    },
-                    referer: referer.as_deref(),
-                    user_agent: user_agent.as_deref(),
-                    host: Some(&host_str),
-                    response_time_ms: request_start
-                        .elapsed()
-                        .as_millis()
-                        .try_into()
-                        .unwrap_or(u64::MAX),
-                });
-                return resp;
             }
             leading
         } else {
@@ -4373,6 +4422,16 @@ async fn proxy_handler(
                     );
                 }
 
+                if let Some(resp) = try_serve_stale_on_error(
+                    &state,
+                    route,
+                    cache_plan.as_ref(),
+                    &cached_meta,
+                    response_time,
+                ) {
+                    return resp;
+                }
+
                 warn!(
                     "Backend request to '{}' timed out after {}ms",
                     route.backend,
@@ -4418,6 +4477,27 @@ async fn proxy_handler(
 
                 // Record success for circuit breaker (single backend)
                 state.security.record_backend_result(&route.backend, true);
+
+                if backend_response.status().is_server_error() {
+                    if let Some(resp) = try_serve_stale_on_error(
+                        &state,
+                        route,
+                        cache_plan.as_ref(),
+                        &cached_meta,
+                        response_time,
+                    ) {
+                        if let (Some(server), Some(ref pn)) = (&pool_server, &pool_name) {
+                            state.load_balancer.record_response(
+                                pn,
+                                server.as_ref(),
+                                response_time,
+                                backend_response.status().as_u16(),
+                            );
+                        }
+                        drop((backend_response, lease));
+                        return resp;
+                    }
+                }
 
                 let (mut parts, incoming_body) = backend_response.into_parts();
                 // The connection goes back to the pool when whoever reads this
@@ -4818,6 +4898,16 @@ async fn proxy_handler(
                         response_time,
                         false,
                     );
+                }
+
+                if let Some(resp) = try_serve_stale_on_error(
+                    &state,
+                    route,
+                    cache_plan.as_ref(),
+                    &cached_meta,
+                    response_time,
+                ) {
+                    return resp;
                 }
 
                 error!("Backend request failed: {:#}", e);

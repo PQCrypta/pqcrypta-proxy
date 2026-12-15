@@ -4176,3 +4176,138 @@ mod media_over_quic {
         assert_eq!(header.group, 2, "the group after the fill");
     }
 }
+
+async fn start_stale_if_error_backend() -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<AtomicUsize>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fail_503 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let fail_flag = Arc::clone(&fail_503);
+    let counter = Arc::clone(&hits);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => {
+                    drop(listener);
+                    return;
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        return;
+                    };
+                    let fail_flag = Arc::clone(&fail_flag);
+                    let counter = Arc::clone(&counter);
+                    tokio::spawn(async move {
+                        let service = hyper::service::service_fn(
+                            move |_req: Request<hyper::body::Incoming>| {
+                                let fail_flag = Arc::clone(&fail_flag);
+                                let counter = Arc::clone(&counter);
+                                async move {
+                                    counter.fetch_add(1, Ordering::SeqCst);
+                                    if fail_flag.load(Ordering::SeqCst) {
+                                        return Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                                .header("connection", "close")
+                                                .body(Full::new(Bytes::from_static(b"upstream down")))
+                                                .unwrap(),
+                                        );
+                                    }
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "text/plain")
+                                            .header(
+                                                "cache-control",
+                                                "public, max-age=1, stale-if-error=60",
+                                            )
+                                            .header("connection", "close")
+                                            .body(Full::new(Bytes::from_static(b"cached-v1")))
+                                            .unwrap(),
+                                    )
+                                }
+                            },
+                        );
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    (addr, fail_503, hits, shutdown_tx)
+}
+
+async fn run_stale_if_error_scenario(use_h3: bool, path: &str) {
+    let (origin, fail_503, hits, shutdown_tx) = start_stale_if_error_backend().await;
+    let proxy = Proxy::start_with(origin, |config, _| {
+        format!("{config}\n[transport_steering]\nenabled = true\nstale_fallback_enabled = true\n")
+    })
+    .await;
+
+    let fetch = |proxy: &Proxy| async move {
+        if use_h3 {
+            proxy.h3(path, &[]).await
+        } else {
+            proxy.tcp(true, path, &[]).await
+        }
+    };
+
+    let (status, _, body) = fetch(&proxy).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"cached-v1");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Wait past max-age=1 so subsequent requests consult the origin.
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+
+    fail_503.store(true, Ordering::SeqCst);
+    let (status, headers, body) = fetch(&proxy).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "5xx should fall back to stale-if-error"
+    );
+    assert_eq!(body, b"cached-v1");
+    assert!(headers
+        .get("warning")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|w| w.contains("110")));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // Tear down the origin listener to force an origin connection error.
+    let _ = shutdown_tx.send(());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (status, headers, body) = fetch(&proxy).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "origin failure should fall back to stale-if-error"
+    );
+    assert_eq!(body, b"cached-v1");
+    assert!(headers
+        .get("warning")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|w| w.contains("110")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_if_error_serves_cached_response_on_tcp() {
+    run_stale_if_error_scenario(false, "/stale-tcp").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_if_error_serves_cached_response_on_http3() {
+    run_stale_if_error_scenario(true, "/stale-h3").await;
+}
