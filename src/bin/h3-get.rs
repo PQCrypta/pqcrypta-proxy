@@ -79,37 +79,7 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-async fn get(url: &str) -> anyhow::Result<(u16, Duration)> {
-    let uri: http::Uri = url.parse().context("parsing the url")?;
-    let host = uri.host().ok_or_else(|| anyhow!("url has no host"))?;
-    let port = uri.port_u16().unwrap_or(443);
-
-    // Resolve here rather than letting the endpoint do it, so a DNS failure is
-    // reported as a DNS failure instead of a connection one.
-    //
-    // Every address, not just the first: a UDP socket is bound to one family, and
-    // quinn rejects a remote from the other one outright ("invalid remote
-    // address"). Taking `next()` alone meant any dual-stack host whose AAAA came
-    // back first (haproxy.com does) failed before a packet was ever sent, which
-    // reads as a broken origin rather than a client that never tried.
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("resolving {host}:{port}"))?
-        .collect();
-    let addr = *addrs
-        .iter()
-        .find(|a| a.is_ipv4())
-        .or_else(|| addrs.first())
-        .ok_or_else(|| anyhow!("{host}:{port} resolved to nothing"))?;
-    // Bind the family the chosen address actually needs.
-    let bind: std::net::SocketAddr = if addr.is_ipv4() {
-        "0.0.0.0:0"
-            .parse()
-            .expect("INADDR_ANY:0 is a valid address")
-    } else {
-        "[::]:0".parse().expect("in6addr_any:0 is a valid address")
-    };
-
+fn load_root_certs() -> anyhow::Result<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
@@ -151,6 +121,42 @@ async fn get(url: &str) -> anyhow::Result<(u16, Duration)> {
                 .with_context(|| format!("adding CA cert from {extra_ca}"))?;
         }
     }
+
+    Ok(roots)
+}
+
+async fn get(url: &str) -> anyhow::Result<(u16, Duration)> {
+    let uri: http::Uri = url.parse().context("parsing the url")?;
+    let host = uri.host().ok_or_else(|| anyhow!("url has no host"))?;
+    let port = uri.port_u16().unwrap_or(443);
+
+    // Resolve here rather than letting the endpoint do it, so a DNS failure is
+    // reported as a DNS failure instead of a connection one.
+    //
+    // Every address, not just the first: a UDP socket is bound to one family, and
+    // quinn rejects a remote from the other one outright ("invalid remote
+    // address"). Taking `next()` alone meant any dual-stack host whose AAAA came
+    // back first (haproxy.com does) failed before a packet was ever sent, which
+    // reads as a broken origin rather than a client that never tried.
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("resolving {host}:{port}"))?
+        .collect();
+    let addr = *addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .ok_or_else(|| anyhow!("{host}:{port} resolved to nothing"))?;
+    // Bind the family the chosen address actually needs.
+    let bind: std::net::SocketAddr = if addr.is_ipv4() {
+        "0.0.0.0:0"
+            .parse()
+            .expect("INADDR_ANY:0 is a valid address")
+    } else {
+        "[::]:0".parse().expect("in6addr_any:0 is a valid address")
+    };
+
+    let roots = load_root_certs()?;
 
     let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
         pqcrypta_proxy::tls::build_pqc_provider(),
