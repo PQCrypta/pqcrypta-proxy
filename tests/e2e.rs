@@ -4176,3 +4176,110 @@ mod media_over_quic {
         assert_eq!(header.group, 2, "the group after the fill");
     }
 }
+
+/// End-to-end shadow PQC enforcement test: run live PQC and classical
+/// traffic through the real listener under `downgrade_action = "log"`, inspect
+/// `/pqc/posture` and `/metrics`, then reload with `downgrade_action = "block"`
+/// and verify the exact routes/clients flagged by the shadow simulator are
+/// refused with 421 Misdirected Request while PQC traffic continues to succeed.
+#[tokio::test(flavor = "multi_thread")]
+async fn shadow_posture_predicts_exact_hard_block_enforcement() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start_with(backend, |config, _| {
+        format!("{config}\n[pqc]\nenabled = true\ndowngrade_action = \"log\"\n")
+    })
+    .await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(proxy.cert_der.clone()).unwrap();
+
+    let pqc_tls = Arc::new(proxy.client_tls(b"http/1.1"));
+    let mut classical_provider = build_pqc_provider();
+    classical_provider
+        .kx_groups
+        .retain(|g| g.name() == rustls::NamedGroup::X25519);
+    let mut classical_cfg =
+        rustls::ClientConfig::builder_with_provider(Arc::new(classical_provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    classical_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let classical_tls = Arc::new(classical_cfg);
+
+    let send_get = |tls: Arc<rustls::ClientConfig>, path: &str| {
+        let addr = proxy.https;
+        let path = path.to_string();
+        async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let stream = tokio_rustls::TlsConnector::from(tls)
+                .connect(
+                    rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    tcp,
+                )
+                .await
+                .unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = Request::builder()
+                .uri(format!("https://localhost{path}"))
+                .header("host", "localhost")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            sender.send_request(req).await.unwrap().status()
+        }
+    };
+
+    // Under `downgrade_action = "log"`, both PQ and classical succeed.
+    assert_eq!(send_get(pqc_tls.clone(), "/pq-ok").await, StatusCode::OK);
+    assert_eq!(
+        send_get(classical_tls.clone(), "/classical-exposed").await,
+        StatusCode::OK
+    );
+
+    // Shadow report on `/pqc/posture` and `/metrics` shares one set of numbers.
+    let (status, posture_body) = proxy.admin_get("/pqc/posture").await;
+    assert_eq!(status, StatusCode::OK);
+    let posture: serde_json::Value = serde_json::from_slice(&posture_body).unwrap();
+    assert_eq!(posture["shadow"]["would_allow"], 1);
+    assert_eq!(posture["shadow"]["would_block"], 1);
+    assert_eq!(posture["shadow"]["reasons"]["missing_pq_kem"], 1);
+    let flagged_route = posture["top_exposed_routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["shadow_would_block"] == 1)
+        .expect("shadow report should name the exposed classical route");
+    assert_eq!(flagged_route["key"], "/classical-exposed");
+
+    let (m_status, metrics_body) = proxy.admin_get("/metrics").await;
+    assert_eq!(m_status, StatusCode::OK);
+    let metrics_text = String::from_utf8_lossy(&metrics_body);
+    assert!(metrics_text.contains("pqcrypta_tls_shadow_would_block_total 1"));
+    assert!(metrics_text.contains("pqcrypta_tls_shadow_would_allow_total 1"));
+
+    // Flip `downgrade_action` to "block" and reload; the exact route flagged by
+    // the shadow report is now refused with 421, while PQC still succeeds.
+    let raw_cfg = std::fs::read_to_string(proxy.config_path()).unwrap();
+    let updated_cfg = raw_cfg.replace("downgrade_action = \"log\"", "downgrade_action = \"block\"");
+    std::fs::write(proxy.config_path(), updated_cfg).unwrap();
+    let (reload_status, _) = proxy.admin_post("/reload").await;
+    assert_eq!(reload_status, StatusCode::OK);
+
+    assert_eq!(send_get(pqc_tls, "/pq-ok").await, StatusCode::OK);
+    assert_eq!(
+        send_get(classical_tls, "/classical-exposed").await,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+
+    // Reset endpoint zeroes the shared posture and shadow simulator state.
+    let (reset_status, _) = proxy.admin_post("/pqc/shadow/reset").await;
+    assert_eq!(reset_status, StatusCode::OK);
+    let (_, after_reset) = proxy.admin_get("/pqc/posture").await;
+    let reset_json: serde_json::Value = serde_json::from_slice(&after_reset).unwrap();
+    assert_eq!(reset_json["total_requests"], 0);
+}

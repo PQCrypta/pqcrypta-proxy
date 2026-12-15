@@ -511,6 +511,19 @@ All responses automatically include these security headers. The `Server` header 
 | `check_key_permissions` | bool | `true` | Check TLS key file permissions |
 | `strict_key_permissions` | bool | `false` | Fail if key permissions are too permissive |
 
+```toml
+[pqc.shadow]
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | bool | `true` | Enable end-to-end HNDL posture telemetry and shadow PQC enforcement simulation |
+| `require_pq_kem` | bool | `true` | Require a post-quantum (hybrid or pure ML-KEM) key exchange in shadow simulation |
+| `require_ech` | bool | `false` | Require Encrypted Client Hello (`accepted`) in shadow simulation |
+| `min_security_level` | u8 | `3` | Minimum NIST PQC security level (`1`, `3`, or `5`) required in shadow simulation |
+| `require_origin_tls` | bool | `false` | Require TLS re-encryption/passthrough or trusted loopback origin transport |
+| `max_breakage_percent` | f64 | `5.0` | Maximum projected breakage percentage considered safe to promote to `downgrade_action = "block"` |
+
 ### PQC KEM Algorithms
 
 | Algorithm | Security Level | Type | Description |

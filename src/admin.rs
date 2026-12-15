@@ -340,6 +340,8 @@ impl AdminServer {
             .route("/moq/sessions", get(moq_sessions_handler))
             .route("/moq/tracks", get(moq_tracks_handler))
             .route("/moq/namespaces", get(moq_namespaces_handler))
+            .route("/pqc/posture", get(pqc_posture_handler))
+            .route("/pqc/shadow/reset", post(pqc_shadow_reset_handler))
             .layer(axum::middleware::from_fn_with_state(
                 auth_state,
                 auth_middleware,
@@ -1260,6 +1262,22 @@ async fn config_handler(State(state): State<Arc<AdminState>>) -> Json<ConfigResp
         backends,
         routes,
     })
+}
+
+/// End-to-end HNDL cryptographic posture and shadow PQC enforcement report.
+async fn pqc_posture_handler(
+    State(state): State<Arc<AdminState>>,
+) -> Json<crate::hndl_posture::HndlPostureSnapshot> {
+    Json(state.metrics.tls.hndl_posture().snapshot())
+}
+
+/// Reset accumulated HNDL posture and shadow PQC enforcement counters.
+async fn pqc_shadow_reset_handler(State(state): State<Arc<AdminState>>) -> Json<serde_json::Value> {
+    state.metrics.tls.hndl_posture().reset();
+    Json(serde_json::json!({
+        "reset": true,
+        "message": "HNDL posture and shadow simulator counters reset"
+    }))
 }
 
 /// Backends health endpoint
@@ -2693,6 +2711,11 @@ mod auth_tests {
             .route("/metrics/json", get(|| async { "{}" }))
             .route("/config", get(|| async { "config" }))
             .route("/reload", axum::routing::post(|| async { "reloaded" }))
+            .route("/pqc/posture", get(|| async { "{}" }))
+            .route(
+                "/pqc/shadow/reset",
+                axum::routing::post(|| async { "{\"reset\":true}" }),
+            )
             .layer(axum::middleware::from_fn_with_state(
                 auth.clone(),
                 auth_middleware,
@@ -2731,6 +2754,8 @@ mod auth_tests {
             ("GET", "/config"),
             ("POST", "/reload"),
             ("POST", "/metrics"),
+            ("GET", "/pqc/posture"),
+            ("POST", "/pqc/shadow/reset"),
         ] {
             assert_eq!(
                 call_route(&auth, method, path, &metrics_token).await,

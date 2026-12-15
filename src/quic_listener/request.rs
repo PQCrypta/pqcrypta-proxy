@@ -2245,6 +2245,37 @@ impl QuicListener {
         }
         // The outcome goes to the pool and the circuit breaker, as it does on TCP.
         let backend_ok = proxied.is_ok();
+        {
+            let kex_group = handshake.kex_group.as_deref();
+            let post_quantum = kex_group.map(|_| handshake.is_post_quantum());
+            let ech = (!handshake.ech.is_empty()).then_some(handshake.ech);
+            let effective_tls_mode = if backend.wants_tls() {
+                crate::config::TlsMode::Reencrypt
+            } else {
+                backend.tls_mode.clone()
+            };
+            let origin_connected_leg = backend_ok.then(|| {
+                crate::hndl_posture::OriginLegSecurity::classify(
+                    backend.wants_tls(),
+                    &effective_tls_mode,
+                    &backend.address,
+                )
+            });
+            metrics
+                .tls
+                .hndl_posture()
+                .record(&crate::hndl_posture::RequestPostureInput {
+                    client_tls: true,
+                    kex_group,
+                    post_quantum,
+                    ech,
+                    ja4: fingerprint.ja4_hash.as_deref(),
+                    host: host.as_deref(),
+                    route: Some(path.as_str()),
+                    origin_configured_tls_mode: Some(backend.tls_mode.clone()),
+                    origin_connected_leg,
+                });
+        }
         if let Some(server) = &pool_server {
             match &proxied {
                 Ok((status, ..)) => load_balancer.record_response(

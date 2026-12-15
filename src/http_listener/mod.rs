@@ -4330,6 +4330,47 @@ async fn proxy_handler(
             Err((crate::backend_client::SendError::Failed(e), _)) => Ok(Err(e)),
         };
 
+        {
+            let client_tls = headers.contains_key("x-tls-version")
+                || headers.contains_key("x-tls-group")
+                || headers.contains_key("x-pqc-enabled");
+            let kex_group = headers.get("x-tls-group").and_then(|v| v.to_str().ok());
+            let post_quantum = headers
+                .get("x-pqc-enabled")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v == "true");
+            let ech = headers.get("x-tls-ech").and_then(|v| v.to_str().ok());
+            let ja4 = headers.get("x-ja4-hash").and_then(|v| v.to_str().ok());
+            let effective_tls_mode = if backend_cfg.wants_tls() {
+                TlsMode::Reencrypt
+            } else {
+                backend_cfg.tls_mode.clone()
+            };
+            let origin_connected_leg = match &result {
+                Ok(Ok(_)) => Some(crate::hndl_posture::OriginLegSecurity::classify(
+                    backend_cfg.wants_tls(),
+                    &effective_tls_mode,
+                    &backend_cfg.address,
+                )),
+                _ => None,
+            };
+            state
+                .metrics
+                .tls
+                .hndl_posture()
+                .record(&crate::hndl_posture::RequestPostureInput {
+                    client_tls,
+                    kex_group,
+                    post_quantum,
+                    ech,
+                    ja4,
+                    host: Some(host.as_str()),
+                    route: Some(path.as_str()),
+                    origin_configured_tls_mode: Some(backend_cfg.tls_mode.clone()),
+                    origin_connected_leg,
+                });
+        }
+
         match result {
             Err(_) => {
                 let response_time = request_start.elapsed();

@@ -2409,6 +2409,9 @@ pub struct PqcConfig {
     /// Fail startup if key permissions are insecure (vs just warning)
     #[serde(default)]
     pub strict_key_permissions: bool,
+    /// End-to-end HNDL exposure telemetry and shadow PQC enforcement policy (`[pqc.shadow]`)
+    #[serde(default)]
+    pub shadow: crate::hndl_posture::PqcShadowPolicy,
 }
 
 fn default_min_security_level() -> u8 {
@@ -2444,6 +2447,7 @@ impl Default for PqcConfig {
             verify_provider: true,
             check_key_permissions: true,
             strict_key_permissions: false,
+            shadow: crate::hndl_posture::PqcShadowPolicy::default(),
         }
     }
 }
@@ -5559,6 +5563,20 @@ impl ProxyConfig {
             return Err(anyhow::anyhow!(
                 "pqc.min_security_level = {} is not a NIST level; use 1, 3 or 5",
                 self.pqc.min_security_level
+            ));
+        }
+        if ![1, 3, 5].contains(&self.pqc.shadow.min_security_level) {
+            return Err(anyhow::anyhow!(
+                "pqc.shadow.min_security_level = {} is not a NIST level; use 1, 3 or 5",
+                self.pqc.shadow.min_security_level
+            ));
+        }
+        if !(0.0..=100.0).contains(&self.pqc.shadow.max_breakage_percent)
+            || self.pqc.shadow.max_breakage_percent.is_nan()
+        {
+            return Err(anyhow::anyhow!(
+                "pqc.shadow.max_breakage_percent = {} must be between 0.0 and 100.0",
+                self.pqc.shadow.max_breakage_percent
             ));
         }
         let unknown: Vec<&str> = self
