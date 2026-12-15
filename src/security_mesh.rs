@@ -73,12 +73,7 @@ pub fn configure(config: &SecurityMeshConfig) {
 }
 
 /// Notify peers of a local IP block (no-op when mesh is disabled).
-pub fn notify_ip_block(
-    ip: IpAddr,
-    reason: &BlockReason,
-    duration: Option<Duration>,
-    detail: Option<&str>,
-) {
+pub fn notify_ip_block(ip: IpAddr, reason: &str, duration: Option<Duration>, detail: Option<&str>) {
     let max_ttl = SHARED.max_remote_ttl_secs();
     let clamped_ttl = duration.map_or_else(
         || DEFAULT_TTL_SECS.min(max_ttl),
@@ -86,7 +81,7 @@ pub fn notify_ip_block(
     );
     SHARED.enqueue(MeshDelta::IpBlock {
         ip,
-        reason: format!("{reason:?}"),
+        reason: reason.to_string(),
         ttl_secs: clamped_ttl,
         detail: detail.map(str::to_string),
     });
@@ -1001,15 +996,15 @@ mod tests {
     use super::*;
     use crate::config::ProxyConfig;
 
-    fn test_mesh(node_id: &str) -> SecurityMesh {
+    fn test_mesh(node_id: &str, secret: &str, max_per_sec: u32) -> SecurityMesh {
         let mesh = SecurityMesh::new();
         mesh.configure(&SecurityMeshConfig {
             enabled: true,
             node_id: node_id.to_string(),
-            signing_secret: Some("0123456789abcdef0123456789abcdef".to_string()),
+            signing_secret: Some(secret.to_string()),
             max_remote_ttl_secs: 60,
             max_clock_skew_secs: 10,
-            max_updates_per_peer_per_sec: 3,
+            max_updates_per_peer_per_sec: max_per_sec,
             ..SecurityMeshConfig::default()
         });
         mesh
@@ -1017,8 +1012,9 @@ mod tests {
 
     #[tokio::test]
     async fn signed_envelope_replay_skew_and_monotonic_seq_checks() {
-        let sender = test_mesh("pop-1");
-        let receiver = test_mesh("pop-2");
+        let secret = crate::secure_random::hex::<24>();
+        let sender = test_mesh("pop-1", &secret, 10);
+        let receiver = test_mesh("pop-2", &secret, 10);
         let mut cfg = ProxyConfig::default();
         cfg.security.trusted_internal_cidrs = vec!["10.0.0.0/8".parse().unwrap()];
         let security = SecurityState::new(&cfg);
@@ -1081,8 +1077,9 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_blast_radius_trusted_protection_rate_limit_and_peer_drop() {
-        let sender = test_mesh("rogue-pop");
-        let receiver = test_mesh("pop-2");
+        let secret = crate::secure_random::hex::<24>();
+        let sender = test_mesh("rogue-pop", &secret, 3);
+        let receiver = test_mesh("pop-2", &secret, 3);
         let mut cfg = ProxyConfig::default();
         cfg.security.trusted_internal_cidrs = vec!["10.0.0.0/8".parse().unwrap()];
         let security = SecurityState::new(&cfg);

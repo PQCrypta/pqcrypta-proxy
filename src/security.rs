@@ -1777,16 +1777,17 @@ impl SecurityState {
             });
         }
 
+        let reason_str = format!("{reason:?}");
         self.blocked_ips.insert(
             ip,
             BlockedIpInfo {
                 blocked_at: Instant::now(),
                 expires_at,
-                reason: reason.clone(),
+                reason,
                 block_count,
             },
         );
-        crate::security_mesh::notify_ip_block(ip, &reason, duration, detail);
+        crate::security_mesh::notify_ip_block(ip, &reason_str, duration, detail);
     }
 
     /// Apply an ephemeral block received from an authenticated peer in the
