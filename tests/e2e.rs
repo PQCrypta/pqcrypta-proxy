@@ -2376,6 +2376,46 @@ async fn a_redirect_route_is_answered_by_the_proxy() {
     assert_eq!(headers.get("location").unwrap(), "/new-place");
 }
 
+/// An answer the proxy gives itself takes the request's body first: one whose
+/// content-length is not the DATA sent is malformed (RFC 9114 section 4.1.2)
+/// and refused, where the redirect was sent without reading it (the name
+/// servers' `/` answered such a POST 307, pqcrypta.com's proxied `/` 400).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_body_is_refused_by_an_answer_the_proxy_gives() {
+    let (proxy, _) = routed_proxy().await;
+    let body = || Bytes::from_static(b"abcd");
+    let (status, _, _) = proxy
+        .h3_send("POST", "/moved", &[("content-length", "10")], body())
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "10 declared, 4 sent\n{}",
+        proxy.log()
+    );
+    // A body that adds up is redirected, as one without a body is
+    let (status, headers, _) = proxy
+        .h3_send("POST", "/moved", &[("content-length", "4")], body())
+        .await;
+    assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(headers.get("location").unwrap(), "/new-place");
+    // A client that waits for an answer before sending its body (Expect:
+    // 100-continue, RFC 9110 section 10.1.1) is answered at once
+    let (status, _, _) = proxy
+        .h3_send(
+            "POST",
+            "/moved",
+            &[("content-length", "10"), ("expect", "100-continue")],
+            body(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::PERMANENT_REDIRECT,
+        "answered before the body"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_route_timeout_shorter_than_the_backend_is_a_504() {
     let (proxy, _) = routed_proxy().await;
