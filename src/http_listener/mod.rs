@@ -3982,6 +3982,35 @@ async fn proxy_handler(
                             .try_into()
                             .unwrap_or(u64::MAX),
                     });
+                    let (client_tls, kex_group, post_quantum, ech, ja4) = match conn_info.as_ref() {
+                        Some(ci) => (
+                            true,
+                            ci.handshake.kex_group.as_deref(),
+                            ci.handshake
+                                .kex_group
+                                .as_ref()
+                                .map(|_| ci.handshake.is_post_quantum()),
+                            (!ci.handshake.ech.is_empty()).then_some(ci.handshake.ech),
+                            ci.ja4_hash.as_deref(),
+                        ),
+                        None => (false, None, None, None, None),
+                    };
+                    state.metrics.tls.hndl_posture().record(
+                        &crate::hndl_posture::RequestPostureInput {
+                            client_tls,
+                            kex_group,
+                            post_quantum,
+                            ech,
+                            ja4,
+                            configured_host: route.host.as_deref(),
+                            configured_route: Some(
+                                route.name.as_deref().unwrap_or(route.backend.as_str()),
+                            ),
+                            origin_configured_tls_mode: None,
+                            origin_connected_leg: None,
+                            enforced_refused: false,
+                        },
+                    );
                     return resp;
                 }
                 leading
