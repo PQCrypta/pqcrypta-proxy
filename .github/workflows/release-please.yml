@@ -142,7 +142,7 @@ jobs:
       # from, with its version, licence and checksum, as CycloneDX JSON for
       # the features the release builds; attested against the binary's digest
       # like its provenance, so it is the list for this binary and no other
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-cyclonedx
 
@@ -254,7 +254,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - uses: chainguard-dev/actions/setup-gitsign@c66754a60e304cf975e46082140547262fbe76f4 # v1.8.4
+      - uses: chainguard-dev/actions/setup-gitsign@66cc166db82dbe7322a81f751e1208ec9ce7d96b # v1.8.5
 
       - name: Sign the tag, verify it, push it
         env:
