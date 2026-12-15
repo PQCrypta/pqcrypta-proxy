@@ -340,6 +340,7 @@ impl AdminServer {
             .route("/moq/sessions", get(moq_sessions_handler))
             .route("/moq/tracks", get(moq_tracks_handler))
             .route("/moq/namespaces", get(moq_namespaces_handler))
+            .route("/transport/steering", get(transport_steering_handler))
             .layer(axum::middleware::from_fn_with_state(
                 auth_state,
                 auth_middleware,
@@ -1260,6 +1261,13 @@ async fn config_handler(State(state): State<Arc<AdminState>>) -> Json<ConfigResp
         backends,
         routes,
     })
+}
+
+/// Opt-in QUIC transport-aware steering status and counters
+async fn transport_steering_handler(
+    State(_state): State<Arc<AdminState>>,
+) -> Json<crate::transport_steering::TransportSteeringSnapshot> {
+    Json(crate::transport_steering::shared().snapshot())
 }
 
 /// Backends health endpoint

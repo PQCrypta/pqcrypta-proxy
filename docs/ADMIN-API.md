@@ -57,6 +57,7 @@ the client certificate; with `hmac_secret`, a signed request; `GET` of the three
 | `/moq/sessions` | GET | MoQ sessions open now: peer, transport, version, the peer's MOQT_IMPLEMENTATION, path |
 | `/moq/tracks` | GET | Tracks the relay holds: Largest Object, publishers, subscribers, cached bytes |
 | `/moq/namespaces` | GET | Namespaces publishers advertise (serialized form, draft-ietf-moq-transport section 8.8) |
+| `/transport/steering` | GET | Opt-in QUIC transport-aware steering status, guardrail skips, and RFC 5861 stale counters |
 
 ### Example
 

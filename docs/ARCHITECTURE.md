@@ -151,6 +151,7 @@ src/
 ├── tls.rs                  # TLS configuration with Post-Quantum Cryptography (PQC) support
 ├── tls_acceptor.rs         # Custom TLS Acceptor with ClientHello Capture
 ├── traffic_shape.rs        # Requests by country and declared body size, exported for baselining
+├── transport_steering.rs   # Opt-in QUIC transport-aware origin steering with weighted/canary guardrails ([transport_steering])
 ├── waf.rs                  # Web Application Firewall (WAF) module
 ├── waf_crs.rs              # The OWASP Core Rule Set beside the native WAF rules ([waf.crs])
 ├── webtransport_server.rs  # WebTransport sessions on every QUIC port: their admission (Origin, per-client and per-origin caps) and serving
