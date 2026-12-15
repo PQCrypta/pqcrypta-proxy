@@ -32,12 +32,12 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
-use aws_lc_rs::signature::{self, Ed25519KeyPair, KeyPair as _};
+use aws_lc_rs::signature::{self, Ed25519KeyPair};
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Notify};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::bounded::Ceiling;
 use crate::security::{BlockReason, SecurityState};
@@ -383,7 +383,7 @@ impl SecurityMesh {
     /// Construct a new disabled mesh coordinator with a fresh random `boot_epoch`.
     pub fn new() -> Self {
         let mut epoch_bytes = [0u8; 8];
-        let _ = crate::secure_random::fill(&mut epoch_bytes);
+        crate::secure_random::fill(&mut epoch_bytes);
         Self {
             config: ArcSwap::from_pointee(SecurityMeshConfig::default()),
             signing_key: RwLock::new(None),
@@ -965,6 +965,7 @@ fn build_mtls_quic_configs(
 mod tests {
     use super::*;
     use crate::config::ProxyConfig;
+    use aws_lc_rs::signature::KeyPair as _;
 
     fn test_mesh_with_key(node_id: &str, max_per_sec: u32) -> (SecurityMesh, Vec<u8>) {
         let rng = aws_lc_rs::rand::SystemRandom::new();
