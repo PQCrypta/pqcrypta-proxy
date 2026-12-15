@@ -32,7 +32,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
-use aws_lc_rs::signature::{self, Ed25519KeyPair};
+use aws_lc_rs::signature::{self, PqdsaKeyPair, ML_DSA_65_SIGNING};
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -54,7 +54,7 @@ const MAX_DELTAS_PER_ENVELOPE: usize = 64;
 const MAX_TRACKED_ORIGINS: usize = 1_024;
 /// Maximum serialized byte size of a single mesh envelope frame.
 pub const MAX_ENVELOPE_BYTES: usize = 48 * 1024;
-const MAX_SIG_BYTES: usize = 128;
+const MAX_SIG_BYTES: usize = 4096;
 const DEFAULT_TTL_SECS: u64 = 300;
 const SWEEP_GAP: Duration = Duration::from_secs(30);
 
@@ -354,7 +354,7 @@ impl Default for MeshMetrics {
 /// Authenticated QUIC security gossip coordinator.
 pub struct SecurityMesh {
     config: ArcSwap<SecurityMeshConfig>,
-    signing_key: RwLock<Option<Arc<Ed25519KeyPair>>>,
+    signing_key: RwLock<Option<Arc<PqdsaKeyPair>>>,
     peer_pubkeys: RwLock<HashMap<String, Vec<u8>>>,
     boot_epoch: u64,
     seq: AtomicU64,
@@ -406,7 +406,7 @@ impl SecurityMesh {
     pub fn configure(&self, cfg: &SecurityMeshConfig) {
         let loaded_key = cfg.signing_key_path.as_ref().and_then(|path| {
             let bytes = std::fs::read(path).ok()?;
-            load_ed25519_keypair(&bytes).map(Arc::new)
+            load_mldsa65_keypair(&bytes).map(Arc::new)
         });
         *self.signing_key.write() = loaded_key;
 
@@ -420,9 +420,9 @@ impl SecurityMesh {
         self.config.store(Arc::new(cfg.clone()));
     }
 
-    /// Install an in-memory Ed25519 signing keypair and peer public keys (for unit tests).
+    /// Install an in-memory ML-DSA-65 signing keypair and peer public keys (for unit tests).
     #[cfg(test)]
-    pub(crate) fn set_test_keys(&self, kp: Ed25519KeyPair, peer_keys: HashMap<String, Vec<u8>>) {
+    pub(crate) fn set_test_keys(&self, kp: PqdsaKeyPair, peer_keys: HashMap<String, Vec<u8>>) {
         *self.signing_key.write() = Some(Arc::new(kp));
         *self.peer_pubkeys.write() = peer_keys;
     }
@@ -460,7 +460,7 @@ impl SecurityMesh {
         removed
     }
 
-    /// Sign a batch of deltas into a binary-framed wire message using this node's own Ed25519 key.
+    /// Sign a batch of deltas into a binary-framed wire message using this node's own ML-DSA-65 key.
     pub fn build_signed_wire_frame(
         &self,
         deltas: Vec<MeshDelta>,
@@ -483,8 +483,10 @@ impl SecurityMesh {
         let mut msg = Vec::with_capacity(DOMAIN_SEP.len() + raw_payload.len());
         msg.extend_from_slice(DOMAIN_SEP);
         msg.extend_from_slice(&raw_payload);
-        let sig = kp.sign(&msg);
-        encode_wire_frame(&raw_payload, sig.as_ref())
+        let mut sig = vec![0u8; kp.algorithm().signature_len()];
+        let sig_len = kp.sign(&msg, &mut sig).ok()?;
+        sig.truncate(sig_len);
+        encode_wire_frame(&raw_payload, &sig)
     }
 
     /// Check the per-peer rate budget keyed on the **authenticated mTLS peer identity**.
@@ -522,14 +524,16 @@ impl SecurityMesh {
         true
     }
 
-    /// Verify peer identity binding, raw-byte Ed25519 signature, clock skew,
+    /// Verify peer identity binding, raw-byte ML-DSA-65 signature, clock skew,
     /// `(boot_epoch, seq)` monotonicity, and nonce replay, then apply deltas into
     /// `security.remote_blocked_ips` without touching local blocks.
+    ///
+    /// Fails closed if `authenticated_peer_id` is absent or `origin_node` has no
+    /// configured public key in `peer_public_keys`.
     pub fn verify_and_apply(
         &self,
         env: &ParsedEnvelope<'_>,
         authenticated_peer_id: Option<&str>,
-        peer_cert_pubkey: Option<&[u8]>,
         now_unix: u64,
         security: &SecurityState,
     ) -> MeshApplyOutcome {
@@ -542,23 +546,27 @@ impl SecurityMesh {
             return MeshApplyOutcome::IgnoredSelf;
         }
 
-        // 1. Tie `origin_node` strictly to the authenticated mTLS peer certificate.
-        if let Some(auth_id) = authenticated_peer_id {
-            if auth_id != env.payload.origin_node {
-                self.metrics
-                    .rejected_identity
-                    .fetch_add(1, Ordering::Relaxed);
-                return MeshApplyOutcome::RejectedIdentityMismatch;
-            }
+        // 1. Fail closed: require an authenticated mTLS peer identity matching `origin_node`.
+        let Some(auth_id) = authenticated_peer_id else {
+            self.metrics
+                .rejected_identity
+                .fetch_add(1, Ordering::Relaxed);
+            return MeshApplyOutcome::RejectedIdentityMismatch;
+        };
+        if auth_id != env.payload.origin_node {
+            self.metrics
+                .rejected_identity
+                .fetch_add(1, Ordering::Relaxed);
+            return MeshApplyOutcome::RejectedIdentityMismatch;
         }
 
-        // 2. Verify Ed25519 signature over the exact raw wire payload bytes received.
-        let pk_bytes = {
-            let map = self.peer_pubkeys.read();
-            map.get(&env.payload.origin_node)
-                .cloned()
-                .or_else(|| peer_cert_pubkey.map(<[u8]>::to_vec))
-        };
+        // 2. Fail closed: require a configured ML-DSA-65 public key for `origin_node`
+        // and verify over the exact raw wire payload bytes received.
+        let pk_bytes = self
+            .peer_pubkeys
+            .read()
+            .get(&env.payload.origin_node)
+            .cloned();
         let Some(pk) = pk_bytes else {
             self.metrics
                 .rejected_signature
@@ -568,7 +576,7 @@ impl SecurityMesh {
         let mut signed_msg = Vec::with_capacity(DOMAIN_SEP.len() + env.raw_payload.len());
         signed_msg.extend_from_slice(DOMAIN_SEP);
         signed_msg.extend_from_slice(env.raw_payload);
-        let verifier = signature::UnparsedPublicKey::new(&signature::ED25519, &pk);
+        let verifier = signature::UnparsedPublicKey::new(&signature::ML_DSA_65, &pk);
         if verifier.verify(&signed_msg, env.signature).is_err() {
             self.metrics
                 .rejected_signature
@@ -741,7 +749,10 @@ impl SecurityMesh {
                         let sec = rx_sec.clone();
                         tokio::spawn(async move {
                             let Ok(conn) = connecting.await else { return };
-                            let Some(peer_id) = authenticated_peer_id(&conn) else {
+                            let Some(peer_id) = {
+                                let peers = SHARED.peer_pubkeys.read();
+                                authenticated_peer_id(&conn, &peers)
+                            } else {
                                 conn.close(0u32.into(), b"missing-peer-id");
                                 return;
                             };
@@ -757,7 +768,6 @@ impl SecurityMesh {
                                     let _ = SHARED.verify_and_apply(
                                         &env,
                                         Some(&peer_id),
-                                        None,
                                         unix_now(),
                                         &sec,
                                     );
@@ -834,58 +844,42 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn load_ed25519_keypair(bytes: &[u8]) -> Option<Ed25519KeyPair> {
+fn load_mldsa65_keypair(bytes: &[u8]) -> Option<PqdsaKeyPair> {
     use rustls_pki_types::pem::PemObject as _;
     if let Ok(key) = rustls_pki_types::PrivateKeyDer::from_pem_slice(bytes) {
-        return Ed25519KeyPair::from_pkcs8(key.secret_der()).ok();
+        return PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, key.secret_der()).ok();
     }
-    Ed25519KeyPair::from_pkcs8(bytes).ok()
+    PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, bytes).ok()
 }
 
-/// Extract the authenticated peer's DNS SAN / CommonName from its mTLS certificate chain.
-fn authenticated_peer_id(conn: &quinn::Connection) -> Option<String> {
+/// Extract the authenticated peer's DNS SAN from its mTLS end-entity X.509
+/// certificate, accepting only a name that is a configured peer's node ID.
+fn authenticated_peer_id(
+    conn: &quinn::Connection,
+    configured_peers: &HashMap<String, Vec<u8>>,
+) -> Option<String> {
     let identity = conn.peer_identity()?;
     let certs = identity
         .downcast::<Vec<rustls_pki_types::CertificateDer<'static>>>()
         .ok()?;
     let leaf = certs.first()?;
-    extract_san_or_cn_from_der(leaf.as_ref())
+    extract_verified_peer_id_from_der(leaf.as_ref(), configured_peers)
 }
 
-fn extract_san_or_cn_from_der(der: &[u8]) -> Option<String> {
-    // Look for OID 2.5.29.17 (SubjectAltName) dNSName [2] IMPLICIT IA5String (tag 0x82),
-    // falling back to OID 2.5.4.3 (CommonName) UTF8String/PrintableString.
-    const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
-    if let Some(pos) = der.windows(OID_SAN.len()).position(|w| w == OID_SAN) {
-        let search_end = (pos + 128).min(der.len());
-        let slice = &der[pos..search_end];
-        if let Some(idx) = slice.iter().position(|&b| b == 0x82) {
-            if let Some(&len) = slice.get(idx + 1) {
-                let len = len as usize;
-                if let Some(name_bytes) = slice.get(idx + 2..idx + 2 + len) {
-                    if let Ok(s) = std::str::from_utf8(name_bytes) {
-                        let trimmed = s.trim();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
-    if let Some(pos) = der.windows(OID_CN.len()).position(|w| w == OID_CN) {
-        if let (Some(&tag), Some(&len)) = (der.get(pos + 3), der.get(pos + 4)) {
-            if matches!(tag, 0x0c | 0x13 | 0x16) {
-                let len = len as usize;
-                if let Some(cn_bytes) = der.get(pos + 5..pos + 5 + len) {
-                    if let Ok(s) = std::str::from_utf8(cn_bytes) {
-                        let trimmed = s.trim();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed.to_string());
-                        }
-                    }
-                }
+fn extract_verified_peer_id_from_der(
+    der: &[u8],
+    configured_peers: &HashMap<String, Vec<u8>>,
+) -> Option<String> {
+    use x509_parser::prelude::{FromDer as _, GeneralName, X509Certificate};
+    let (_, cert) = X509Certificate::from_der(der).ok()?;
+    let Ok(Some(san)) = cert.subject_alternative_name() else {
+        return None;
+    };
+    for name in &san.value.general_names {
+        if let GeneralName::DNSName(dns) = name {
+            let candidate = dns.trim();
+            if configured_peers.contains_key(candidate) {
+                return Some(candidate.to_string());
             }
         }
     }
@@ -968,9 +962,7 @@ mod tests {
     use aws_lc_rs::signature::KeyPair as _;
 
     fn test_mesh_with_key(node_id: &str, max_per_sec: u32) -> (SecurityMesh, Vec<u8>) {
-        let rng = aws_lc_rs::rand::SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let kp = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
         let pub_bytes = kp.public_key().as_ref().to_vec();
 
         let mesh = SecurityMesh::new();
@@ -987,7 +979,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn per_node_ed25519_identity_boot_epoch_and_raw_wire_verification() {
+    async fn per_node_mldsa65_identity_boot_epoch_and_raw_wire_verification() {
         let (sender_1, pub_1) = test_mesh_with_key("pop-1", 10);
         let (sender_1_restarted, pub_1_restarted) = test_mesh_with_key("pop-1", 10);
         let (receiver, _) = test_mesh_with_key("pop-2", 10);
@@ -1013,15 +1005,19 @@ mod tests {
             .unwrap();
         let env = parse_envelope(&wire).unwrap();
 
-        // Spoofed mTLS peer identity is rejected cleanly.
+        // Fail closed when authenticated peer ID is missing or mismatched.
         assert_eq!(
-            receiver.verify_and_apply(&env, Some("pop-other"), None, now, &security),
+            receiver.verify_and_apply(&env, None, now, &security),
+            MeshApplyOutcome::RejectedIdentityMismatch
+        );
+        assert_eq!(
+            receiver.verify_and_apply(&env, Some("pop-other"), now, &security),
             MeshApplyOutcome::RejectedIdentityMismatch
         );
 
         // Authenticated peer identity succeeds.
         assert_eq!(
-            receiver.verify_and_apply(&env, Some("pop-1"), None, now, &security),
+            receiver.verify_and_apply(&env, Some("pop-1"), now, &security),
             MeshApplyOutcome::Applied {
                 deltas_applied: 1,
                 allowlist_skipped: 0,
@@ -1031,19 +1027,30 @@ mod tests {
 
         // Replay of same (boot_epoch, seq) rejected.
         assert_eq!(
-            receiver.verify_and_apply(&env, Some("pop-1"), None, now, &security),
+            receiver.verify_and_apply(&env, Some("pop-1"), now, &security),
             MeshApplyOutcome::RejectedStaleSeq
         );
 
-        // Tampered raw wire bytes fail signature verification.
+        // Tampered raw wire bytes fail ML-DSA-65 signature verification.
         let mut tampered_wire = wire.clone();
         tampered_wire[15] ^= 0x01;
         if let Ok(tampered_env) = parse_envelope(&tampered_wire) {
             assert_eq!(
-                receiver.verify_and_apply(&tampered_env, Some("pop-1"), None, now, &security),
+                receiver.verify_and_apply(&tampered_env, Some("pop-1"), now, &security),
                 MeshApplyOutcome::RejectedInvalidSignature
             );
         }
+
+        // Unknown origin_node without configured key fails closed.
+        let (unknown_sender, _) = test_mesh_with_key("pop-rogue", 10);
+        let wire_rogue = unknown_sender
+            .build_signed_wire_frame(vec![MeshDelta::IpUnblock { ip: bad_ip }], now)
+            .unwrap();
+        let env_rogue = parse_envelope(&wire_rogue).unwrap();
+        assert_eq!(
+            receiver.verify_and_apply(&env_rogue, Some("pop-rogue"), now, &security),
+            MeshApplyOutcome::RejectedInvalidSignature
+        );
 
         // Restarted node has a fresh boot_epoch (seq resets to 1) and is STILL heard.
         receiver
@@ -1055,7 +1062,7 @@ mod tests {
             .unwrap();
         let env_restart = parse_envelope(&wire_restart).unwrap();
         assert_eq!(
-            receiver.verify_and_apply(&env_restart, Some("pop-1"), None, now + 1, &security),
+            receiver.verify_and_apply(&env_restart, Some("pop-1"), now + 1, &security),
             MeshApplyOutcome::Applied {
                 deltas_applied: 1,
                 allowlist_skipped: 0,
@@ -1126,7 +1133,7 @@ mod tests {
             .unwrap();
         let env_a = parse_envelope(&wire_a).unwrap();
         assert_eq!(
-            receiver.verify_and_apply(&env_a, Some("pop-a"), None, now, &security),
+            receiver.verify_and_apply(&env_a, Some("pop-a"), now, &security),
             MeshApplyOutcome::Applied {
                 deltas_applied: 2,
                 allowlist_skipped: 2,
@@ -1136,7 +1143,7 @@ mod tests {
         assert!(security.is_blocked(&bypass_ip).is_none());
         assert!(security.is_blocked(&remote_a_ip).is_some());
 
-        // Peer B cannot unblock Peer A's block or the local block.
+        // Peer B blocking the same IP keeps its own entry and cannot unblock Peer A's block.
         let wire_b = sender_b
             .build_signed_wire_frame(
                 vec![
@@ -1147,12 +1154,12 @@ mod tests {
             )
             .unwrap();
         let env_b = parse_envelope(&wire_b).unwrap();
-        let _ = receiver.verify_and_apply(&env_b, Some("pop-b"), None, now, &security);
+        let _ = receiver.verify_and_apply(&env_b, Some("pop-b"), now, &security);
         assert!(security.is_blocked(&remote_a_ip).is_some());
         assert!(security.is_blocked(&local_ip).is_some());
 
-        // Dropping Peer A removes ONLY Peer A's remote blocks, leaving local block untouched.
-        assert_eq!(receiver.drop_peer_blocks("pop-a", &security), 1);
+        // Dropping Peer A removes ONLY Peer A's 2 remote entries (local_ip + remote_a_ip), leaving local block untouched.
+        assert_eq!(receiver.drop_peer_blocks("pop-a", &security), 2);
         assert!(security.is_blocked(&remote_a_ip).is_none());
         assert!(security.is_blocked(&local_ip).is_some());
 
@@ -1162,5 +1169,25 @@ mod tests {
         assert!(!receiver.check_authenticated_peer_rate("pop-a"));
         // Separate peer's budget is unaffected.
         assert!(receiver.check_authenticated_peer_rate("pop-b"));
+    }
+
+    #[test]
+    fn x509_san_parser_accepts_only_configured_peer_node_id() {
+        let mut configured = HashMap::new();
+        configured.insert("pop-1".to_string(), vec![1, 2, 3]);
+
+        let valid_cert = rcgen::generate_simple_self_signed(vec!["pop-1".to_string()]).unwrap();
+        assert_eq!(
+            extract_verified_peer_id_from_der(valid_cert.cert.der().as_ref(), &configured)
+                .as_deref(),
+            Some("pop-1")
+        );
+
+        let unknown_cert =
+            rcgen::generate_simple_self_signed(vec!["unconfigured-node".to_string()]).unwrap();
+        assert!(
+            extract_verified_peer_id_from_der(unknown_cert.cert.der().as_ref(), &configured)
+                .is_none()
+        );
     }
 }
