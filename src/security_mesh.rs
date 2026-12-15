@@ -75,7 +75,7 @@ pub fn configure(config: &SecurityMeshConfig) {
 /// Notify peers of a local IP block (no-op when mesh is disabled).
 pub fn notify_ip_block(
     ip: IpAddr,
-    reason: BlockReason,
+    reason: &BlockReason,
     duration: Option<Duration>,
     detail: Option<&str>,
 ) {
@@ -804,8 +804,8 @@ impl SecurityMesh {
         );
 
         let rx_endpoint = endpoint.clone();
-        let rx_sec = security.clone();
-        let rx_nonces = hmac_nonces.clone();
+        let rx_sec = security;
+        let rx_nonces = hmac_nonces;
         let mut rx_shutdown = shutdown.clone();
         tokio::spawn(async move {
             loop {
@@ -1015,8 +1015,8 @@ mod tests {
         mesh
     }
 
-    #[test]
-    fn signed_envelope_replay_skew_and_monotonic_seq_checks() {
+    #[tokio::test]
+    async fn signed_envelope_replay_skew_and_monotonic_seq_checks() {
         let sender = test_mesh("pop-1");
         let receiver = test_mesh("pop-2");
         let mut cfg = ProxyConfig::default();
@@ -1054,7 +1054,7 @@ mod tests {
         );
 
         // Tampered signature is rejected.
-        let mut tampered = env.clone();
+        let mut tampered = env;
         tampered.seq += 1;
         tampered.nonce = "deadbeef".into();
         assert_eq!(
@@ -1079,8 +1079,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bounded_blast_radius_trusted_protection_rate_limit_and_peer_drop() {
+    #[tokio::test]
+    async fn bounded_blast_radius_trusted_protection_rate_limit_and_peer_drop() {
         let sender = test_mesh("rogue-pop");
         let receiver = test_mesh("pop-2");
         let mut cfg = ProxyConfig::default();

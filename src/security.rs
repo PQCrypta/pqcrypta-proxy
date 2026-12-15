@@ -1786,7 +1786,7 @@ impl SecurityState {
                 block_count,
             },
         );
-        crate::security_mesh::notify_ip_block(ip, reason, duration, detail);
+        crate::security_mesh::notify_ip_block(ip, &reason, duration, detail);
     }
 
     /// Apply an ephemeral block received from an authenticated peer in the
