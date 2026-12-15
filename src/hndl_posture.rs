@@ -480,9 +480,9 @@ pub struct HndlPostureTracker {
     hosts: DashMap<String, MutableBucket>,
     routes: DashMap<String, MutableBucket>,
     ja4_cohorts: DashMap<String, MutableBucket>,
-    host_cap: Ceiling<usize>,
-    route_cap: Ceiling<usize>,
-    ja4_cap: Ceiling<usize>,
+    host_cap: Ceiling,
+    route_cap: Ceiling,
+    ja4_cap: Ceiling,
     host_evictions: AtomicU64,
     route_evictions: AtomicU64,
     ja4_evictions: AtomicU64,
@@ -547,9 +547,9 @@ impl HndlPostureTracker {
             hosts: DashMap::new(),
             routes: DashMap::new(),
             ja4_cohorts: DashMap::new(),
-            host_cap: Ceiling::new(max_hosts),
-            route_cap: Ceiling::new(max_routes),
-            ja4_cap: Ceiling::new(max_ja4),
+            host_cap: Ceiling::new(max_hosts, sweep_gap),
+            route_cap: Ceiling::new(max_routes, sweep_gap),
+            ja4_cap: Ceiling::new(max_ja4, sweep_gap),
             host_evictions: AtomicU64::new(0),
             route_evictions: AtomicU64::new(0),
             ja4_evictions: AtomicU64::new(0),
@@ -727,6 +727,7 @@ impl HndlPostureTracker {
                 origin_connected,
                 would_block,
                 now,
+                self.stale_ttl,
             );
         }
 
@@ -741,6 +742,7 @@ impl HndlPostureTracker {
                 origin_connected,
                 would_block,
                 now,
+                self.stale_ttl,
             );
         }
 
@@ -755,6 +757,7 @@ impl HndlPostureTracker {
                 origin_connected,
                 would_block,
                 now,
+                self.stale_ttl,
             );
         }
 
@@ -774,7 +777,7 @@ impl HndlPostureTracker {
     #[allow(clippy::too_many_arguments)]
     fn record_bounded(
         map: &DashMap<String, MutableBucket>,
-        cap: &Ceiling<usize>,
+        cap: &Ceiling,
         evictions: &AtomicU64,
         key: &str,
         grade: HndlGrade,
@@ -782,17 +785,18 @@ impl HndlPostureTracker {
         origin_leg: Option<OriginLegSecurity>,
         would_block: bool,
         now: Instant,
+        stale_ttl: Duration,
     ) {
         if let Some(existing) = map.get(key) {
             existing.record(grade, ech_accepted, origin_leg, would_block, now);
             return;
         }
 
-        let max = *cap.get();
-        if max == 0 {
-            return;
-        }
-        if map.len() >= max {
+        if !cap.admits(map.len(), || {
+            Self::sweep_map(map, evictions, now, stale_ttl);
+            map.len()
+        }) && map.len() >= cap.cap()
+        {
             Self::evict_oldest(map, evictions);
         }
         let bucket = map

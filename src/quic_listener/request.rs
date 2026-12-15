@@ -2271,7 +2271,7 @@ impl QuicListener {
                     ech,
                     ja4: fingerprint.ja4_hash.as_deref(),
                     host: host.as_deref(),
-                    route: Some(path.as_str()),
+                    route: Some(path.as_ref()),
                     origin_configured_tls_mode: Some(backend.tls_mode.clone()),
                     origin_connected_leg,
                 });
