@@ -3472,6 +3472,10 @@ async fn proxy_handler(
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = req.headers().clone();
+    let conn_info = req
+        .extensions()
+        .get::<Arc<crate::tls_acceptor::FingerprintedConnection>>()
+        .cloned();
     // `server.request_id_header`: resolved once, sent to the backend and echoed
     // on the response. `None` when the setting is empty.
     let request_id =
@@ -4332,10 +4336,7 @@ async fn proxy_handler(
         };
 
         {
-            let conn_info = req
-                .extensions()
-                .get::<Arc<crate::tls_acceptor::FingerprintedConnection>>();
-            let (client_tls, kex_group, post_quantum, ech, ja4) = match conn_info {
+            let (client_tls, kex_group, post_quantum, ech, ja4) = match conn_info.as_ref() {
                 Some(ci) => (
                     true,
                     ci.handshake.kex_group.as_deref(),

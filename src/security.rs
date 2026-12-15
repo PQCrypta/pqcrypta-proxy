@@ -3371,7 +3371,7 @@ pub async fn security_middleware(
         .get("x-pqc-enabled")
         .is_some_and(|post_quantum| post_quantum.as_bytes() == b"false");
     if classical && crate::pqc_policy::refuses(false) {
-        if let Some(ref metrics) = state.metrics {
+        if let Some(ref metrics) = security.metrics {
             let conn = request
                 .extensions()
                 .get::<Arc<crate::tls_acceptor::FingerprintedConnection>>();

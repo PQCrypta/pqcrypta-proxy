@@ -1468,8 +1468,8 @@ impl QuicListener {
                         .hndl_posture()
                         .record(&crate::hndl_posture::RequestPostureInput {
                             client_tls: true,
-                            kex_group: group.as_deref(),
-                            post_quantum: group.as_ref().map(|_| pqc),
+                            kex_group: None,
+                            post_quantum: Some(pqc),
                             ech: None,
                             ja4: None,
                             configured_host: None,

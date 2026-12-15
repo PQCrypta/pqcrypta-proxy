@@ -1114,16 +1114,22 @@ where
                 .await
                 .map_err(|_| anyhow::anyhow!("TLS to {} timed out", origin.address))??;
                 let (io, conn) = tls.get_ref();
-                let facts = crate::tls_acceptor::HandshakeFacts::from_connection(conn);
+                let tls_version = conn.protocol_version().map(|v| format!("{v:?}"));
+                let kex_group = conn
+                    .negotiated_key_exchange_group()
+                    .map(|g| format!("{:?}", g.name()));
+                let post_quantum = kex_group
+                    .as_deref()
+                    .map(|g| crate::pqc_tls::PqcKemAlgorithm::from_str(g).is_some());
                 origin
                     .last_facts
                     .store(Some(Arc::new(UpstreamConnectionFacts {
                         is_tls: true,
                         is_unix: false,
                         peer_addr: io.peer_addr().ok(),
-                        tls_version: facts.tls_version.clone(),
-                        post_quantum: facts.kex_group.as_ref().map(|_| facts.is_post_quantum()),
-                        kex_group: facts.kex_group,
+                        tls_version,
+                        kex_group,
+                        post_quantum,
                     })));
                 let (tx, conn) = http1::handshake(TokioIo::new(tls)).await?;
                 tokio::spawn(async move {
@@ -1239,16 +1245,22 @@ where
                     ));
                 }
                 let (io, conn) = tls.get_ref();
-                let facts = crate::tls_acceptor::HandshakeFacts::from_connection(conn);
+                let tls_version = conn.protocol_version().map(|v| format!("{v:?}"));
+                let kex_group = conn
+                    .negotiated_key_exchange_group()
+                    .map(|g| format!("{:?}", g.name()));
+                let post_quantum = kex_group
+                    .as_deref()
+                    .map(|g| crate::pqc_tls::PqcKemAlgorithm::from_str(g).is_some());
                 origin
                     .last_facts
                     .store(Some(Arc::new(UpstreamConnectionFacts {
                         is_tls: true,
                         is_unix: false,
                         peer_addr: io.peer_addr().ok(),
-                        tls_version: facts.tls_version.clone(),
-                        post_quantum: facts.kex_group.as_ref().map(|_| facts.is_post_quantum()),
-                        kex_group: facts.kex_group,
+                        tls_version,
+                        kex_group,
+                        post_quantum,
                     })));
                 let (tx, conn) = http2::handshake(exec, TokioIo::new(tls)).await?;
                 tokio::spawn(async move {
