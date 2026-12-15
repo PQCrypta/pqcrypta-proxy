@@ -2290,18 +2290,18 @@ impl QuicListener {
                         rx.wait_for(|v| v.is_some()),
                     )
                     .await;
-                    if let Ok(Ok(guard)) = got {
-                        if let Some(outcome) = guard.as_ref() {
-                            let mut builder = http::Response::builder().status(outcome.status);
-                            for (k, v) in &outcome.headers {
-                                builder = builder.header(k, v);
-                            }
-                            if let Ok(resp) =
-                                builder.body(axum::body::Body::from(outcome.body.clone()))
-                            {
-                                let _ = send_h3_response(&mut stream, resp).await?;
-                                return Ok(());
-                            }
+                    let outcome_opt = got
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|guard| guard.clone());
+                    if let Some(outcome) = outcome_opt {
+                        let mut builder = http::Response::builder().status(outcome.status);
+                        for (k, v) in &outcome.headers {
+                            builder = builder.header(k, v);
+                        }
+                        if let Ok(resp) = builder.body(axum::body::Body::from(outcome.body)) {
+                            let _ = send_h3_response(&mut stream, resp).await?;
+                            return Ok(());
                         }
                     }
                 }
