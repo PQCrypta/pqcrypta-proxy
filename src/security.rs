@@ -1660,7 +1660,7 @@ impl SecurityState {
             let now = Instant::now();
             let expired_origins: Vec<String> = origins
                 .iter()
-                .filter(|(_, info)| !info.expires_at.is_none_or(|exp| now <= exp))
+                .filter(|(_, info)| info.expires_at.is_some_and(|exp| now > exp))
                 .map(|(k, _)| k.clone())
                 .collect();
             for origin in &expired_origins {
@@ -1857,7 +1857,7 @@ impl SecurityState {
         if count == 0 {
             return;
         }
-        let _ = self.remote_block_total_count.fetch_update(
+        let _ = self.remote_block_total_count.try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
             |cur| Some(cur.saturating_sub(count)),
@@ -1883,7 +1883,7 @@ impl SecurityState {
             let expired: Vec<String> = entry
                 .value()
                 .iter()
-                .filter(|(_, info)| !info.expires_at.is_none_or(|exp| now <= exp))
+                .filter(|(_, info)| info.expires_at.is_some_and(|exp| now > exp))
                 .map(|(k, _)| k.clone())
                 .collect();
             for origin in expired {
