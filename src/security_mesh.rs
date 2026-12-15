@@ -12,7 +12,7 @@
 //!   dedicated mesh CA (`ca_cert_path`) and node certificates (`cert_path`,
 //!   `key_path`) strictly separate from public `[tls]` serving certificates.
 //! - **Per-node cryptographic identity & signature**: every node signs outgoing
-//!   raw payload bytes with its own Ed25519 private key (`signing_key_path`);
+//!   raw payload bytes with its own ML-DSA-65 private key (`signing_key_path`);
 //!   receivers verify the signature over the exact received wire bytes, bind
 //!   `origin_node` to the mTLS peer certificate identity, key the per-peer rate
 //!   budget on the authenticated peer before parsing, and enforce `(boot_epoch, seq)`,
@@ -110,9 +110,9 @@ pub struct SecurityMeshConfig {
     pub key_path: Option<PathBuf>,
     /// Expected TLS server name (SAN) when dialing peers over mTLS QUIC.
     pub server_name: String,
-    /// Path to this node's own PKCS#8 Ed25519 signing key (PEM or DER, requires restart).
+    /// Path to this node's own PKCS#8 ML-DSA-65 signing key (PEM or DER, requires restart).
     pub signing_key_path: Option<PathBuf>,
-    /// Map of `node_id -> hex(ed25519_public_key)` for verifying peer envelopes.
+    /// Map of `node_id -> hex(ml_dsa_65_public_key)` for verifying peer envelopes.
     pub peer_public_keys: HashMap<String, String>,
     /// Maximum allowed clock skew in seconds for incoming envelopes. Default: 10.
     pub max_clock_skew_secs: u64,
@@ -401,7 +401,7 @@ impl SecurityMesh {
         }
     }
 
-    /// Apply `[security_mesh]` configuration, load this node's Ed25519 key, and
+    /// Apply `[security_mesh]` configuration, load this node's ML-DSA-65 key, and
     /// decode configured peer public keys.
     pub fn configure(&self, cfg: &SecurityMeshConfig) {
         let loaded_key = cfg.signing_key_path.as_ref().and_then(|path| {
@@ -876,15 +876,20 @@ fn extract_verified_peer_id_from_der(
     let Ok(Some(san)) = cert.subject_alternative_name() else {
         return None;
     };
+    let mut matched: Option<String> = None;
     for name in &san.value.general_names {
         if let GeneralName::DNSName(dns) = name {
             let candidate = dns.trim();
             if configured_peers.contains_key(candidate) {
-                return Some(candidate.to_string());
+                match &matched {
+                    None => matched = Some(candidate.to_string()),
+                    Some(prev) if prev == candidate => {}
+                    Some(_) => return None,
+                }
             }
         }
     }
-    None
+    matched
 }
 
 fn build_mtls_quic_configs(
@@ -1176,6 +1181,7 @@ mod tests {
     fn x509_san_parser_accepts_only_configured_peer_node_id() {
         let mut configured = HashMap::new();
         configured.insert("pop-1".to_string(), vec![1, 2, 3]);
+        configured.insert("pop-2".to_string(), vec![4, 5, 6]);
 
         let valid_cert = rcgen::generate_simple_self_signed(vec!["pop-1".to_string()]).unwrap();
         assert_eq!(
@@ -1190,5 +1196,14 @@ mod tests {
             extract_verified_peer_id_from_der(unknown_cert.cert.der().as_ref(), &configured)
                 .is_none()
         );
+
+        let multi_peer_cert =
+            rcgen::generate_simple_self_signed(vec!["pop-1".to_string(), "pop-2".to_string()])
+                .unwrap();
+        assert!(extract_verified_peer_id_from_der(
+            multi_peer_cert.cert.der().as_ref(),
+            &configured
+        )
+        .is_none());
     }
 }
