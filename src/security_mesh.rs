@@ -80,9 +80,10 @@ pub fn notify_ip_block(
     detail: Option<&str>,
 ) {
     let max_ttl = SHARED.max_remote_ttl_secs();
-    let clamped_ttl = duration.map_or(DEFAULT_TTL_SECS.min(max_ttl), |d| {
-        d.as_secs().clamp(1, max_ttl)
-    });
+    let clamped_ttl = duration.map_or_else(
+        || DEFAULT_TTL_SECS.min(max_ttl),
+        |d| d.as_secs().clamp(1, max_ttl),
+    );
     SHARED.enqueue(MeshDelta::IpBlock {
         ip,
         reason: format!("{reason:?}"),
@@ -765,7 +766,7 @@ impl SecurityMesh {
     }
 
     /// Start background mTLS QUIC mesh listener and sender loops if `enabled = true`.
-    pub async fn start(
+    pub fn start(
         &'static self,
         security: Arc<SecurityState>,
         hmac_nonces: Arc<HmacNonceStore>,
