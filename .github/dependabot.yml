@@ -36,6 +36,13 @@ updates:
       # two versions (#116). It follows openssl's, not its own releases.
       - dependency-name: "foreign-types"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # windows-sys moves with the ecosystem, not one crate ahead of it: tokio,
+      # socket2 and the rest are on 0.61, and the vendored noq taken to 0.101
+      # put a second windows-sys and windows-link in the tree, which
+      # cargo-deny's duplicate ban refuses (2026-12-15, #414). Lift this when
+      # they move.
+      - dependency-name: "windows-sys"
+        versions: [">= 0.62.0"]
 
   # The fuzz targets' crate (its own workspace) and the ClusterFuzzLite
   # builder image, pinned by digest
@@ -45,6 +52,10 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    ignore:
+      # As the root's: windows-sys moves with tokio and socket2
+      - dependency-name: "windows-sys"
+        versions: [">= 0.62.0"]
 
   - package-ecosystem: "docker"
     directory: "/.clusterfuzzlite"
