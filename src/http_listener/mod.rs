@@ -3904,85 +3904,111 @@ async fn proxy_handler(
         // The fetch this request leads, when it is the first to miss: held
         // until its response is stored, so identical requests wait for it
         // rather than each going to the backend (ResponseCache::lookup).
-        let _leading: Option<crate::cache::Leading> =
-            if let Some(plan) = cache_plan.as_ref().filter(|plan| plan.lookup) {
-                let (stored, leading) = state
-                    .cache
-                    .lookup_response(plan, &method, &path, &headers)
-                    .await;
-                if let Some(mut resp) = stored {
-                    // The entry may have been stored by another transport, as the
-                    // backend sent it: what the route does to a response's
-                    // headers is done to this one too.
-                    {
-                        let h = resp.headers_mut();
-                        for key in &route.remove_headers {
-                            if let Ok(name) = header::HeaderName::from_bytes(key.as_bytes()) {
-                                h.remove(&name);
-                            }
-                        }
-                        for (key, value) in &route.headers_override {
-                            if let (Ok(name), Ok(val)) = (
-                                header::HeaderName::from_bytes(key.as_bytes()),
-                                HeaderValue::from_str(value),
-                            ) {
-                                h.insert(name, val);
-                            }
-                        }
-                        if route.stripe_compatibility {
-                            h.remove("cross-origin-embedder-policy");
-                            h.remove("cross-origin-opener-policy");
-                        }
-                        if let Some(server) = &state.server_header_value {
-                            h.insert(header::SERVER, server.clone());
-                        }
-                    }
-                    if let Some((name, id)) = &request_id {
-                        resp.headers_mut().insert(name.clone(), id.clone());
-                    }
-                    // The security layer leaves what the route decided alone, on
-                    // a stored response as on a new one.
-                    let owned = layers::RouteOwnedHeaders::of(route);
-                    if !owned.is_empty() {
-                        resp.extensions_mut().insert(owned);
-                    }
-                    let status = resp.status().as_u16();
-                    state.metrics.requests.request_end_full(
-                        status,
-                        request_start.elapsed(),
-                        0,
-                        0,
-                        Some(&path),
-                    );
-                    log_access(&AccessLogEntry {
-                        ja3: headers.get("x-ja3-hash").and_then(|v| v.to_str().ok()),
-                        ja4: headers.get("x-ja4-hash").and_then(|v| v.to_str().ok()),
-                        backend: Some("cache"),
-                        remote_addr: client_addr,
-                        method: &method_str,
-                        path: &path,
-                        protocol: protocol_str,
-                        status,
-                        body_size: if method == Method::HEAD {
-                            0
-                        } else {
-                            crate::access_logger::declared_body_size(resp.headers())
-                        },
-                        referer: referer.as_deref(),
-                        user_agent: user_agent.as_deref(),
-                        host: Some(&host_str),
-                        response_time_ms: request_start
-                            .elapsed()
-                            .as_millis()
-                            .try_into()
-                            .unwrap_or(u64::MAX),
+        let _leading: Option<crate::cache::Leading> = if let Some(plan) =
+            cache_plan.as_ref().filter(|plan| plan.lookup)
+        {
+            let (stored, leading) = state
+                .cache
+                .lookup_response(plan, &method, &path, &headers)
+                .await;
+            if let Some(mut resp) = stored {
+                if resp
+                    .extensions()
+                    .get::<crate::cache::StaleWhileRevalidatePending>()
+                    .is_some()
+                {
+                    crate::cache::spawn_stale_revalidation(crate::cache::StaleRevalidationJob {
+                        cache: Arc::clone(&state.cache),
+                        cache_key: plan.key.clone(),
+                        credentialed: plan.credentialed,
+                        method: method.clone(),
+                        path_with_query: format!("{path}{query}"),
+                        request_headers: headers.clone(),
+                        host: host.clone(),
+                        client_ip: client_addr.ip(),
+                        listener_port: state.port,
+                        route: route.clone(),
+                        request_id: request_id.clone(),
+                        config: Arc::clone(&state.config),
+                        load_balancer: Arc::clone(&state.load_balancer),
+                        security: Arc::clone(&state.security),
+                        transport: crate::cache::RevalidationTransport::Http(Arc::clone(
+                            &state.backend_client,
+                        )),
                     });
-                    return resp;
                 }
-                leading
-            } else {
-                None
-            };
+                // The entry may have been stored by another transport, as the
+                // backend sent it: what the route does to a response's
+                // headers is done to this one too.
+                {
+                    let h = resp.headers_mut();
+                    for key in &route.remove_headers {
+                        if let Ok(name) = header::HeaderName::from_bytes(key.as_bytes()) {
+                            h.remove(&name);
+                        }
+                    }
+                    for (key, value) in &route.headers_override {
+                        if let (Ok(name), Ok(val)) = (
+                            header::HeaderName::from_bytes(key.as_bytes()),
+                            HeaderValue::from_str(value),
+                        ) {
+                            h.insert(name, val);
+                        }
+                    }
+                    if route.stripe_compatibility {
+                        h.remove("cross-origin-embedder-policy");
+                        h.remove("cross-origin-opener-policy");
+                    }
+                    if let Some(server) = &state.server_header_value {
+                        h.insert(header::SERVER, server.clone());
+                    }
+                }
+                if let Some((name, id)) = &request_id {
+                    resp.headers_mut().insert(name.clone(), id.clone());
+                }
+                // The security layer leaves what the route decided alone, on
+                // a stored response as on a new one.
+                let owned = layers::RouteOwnedHeaders::of(route);
+                if !owned.is_empty() {
+                    resp.extensions_mut().insert(owned);
+                }
+                let status = resp.status().as_u16();
+                state.metrics.requests.request_end_full(
+                    status,
+                    request_start.elapsed(),
+                    0,
+                    0,
+                    Some(&path),
+                );
+                log_access(&AccessLogEntry {
+                    ja3: headers.get("x-ja3-hash").and_then(|v| v.to_str().ok()),
+                    ja4: headers.get("x-ja4-hash").and_then(|v| v.to_str().ok()),
+                    backend: Some("cache"),
+                    remote_addr: client_addr,
+                    method: &method_str,
+                    path: &path,
+                    protocol: protocol_str,
+                    status,
+                    body_size: if method == Method::HEAD {
+                        0
+                    } else {
+                        crate::access_logger::declared_body_size(resp.headers())
+                    },
+                    referer: referer.as_deref(),
+                    user_agent: user_agent.as_deref(),
+                    host: Some(&host_str),
+                    response_time_ms: request_start
+                        .elapsed()
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX),
+                });
+                return resp;
+            }
+            leading
+        } else {
+            None
+        };
 
         // Track request timing for load balancer
         let request_start = std::time::Instant::now();

@@ -1825,67 +1825,30 @@ impl QuicListener {
                     .get::<crate::cache::StaleWhileRevalidatePending>()
                     .is_some()
                 {
-                    let swr_cache = Arc::clone(&cache);
-                    let swr_pool = Arc::clone(&backend_pool);
-                    let swr_lb = Arc::clone(&load_balancer);
-                    let swr_cfg = Arc::clone(&config);
-                    let swr_backend_name = route.backend.clone();
-                    let swr_timeout_ms = route.timeout_override_ms;
-                    let swr_method = request.method().clone();
-                    let swr_path_q = path_with_query.to_string();
-                    let swr_key = plan.key.clone();
-                    let swr_cred = plan.credentialed;
-                    let swr_hdrs = request.headers().clone();
-                    tokio::spawn(async move {
-                        let bg_backend = if let Some(pool) = swr_lb.get_pool(&swr_backend_name) {
-                            let ctx = SelectionContext::for_request(
-                                &pool,
-                                &swr_lb.cookie_config,
-                                &swr_hdrs,
-                                remote_addr.ip(),
-                                &swr_path_q,
-                                "",
-                                None,
-                            );
-                            pool.select(&ctx).map(|r| {
-                                with_route_timeout(
-                                    Cow::Owned(r.server.backend_config()),
-                                    swr_timeout_ms,
-                                )
-                            })
-                        } else {
-                            swr_cfg
-                                .get_backend(&swr_backend_name)
-                                .map(|b| with_route_timeout(Cow::Borrowed(b), swr_timeout_ms))
-                        };
-                        if let Some(b) = bg_backend {
-                            if let Ok((status, hdrs, body, lease)) = swr_pool
-                                .proxy_stream(&b, &swr_method, &swr_path_q, swr_hdrs, Bytes::new())
-                                .await
-                            {
-                                use http_body_util::BodyExt as _;
-                                let collected = body.collect().await.map(|c| c.to_bytes());
-                                lease.release();
-                                if let Ok(bytes) = collected {
-                                    let pairs: Vec<(String, String)> = hdrs
-                                        .iter()
-                                        .filter_map(|(k, v)| {
-                                            v.to_str()
-                                                .ok()
-                                                .map(|s| (k.as_str().to_string(), s.to_string()))
-                                        })
-                                        .collect();
-                                    swr_cache.put_for(
-                                        &swr_key,
-                                        swr_cred,
-                                        status.as_u16(),
-                                        &pairs,
-                                        bytes,
-                                    );
-                                }
-                            }
-                        }
-                        swr_cache.finish_revalidation(&swr_key);
+                    let listener_port = conn_headers
+                        .forwarded_port
+                        .to_str()
+                        .ok()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or(config.server.udp_port);
+                    crate::cache::spawn_stale_revalidation(crate::cache::StaleRevalidationJob {
+                        cache: Arc::clone(&cache),
+                        cache_key: plan.key.clone(),
+                        credentialed: plan.credentialed,
+                        method: request.method().clone(),
+                        path_with_query: path_with_query.to_string(),
+                        request_headers: request.headers().clone(),
+                        host: host.as_deref().unwrap_or("").to_string(),
+                        client_ip: remote_addr.ip(),
+                        listener_port,
+                        route: route.clone(),
+                        request_id: request_id.clone(),
+                        config: Arc::clone(&config),
+                        load_balancer: Arc::clone(&load_balancer),
+                        security: Arc::clone(&security),
+                        transport: crate::cache::RevalidationTransport::H3(Arc::clone(
+                            &backend_pool,
+                        )),
                     });
                 }
                 let status = response.status().as_u16();

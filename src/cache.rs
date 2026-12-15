@@ -1630,6 +1630,321 @@ async fn buffer_within(mut body: Body, limit: usize) -> Result<Bytes, Body> {
     }
 }
 
+/// Transport client used by background `stale-while-revalidate` refreshes.
+pub enum RevalidationTransport {
+    /// TCP listeners (`HTTP/1.1` + `HTTP/2`).
+    Http(Arc<crate::backend_client::BackendClient<Body>>),
+    /// QUIC / HTTP/3 listener.
+    H3(Arc<crate::proxy::BackendPool>),
+}
+
+/// Inputs required to execute a single-flight `stale-while-revalidate`
+/// background refresh through the ordinary miss path.
+pub struct StaleRevalidationJob {
+    pub cache: Arc<ResponseCache>,
+    pub cache_key: String,
+    pub credentialed: bool,
+    pub method: Method,
+    pub path_with_query: String,
+    pub request_headers: HeaderMap,
+    pub host: String,
+    pub client_ip: std::net::IpAddr,
+    pub listener_port: u16,
+    pub route: crate::config::RouteConfig,
+    pub request_id: Option<(axum::http::HeaderName, axum::http::HeaderValue)>,
+    pub config: Arc<crate::config::ProxyConfig>,
+    pub load_balancer: Arc<crate::load_balancer::LoadBalancer>,
+    pub security: Arc<crate::security::SecurityState>,
+    pub transport: RevalidationTransport,
+}
+
+struct RevalidationGuard {
+    cache: Arc<ResponseCache>,
+    key: String,
+}
+
+impl Drop for RevalidationGuard {
+    fn drop(&mut self) {
+        self.cache.finish_revalidation(&self.key);
+    }
+}
+
+fn build_revalidation_headers(job: &StaleRevalidationJob) -> HeaderMap {
+    let mut forward_headers = crate::http_listener::backend_request_headers(
+        &job.request_headers,
+        &job.host,
+        job.client_ip,
+        job.listener_port,
+        &job.route,
+        job.request_id.as_ref(),
+    );
+    crate::json_strip::prepare_backend_request(&job.route, &mut forward_headers);
+    for name in [
+        header::IF_NONE_MATCH,
+        header::IF_MODIFIED_SINCE,
+        header::IF_MATCH,
+        header::IF_UNMODIFIED_SINCE,
+        header::IF_RANGE,
+        header::RANGE,
+    ] {
+        forward_headers.remove(&name);
+    }
+    forward_headers
+}
+
+fn with_revalidation_timeout(
+    mut cfg: crate::config::BackendConfig,
+    timeout_override_ms: Option<u64>,
+) -> crate::config::BackendConfig {
+    if let Some(ms) = timeout_override_ms {
+        cfg.timeout_ms = ms;
+    }
+    cfg
+}
+
+/// Spawn one background `stale-while-revalidate` refresh built and sent
+/// through the ordinary miss path (both TCP and HTTP/3 share this path).
+pub fn spawn_stale_revalidation(job: StaleRevalidationJob) {
+    tokio::spawn(async move {
+        let _guard = RevalidationGuard {
+            cache: Arc::clone(&job.cache),
+            key: job.cache_key.clone(),
+        };
+        let forward_headers = build_revalidation_headers(&job);
+
+        let mut pool_slot: Option<crate::load_balancer::ConnectionSlot> = None;
+        let mut pool_server: Option<Arc<crate::load_balancer::BackendServer>> = None;
+        let mut pool_choice: Option<(
+            Arc<crate::load_balancer::BackendPool>,
+            crate::load_balancer::SelectionContext,
+        )> = None;
+
+        let mut backend_cfg = if let Some(pool) = job.load_balancer.get_pool(&job.route.backend) {
+            let path_only = job
+                .path_with_query
+                .split('?')
+                .next()
+                .unwrap_or(&job.path_with_query);
+            let query = job.path_with_query.split_once('?').map(|(_, q)| q);
+            let ctx = crate::load_balancer::SelectionContext::for_request(
+                &pool,
+                &job.load_balancer.cookie_config,
+                &job.request_headers,
+                job.client_ip,
+                path_only,
+                &job.host,
+                query,
+            );
+            let Some(chosen) = pool.select(&ctx) else {
+                return;
+            };
+            pool_slot = Some(chosen.slot);
+            pool_server = Some(Arc::clone(&chosen.server));
+            pool_choice = Some((Arc::clone(&pool), ctx));
+            with_revalidation_timeout(
+                chosen.server.backend_config(),
+                job.route.timeout_override_ms,
+            )
+        } else {
+            if !job.security.circuit_allows(&job.route.backend) {
+                return;
+            }
+            let Some(cfg) = job.config.get_backend(&job.route.backend) else {
+                return;
+            };
+            with_revalidation_timeout(cfg.clone(), job.route.timeout_override_ms)
+        };
+
+        let backend_start = Instant::now();
+        let mut outcome = send_revalidation_once(
+            &job.transport,
+            &backend_cfg,
+            &job.method,
+            &job.path_with_query,
+            forward_headers.clone(),
+        )
+        .await;
+
+        if let Some((ref pool, ref ctx)) = pool_choice {
+            for _ in 1..pool.member_count() {
+                if !matches!(&outcome, Err(true)) {
+                    break;
+                }
+                if let Some(ref server) = pool_server {
+                    server.mark_unreachable();
+                    job.load_balancer.record_completion(
+                        &job.route.backend,
+                        server,
+                        backend_start.elapsed(),
+                        false,
+                    );
+                }
+                drop(pool_slot.take());
+                let Some(next) = pool.select(ctx).filter(|next| {
+                    pool_server
+                        .as_ref()
+                        .is_none_or(|failed| !Arc::ptr_eq(failed, &next.server))
+                }) else {
+                    break;
+                };
+                backend_cfg = with_revalidation_timeout(
+                    next.server.backend_config(),
+                    job.route.timeout_override_ms,
+                );
+                pool_slot = Some(next.slot);
+                pool_server = Some(next.server);
+                outcome = send_revalidation_once(
+                    &job.transport,
+                    &backend_cfg,
+                    &job.method,
+                    &job.path_with_query,
+                    forward_headers.clone(),
+                )
+                .await;
+            }
+        }
+
+        finish_revalidation_response(&job, &mut pool_slot, &pool_server, backend_start, outcome)
+            .await;
+    });
+}
+
+async fn finish_revalidation_response(
+    job: &StaleRevalidationJob,
+    pool_slot: &mut Option<crate::load_balancer::ConnectionSlot>,
+    pool_server: &Option<Arc<crate::load_balancer::BackendServer>>,
+    backend_start: Instant,
+    outcome: Result<
+        (
+            StatusCode,
+            HeaderMap,
+            crate::backend_client::BackendBody,
+            RevalidationLease,
+        ),
+        bool,
+    >,
+) {
+    let (status, mut resp_headers, body_stream, backend_lease) = match outcome {
+        Ok(ok) => ok,
+        Err(unreached) => {
+            if unreached {
+                if let Some(ref server) = pool_server {
+                    server.mark_unreachable();
+                }
+            }
+            if let Some(ref server) = pool_server {
+                job.load_balancer.record_completion(
+                    &job.route.backend,
+                    server,
+                    backend_start.elapsed(),
+                    false,
+                );
+            } else {
+                job.security
+                    .record_backend_result(&job.route.backend, false);
+            }
+            return;
+        }
+    };
+
+    if let Some(ref server) = pool_server {
+        job.load_balancer.record_response(
+            &job.route.backend,
+            server,
+            backend_start.elapsed(),
+            status.as_u16(),
+        );
+    } else {
+        job.security.record_backend_result(&job.route.backend, true);
+    }
+
+    use http_body_util::BodyExt as _;
+    let collected = http_body_util::Limited::new(body_stream, crate::json_strip::MAX_BYTES)
+        .collect()
+        .await
+        .map(|c| c.to_bytes());
+    match collected {
+        Ok(bytes) => {
+            match backend_lease {
+                RevalidationLease::Http(l) => l.release(),
+                RevalidationLease::H3(l) => l.release(),
+            }
+            drop(pool_slot.take());
+            job.route.apply_set_cookie_policy(&mut resp_headers);
+            let pairs: Vec<(String, String)> = resp_headers
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|s| (k.as_str().to_string(), s.to_string()))
+                })
+                .collect();
+            job.cache.put_for(
+                &job.cache_key,
+                job.credentialed,
+                status.as_u16(),
+                &pairs,
+                bytes,
+            );
+        }
+        Err(_) => {
+            if let Some(ref server) = pool_server {
+                job.load_balancer
+                    .record_body_failure(&job.route.backend, server);
+            }
+            drop(pool_slot.take());
+        }
+    }
+}
+
+enum RevalidationLease {
+    Http(crate::backend_client::Lease<Body>),
+    H3(crate::proxy::BackendLease),
+}
+
+async fn send_revalidation_once(
+    transport: &RevalidationTransport,
+    backend_cfg: &crate::config::BackendConfig,
+    method: &Method,
+    path_with_query: &str,
+    headers: HeaderMap,
+) -> Result<
+    (
+        StatusCode,
+        HeaderMap,
+        crate::backend_client::BackendBody,
+        RevalidationLease,
+    ),
+    bool,
+> {
+    match transport {
+        RevalidationTransport::H3(pool) => pool
+            .proxy_stream(backend_cfg, method, path_with_query, headers, Bytes::new())
+            .await
+            .map(|(s, h, b, l)| (s, h, b, RevalidationLease::H3(l)))
+            .map_err(|e| e.is::<crate::proxy::BackendUnreached>()),
+        RevalidationTransport::Http(client) => {
+            let mut req = axum::http::Request::new(Body::empty());
+            *req.method_mut() = method.clone();
+            let Ok(uri) = axum::http::Uri::try_from(path_with_query) else {
+                return Err(false);
+            };
+            *req.uri_mut() = uri;
+            *req.headers_mut() = headers;
+            let timeout = Duration::from_millis(backend_cfg.timeout_ms);
+            match client.send_or_hand_back(backend_cfg, req, timeout).await {
+                Ok((resp, lease)) => {
+                    let status = resp.status();
+                    let (parts, body) = resp.into_parts();
+                    Ok((status, parts.headers, body, RevalidationLease::Http(lease)))
+                }
+                Err((crate::backend_client::SendError::Failed(_), Some(_))) => Err(true),
+                Err(_) => Err(false),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod miss_tests {
     use super::*;
