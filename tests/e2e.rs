@@ -4242,10 +4242,12 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
     let classical_tls = Arc::new(classical_cfg);
 
     // Under `downgrade_action = "log"`, both PQ (level 3) and classical succeed.
+    let mut sent_requests = 0u64;
     assert_eq!(
         send_tls_get_via_proxy_protocol(proxy.https, pqc_tls.clone(), "/r/pq-ok/").await,
         StatusCode::OK
     );
+    sent_requests += 1;
     assert_eq!(
         send_tls_get_via_proxy_protocol(
             proxy.https,
@@ -4255,6 +4257,7 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
         .await,
         StatusCode::OK
     );
+    sent_requests += 1;
 
     // Shadow report matches exact `downgrade_action` predicate; candidate policy flags both.
     let (status, posture_body) = proxy.admin_get("/pqc/posture").await;
@@ -4296,10 +4299,12 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
         send_tls_get_via_proxy_protocol(proxy.https, pqc_tls, "/r/pq-ok/").await,
         StatusCode::OK
     );
+    sent_requests += 1;
     assert_eq!(
         send_tls_get_via_proxy_protocol(proxy.https, classical_tls, "/r/classical-exposed/").await,
         StatusCode::MISDIRECTED_REQUEST
     );
+    sent_requests += 1;
 
     let (_, after_block_body) = proxy.admin_get("/pqc/posture").await;
     let after_block: serde_json::Value = serde_json::from_slice(&after_block_body).unwrap();
@@ -4320,5 +4325,9 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
 
     let (_, prom_after_reset) = proxy.admin_get("/metrics").await;
     let prom_text = String::from_utf8_lossy(&prom_after_reset);
-    assert!(prom_text.contains("pqcrypta_tls_hndl_requests_total 4"));
+    let expected_total = format!("pqcrypta_tls_hndl_requests_total {sent_requests}");
+    assert!(
+        prom_text.contains(&expected_total),
+        "expected `{expected_total}` in metrics"
+    );
 }
