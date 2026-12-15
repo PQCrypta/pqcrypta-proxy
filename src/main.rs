@@ -1411,9 +1411,7 @@ async fn run() -> anyhow::Result<()> {
     pqcrypta_proxy::security_mesh::shared()
         .start(
             security_state.clone(),
-            Arc::new(pqcrypta_proxy::tls_acceptor::HmacNonceStore::new(
-                std::time::Duration::from_secs(120),
-            )),
+            Arc::new(pqcrypta_proxy::tls_acceptor::HmacNonceStore::for_timestamp_skew(60)),
             mesh_shutdown_rx,
         )
         .await?;

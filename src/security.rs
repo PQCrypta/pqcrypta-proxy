@@ -1782,7 +1782,7 @@ impl SecurityState {
             BlockedIpInfo {
                 blocked_at: Instant::now(),
                 expires_at,
-                reason,
+                reason: reason.clone(),
                 block_count,
             },
         );

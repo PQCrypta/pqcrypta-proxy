@@ -40,7 +40,6 @@ use tokio::sync::{watch, Notify};
 use tracing::{debug, info, warn};
 
 use crate::bounded::Ceiling;
-use crate::secret_source::SecretSource;
 use crate::security::{BlockReason, SecurityState};
 use crate::tls_acceptor::HmacNonceStore;
 
@@ -144,7 +143,7 @@ pub struct SecurityMeshConfig {
     /// Expected TLS server name (SAN) when dialing peers over mTLS QUIC.
     pub server_name: String,
     /// Envelope signing secret (required alongside mTLS when `enabled = true`).
-    pub signing_secret: Option<SecretSource>,
+    pub signing_secret: Option<String>,
     /// Maximum allowed clock skew in seconds for incoming envelopes. Default: 10.
     pub max_clock_skew_secs: u64,
     /// Hard upper bound (seconds) for any remote IP/JA4 block. Default: 300.
@@ -382,7 +381,7 @@ impl SecurityMesh {
             peer_seq: DashMap::new(),
             peer_rates: DashMap::new(),
             origin_cap: Ceiling::new(MAX_TRACKED_ORIGINS, SWEEP_GAP),
-            nonce_store: HmacNonceStore::new(Duration::from_secs(120)),
+            nonce_store: HmacNonceStore::for_timestamp_skew(60),
             remote_blocks: DashMap::new(),
             remote_block_cap: Ceiling::new(
                 MAX_TRACKED_ORIGINS * MAX_TRACKED_REMOTE_BLOCKS_PER_ORIGIN,
@@ -398,9 +397,9 @@ impl SecurityMesh {
     pub fn configure(&self, cfg: &SecurityMeshConfig) {
         let key_bytes = cfg
             .signing_secret
-            .as_ref()
-            .and_then(|s| s.resolve_optional().ok().flatten())
-            .map(String::into_bytes);
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.as_bytes().to_vec());
         *self.signing_key.write() = key_bytes;
         self.config.store(Arc::new(cfg.clone()));
     }
@@ -584,7 +583,7 @@ impl SecurityMesh {
             }
         }
         let scoped_nonce = format!("{}:{}", env.origin_node, env.nonce);
-        if !self.nonce_store.check_and_insert(&scoped_nonce) {
+        if self.nonce_store.check_and_insert(&scoped_nonce) {
             self.metrics.rejected_replay.fetch_add(1, Ordering::Relaxed);
             return MeshApplyOutcome::RejectedReplayNonce;
         }
@@ -618,7 +617,11 @@ impl SecurityMesh {
                         continue;
                     }
                     let clamped_ttl = Duration::from_secs((*ttl_secs).clamp(1, max_ttl));
-                    security.block_ip_from_mesh(*ip, BlockReason::AutoAttack, clamped_ttl);
+                    security.block_ip_from_mesh(
+                        *ip,
+                        BlockReason::SuspiciousFingerprint,
+                        clamped_ttl,
+                    );
                     if self.remote_block_cap.admits(self.remote_blocks.len(), || {
                         self.sweep_remote_blocks(now_inst);
                         self.remote_blocks.len()
@@ -763,7 +766,7 @@ impl SecurityMesh {
 
     /// Start background mTLS QUIC mesh listener and sender loops if `enabled = true`.
     pub async fn start(
-        self: &'static Self,
+        &'static self,
         security: Arc<SecurityState>,
         hmac_nonces: Arc<HmacNonceStore>,
         mut shutdown: watch::Receiver<()>,
@@ -1002,9 +1005,7 @@ mod tests {
         mesh.configure(&SecurityMeshConfig {
             enabled: true,
             node_id: node_id.to_string(),
-            signing_secret: Some(SecretSource::Inline(
-                "0123456789abcdef0123456789abcdef".to_string(),
-            )),
+            signing_secret: Some("0123456789abcdef0123456789abcdef".to_string()),
             max_remote_ttl_secs: 60,
             max_clock_skew_secs: 10,
             max_updates_per_peer_per_sec: 3,
@@ -1018,9 +1019,9 @@ mod tests {
         let sender = test_mesh("pop-1");
         let receiver = test_mesh("pop-2");
         let mut cfg = ProxyConfig::default();
-        cfg.security.trusted_internal_cidrs = vec!["10.0.0.0/8".to_string()];
+        cfg.security.trusted_internal_cidrs = vec!["10.0.0.0/8".parse().unwrap()];
         let security = SecurityState::new(&cfg);
-        let nonces = HmacNonceStore::new(Duration::from_secs(60));
+        let nonces = HmacNonceStore::for_timestamp_skew(60);
 
         let now = 1_700_000_000u64;
         let bad_ip: IpAddr = "203.0.113.50".parse().unwrap();
@@ -1043,7 +1044,7 @@ mod tests {
                 trusted_skipped: 0,
             }
         );
-        assert!(security.is_blocked(&bad_ip));
+        assert!(security.is_blocked(&bad_ip).is_some());
 
         // Replay of exact same seq/nonce is rejected.
         assert_eq!(
@@ -1082,7 +1083,7 @@ mod tests {
         let sender = test_mesh("rogue-pop");
         let receiver = test_mesh("pop-2");
         let mut cfg = ProxyConfig::default();
-        cfg.security.trusted_internal_cidrs = vec!["10.0.0.0/8".to_string()];
+        cfg.security.trusted_internal_cidrs = vec!["10.0.0.0/8".parse().unwrap()];
         let security = SecurityState::new(&cfg);
 
         let now = 1_700_000_000u64;
@@ -1116,12 +1117,12 @@ mod tests {
                 trusted_skipped: 1,
             }
         );
-        assert!(!security.is_blocked(&trusted_ip));
-        assert!(security.is_blocked(&blocked_ip));
+        assert!(security.is_blocked(&trusted_ip).is_none());
+        assert!(security.is_blocked(&blocked_ip).is_some());
 
         // Dropping the peer as a whole drains its blocks cleanly.
         assert_eq!(receiver.drop_peer_blocks("rogue-pop", Some(&security)), 1);
-        assert!(!security.is_blocked(&blocked_ip));
+        assert!(security.is_blocked(&blocked_ip).is_none());
 
         // Per-peer rate limit (3/s) blocks 4th update within the same 1s window.
         let env2 = sender
