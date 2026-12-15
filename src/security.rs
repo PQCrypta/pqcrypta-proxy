@@ -304,6 +304,10 @@ pub struct SecurityState {
     ceilings: Arc<Ceilings>,
     /// Blocked IPs with expiration time
     pub blocked_ips: Arc<DashMap<IpAddr, BlockedIpInfo>>,
+    /// Ephemeral IP blocks received from authenticated security mesh peers, keyed
+    /// separately so remote blocks never shorten/overwrite local durable blocks
+    /// and can be drained per `origin_node`.
+    pub remote_blocked_ips: Arc<DashMap<IpAddr, (String, BlockedIpInfo)>>,
     /// Request count per IP for adaptive blocking
     pub request_counts: Arc<DashMap<IpAddr, RequestCounter>>,
     /// New-connection timestamps per IP, for `rate_limiting.connection_rate_limit`.
@@ -1094,6 +1098,7 @@ impl SecurityState {
             challenger: Arc::new(crate::challenge::Challenger::new()),
             traffic: Arc::new(crate::traffic_shape::TrafficShape::new()),
             blocked_cidrs: Arc::new(RwLock::new(Vec::new())),
+            remote_blocked_ips: Arc::new(DashMap::new()),
             synced_ja4: Arc::new(DashMap::new()),
             alt_svc_header: Arc::new(arc_swap::ArcSwap::from_pointee(refusal_alt_svc(config))),
         };
@@ -1634,6 +1639,20 @@ impl SecurityState {
             }
         }
 
+        // 3. Ephemeral remote mesh blocks (isolated from local durable blocks)
+        if let Some(entry) = self.remote_blocked_ips.get(ip) {
+            if let Some(expires) = entry.1.expires_at {
+                if Instant::now() > expires {
+                    drop(entry);
+                    self.remote_blocked_ips.remove(ip);
+                } else {
+                    return Some(entry.1.clone());
+                }
+            } else {
+                return Some(entry.1.clone());
+            }
+        }
+
         None
     }
 
@@ -1791,26 +1810,62 @@ impl SecurityState {
     }
 
     /// Apply an ephemeral block received from an authenticated peer in the
-    /// security mesh without re-broadcasting it.
-    pub fn block_ip_from_mesh(&self, ip: IpAddr, reason: BlockReason, duration: Duration) {
-        if self.is_trusted(&ip) {
-            return;
+    /// security mesh without touching local blocks or re-broadcasting.
+    pub fn block_ip_from_mesh(
+        &self,
+        ip: IpAddr,
+        origin_node: &str,
+        reason: BlockReason,
+        duration: Duration,
+    ) -> bool {
+        if self.is_limit_exempt(&ip) {
+            return false;
         }
         let now = Instant::now();
-        self.blocked_ips.insert(
+        self.remote_blocked_ips.insert(
             ip,
-            BlockedIpInfo {
-                blocked_at: now,
-                expires_at: Some(now + duration),
-                reason,
-                block_count: 1,
-            },
+            (
+                origin_node.to_string(),
+                BlockedIpInfo {
+                    blocked_at: now,
+                    expires_at: Some(now + duration),
+                    reason,
+                    block_count: 1,
+                },
+            ),
         );
+        true
     }
 
-    /// Remove an IP applied by a remote mesh peer without re-broadcasting.
-    pub fn unblock_ip_from_mesh(&self, ip: &IpAddr) -> usize {
-        usize::from(self.blocked_ips.remove(ip).is_some())
+    /// Remove an IP applied by `origin_node` without touching local blocks or other peers.
+    pub fn unblock_ip_from_mesh(&self, ip: &IpAddr, origin_node: &str) -> usize {
+        if let Some(entry) = self.remote_blocked_ips.get(ip) {
+            if entry.0 != origin_node {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+        usize::from(
+            self.remote_blocked_ips
+                .remove_if(ip, |_, (origin, _)| origin == origin_node)
+                .is_some(),
+        )
+    }
+
+    /// Drain every active remote block originating from `origin_node`.
+    pub fn drop_peer_blocks_from_mesh(&self, origin_node: &str) -> usize {
+        let ips: Vec<IpAddr> = self
+            .remote_blocked_ips
+            .iter()
+            .filter(|e| e.value().0 == origin_node)
+            .map(|e| *e.key())
+            .collect();
+        let mut removed = 0usize;
+        for ip in ips {
+            removed += self.unblock_ip_from_mesh(&ip, origin_node);
+        }
+        removed
     }
 
     /// Remove an IP from the in-memory blocklist, including any CIDR entry that
@@ -1823,6 +1878,9 @@ impl SecurityState {
     pub fn unblock_ip(&self, ip: IpAddr) -> usize {
         let mut removed = 0;
         if self.blocked_ips.remove(&ip).is_some() {
+            removed += 1;
+        }
+        if self.remote_blocked_ips.remove(&ip).is_some() {
             removed += 1;
         }
         let mut cidrs = self.blocked_cidrs.write();

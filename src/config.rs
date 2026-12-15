@@ -5596,9 +5596,9 @@ impl ProxyConfig {
                     "security_mesh requires ca_cert_path, cert_path, and key_path for mutual TLS authentication"
                 ));
             }
-            if self.security_mesh.signing_secret.is_none() {
+            if self.security_mesh.signing_key_path.is_none() {
                 return Err(anyhow::anyhow!(
-                    "security_mesh.signing_secret must be configured when security_mesh.enabled = true"
+                    "security_mesh.signing_key_path must be configured when security_mesh.enabled = true"
                 ));
             }
             if self.security_mesh.max_remote_ttl_secs == 0 {

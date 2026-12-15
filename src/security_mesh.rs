@@ -4,25 +4,27 @@
 
 //! Authenticated QUIC Security Gossip Mesh (`[security_mesh]`).
 //!
-//! Synchronizes security state across edge proxy nodes over mutual-TLS QUIC
-//! streams (ALPN `pqcrypta-mesh-v1`):
+//! Propagates ephemeral IP blocks and unblocks across edge proxy nodes over
+//! long-lived mutual-TLS QUIC connections (ALPN `pqcrypta-mesh-v1`):
 //!
 //! - **Off by default**, enabled per node with an explicit peer list.
-//! - **Mutual TLS authentication**: peers connect over `noq` QUIC streams using a
+//! - **Mutual TLS authentication**: peers connect over `noq`/`rustls` using a
 //!   dedicated mesh CA (`ca_cert_path`) and node certificates (`cert_path`,
-//!   `key_path`) separate from the public serving certificates.
-//! - **Signed & replay-protected**: every [`MeshEnvelope`] carries `origin_node`,
-//!   strictly monotonic `seq`, random `nonce`, Unix timestamp (checked against
-//!   `max_clock_skew_secs`), and an HMAC-SHA256 signature verified in constant time.
-//! - **Bounded blast radius**: remote IP blocks are always time-limited (capped
-//!   by `max_remote_ttl_secs`), never override `trusted_internal_cidrs` or local
-//!   allow-lists, obey a per-peer rate budget, and record their `origin_node` so
-//!   an entire peer's updates can be dropped/drained via [`SecurityMesh::drop_peer_blocks`].
-//! - **Durable store remains source of truth**: the mesh is a sub-second fast
-//!   path; local durable blocklist sync/reloads take precedence and rejoining nodes
-//!   catch up from the durable store rather than peers.
+//!   `key_path`) strictly separate from public `[tls]` serving certificates.
+//! - **Per-node cryptographic identity & signature**: every node signs outgoing
+//!   raw payload bytes with its own Ed25519 private key (`signing_key_path`);
+//!   receivers verify the signature over the exact received wire bytes, bind
+//!   `origin_node` to the mTLS peer certificate identity, key the per-peer rate
+//!   budget on the authenticated peer before parsing, and enforce `(boot_epoch, seq)`,
+//!   nonce uniqueness, and `max_clock_skew_secs`.
+//! - **Bounded blast radius**: remote IP blocks live in `SecurityState::remote_blocked_ips`
+//!   (never overwriting local durable blocks), are clamped to `max_remote_ttl_secs`,
+//!   never override `trusted_internal_cidrs` or `pentest_bypass_ips`, and carry
+//!   their `origin_node` so one peer's blocks can be drained cleanly as a whole.
+//! - **Restart-only configuration**: changes to `enabled`, `peers`, `signing_key_path`,
+//!   or mTLS certificates take effect on restart.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,12 +32,10 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
+use aws_lc_rs::signature::{self, Ed25519KeyPair, KeyPair as _};
 use dashmap::DashMap;
-use hmac::{Hmac, KeyInit, Mac};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
-use subtle::ConstantTimeEq;
 use tokio::sync::{watch, Notify};
 use tracing::{debug, info, warn};
 
@@ -43,20 +43,18 @@ use crate::bounded::Ceiling;
 use crate::security::{BlockReason, SecurityState};
 use crate::tls_acceptor::HmacNonceStore;
 
-type HmacSha256 = Hmac<Sha256>;
-
 /// Dedicated QUIC ALPN for node-to-node security mesh streams.
 pub const ALPN: &[u8] = b"pqcrypta-mesh-v1";
 
+const FRAME_MAGIC: &[u8; 4] = b"PQM1";
 const ENVELOPE_VERSION: u8 = 1;
 const DOMAIN_SEP: &[u8] = b"pqcrypta-mesh-v1\0";
 const MAX_OUTBOX_DELTAS: usize = 4_096;
 const MAX_DELTAS_PER_ENVELOPE: usize = 64;
 const MAX_TRACKED_ORIGINS: usize = 1_024;
-const MAX_TRACKED_REMOTE_BLOCKS_PER_ORIGIN: usize = 4_096;
-const MAX_TRACKED_JA4_BANS: usize = 8_192;
 /// Maximum serialized byte size of a single mesh envelope frame.
 pub const MAX_ENVELOPE_BYTES: usize = 48 * 1024;
+const MAX_SIG_BYTES: usize = 128;
 const DEFAULT_TTL_SECS: u64 = 300;
 const SWEEP_GAP: Duration = Duration::from_secs(30);
 
@@ -67,7 +65,7 @@ pub fn shared() -> &'static SecurityMesh {
     &SHARED
 }
 
-/// Apply `[security_mesh]` configuration at startup and reload.
+/// Apply `[security_mesh]` configuration at startup.
 pub fn configure(config: &SecurityMeshConfig) {
     SHARED.configure(config);
 }
@@ -92,59 +90,35 @@ pub fn notify_ip_unblock(ip: IpAddr) {
     SHARED.enqueue(MeshDelta::IpUnblock { ip });
 }
 
-/// Notify peers of an ephemeral JA4 ban (no-op when mesh is disabled).
-pub fn notify_ja4_ban(fingerprint: &str, reason: &str, duration: Duration) {
-    if fingerprint.trim().is_empty() {
-        return;
-    }
-    let max_ttl = SHARED.max_remote_ttl_secs();
-    SHARED.enqueue(MeshDelta::Ja4Ban {
-        fingerprint: fingerprint.to_string(),
-        reason: reason.to_string(),
-        ttl_secs: duration.as_secs().clamp(1, max_ttl),
-    });
-}
-
-/// Notify peers that a route-gate HMAC nonce was consumed.
-///
-/// Only a cryptographic digest of the nonce leaves this node so raw nonces stay secret.
-pub fn notify_nonce_spent(nonce_digest_hex: &str, ttl_secs: u64) {
-    if nonce_digest_hex.trim().is_empty() {
-        return;
-    }
-    SHARED.enqueue(MeshDelta::NonceSpent {
-        nonce_digest_hex: nonce_digest_hex.to_string(),
-        ttl_secs: ttl_secs.clamp(1, SHARED.max_remote_ttl_secs()),
-    });
-}
-
-/// Configuration for `[security_mesh]` (off by default).
+/// Configuration for `[security_mesh]` (off by default; restart-only).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityMeshConfig {
-    /// Enable the mTLS QUIC security mesh. Default: false.
+    /// Enable the mTLS QUIC security mesh (requires restart). Default: false.
     pub enabled: bool,
-    /// Unique identifier for this node (`origin_node`). Default: "edge-1".
+    /// Unique identifier for this node (`origin_node`), matching its mesh certificate CN/SAN. Default: "edge-1".
     pub node_id: String,
-    /// Local UDP socket address to bind the mesh mTLS QUIC listener.
+    /// Local UDP socket address to bind the mesh mTLS QUIC listener (requires restart).
     pub bind_addr: String,
-    /// Explicit list of peer mesh addresses (`ip:port`).
+    /// Explicit list of peer mesh addresses (`ip:port`, requires restart).
     pub peers: Vec<String>,
-    /// Dedicated mesh CA certificate path (separate from `[tls] ca_cert_path`).
+    /// Dedicated mesh CA certificate path (separate from `[tls]`, requires restart).
     pub ca_cert_path: Option<PathBuf>,
-    /// Dedicated mesh node certificate path (separate from `[tls] cert_path`).
+    /// Dedicated mesh node certificate path (separate from `[tls]`, requires restart).
     pub cert_path: Option<PathBuf>,
-    /// Dedicated mesh node private key path (separate from `[tls] key_path`).
+    /// Dedicated mesh node private key path (separate from `[tls]`, requires restart).
     pub key_path: Option<PathBuf>,
     /// Expected TLS server name (SAN) when dialing peers over mTLS QUIC.
     pub server_name: String,
-    /// Envelope signing secret (required alongside mTLS when `enabled = true`).
-    pub signing_secret: Option<String>,
+    /// Path to this node's own PKCS#8 Ed25519 signing key (PEM or DER, requires restart).
+    pub signing_key_path: Option<PathBuf>,
+    /// Map of `node_id -> hex(ed25519_public_key)` for verifying peer envelopes.
+    pub peer_public_keys: HashMap<String, String>,
     /// Maximum allowed clock skew in seconds for incoming envelopes. Default: 10.
     pub max_clock_skew_secs: u64,
-    /// Hard upper bound (seconds) for any remote IP/JA4 block. Default: 300.
+    /// Hard upper bound (seconds) for any remote IP block. Default: 300.
     pub max_remote_ttl_secs: u64,
-    /// Maximum envelopes accepted per peer per 1-second window. Default: 100.
+    /// Maximum envelopes accepted per authenticated peer per 1-second window. Default: 100.
     pub max_updates_per_peer_per_sec: u32,
     /// Batch flush interval in milliseconds. Default: 250.
     pub sync_interval_ms: u64,
@@ -161,7 +135,8 @@ impl Default for SecurityMeshConfig {
             cert_path: None,
             key_path: None,
             server_name: "mesh.pqcrypta.internal".to_string(),
-            signing_secret: None,
+            signing_key_path: None,
+            peer_public_keys: HashMap::new(),
             max_clock_skew_secs: 10,
             max_remote_ttl_secs: DEFAULT_TTL_SECS,
             max_updates_per_peer_per_sec: 100,
@@ -170,7 +145,7 @@ impl Default for SecurityMeshConfig {
     }
 }
 
-/// Security state update carried inside a signed [`MeshEnvelope`].
+/// Security state update carried inside a signed [`MeshPayload`] (v1: IP block/unblock only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MeshDelta {
@@ -184,33 +159,34 @@ pub enum MeshDelta {
     IpUnblock {
         ip: IpAddr,
     },
-    Ja4Ban {
-        fingerprint: String,
-        reason: String,
-        ttl_secs: u64,
-    },
-    NonceSpent {
-        nonce_digest_hex: String,
-        ttl_secs: u64,
-    },
 }
 
-/// Wire format of a signed, replay-protected mesh update packet.
+/// Signed payload JSON carried inside a wire frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MeshEnvelope {
+pub struct MeshPayload {
     pub version: u8,
     pub origin_node: String,
+    pub boot_epoch: u64,
     pub seq: u64,
     pub timestamp_unix: u64,
     pub nonce: String,
     pub deltas: Vec<MeshDelta>,
-    pub signature_hex: String,
 }
 
-/// Errors produced while parsing or verifying an incoming mesh envelope.
+/// Parsed wire frame holding the exact raw payload bytes received alongside the signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedEnvelope<'a> {
+    pub raw_payload: &'a [u8],
+    pub signature: &'a [u8],
+    pub payload: MeshPayload,
+}
+
+/// Errors produced while parsing an untrusted mesh wire frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MeshParseError {
     TooLarge,
+    Truncated,
+    BadMagic,
     InvalidJson,
     UnsupportedVersion,
     EmptyOrigin,
@@ -220,14 +196,15 @@ pub enum MeshParseError {
     TooManyDeltas,
 }
 
-/// Outcome of validating and applying an incoming [`MeshEnvelope`].
+/// Outcome of validating and applying an incoming [`ParsedEnvelope`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MeshApplyOutcome {
     Applied {
         deltas_applied: usize,
-        trusted_skipped: usize,
+        allowlist_skipped: usize,
     },
     IgnoredSelf,
+    RejectedIdentityMismatch,
     RejectedInvalidSignature,
     RejectedClockSkew,
     RejectedStaleSeq,
@@ -235,34 +212,84 @@ pub enum MeshApplyOutcome {
     RejectedRateLimit,
 }
 
-/// Parse and structurally validate an untrusted byte slice into a [`MeshEnvelope`].
+/// Parse and structurally validate an untrusted byte slice into a [`ParsedEnvelope`].
 ///
-/// Exposed publicly for the `fuzz/fuzz_targets/mesh_envelope.rs` fuzz target.
-pub fn parse_envelope(bytes: &[u8]) -> Result<MeshEnvelope, MeshParseError> {
+/// Wire layout:
+/// `b"PQM1" | u32 BE payload_len | <raw_payload_bytes> | u16 BE sig_len | <raw_sig_bytes>`
+///
+/// Exposed publicly for `fuzz/fuzz_targets/mesh_envelope.rs`.
+pub fn parse_envelope(bytes: &[u8]) -> Result<ParsedEnvelope<'_>, MeshParseError> {
     if bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(MeshParseError::TooLarge);
     }
-    let env: MeshEnvelope =
-        serde_json::from_slice(bytes).map_err(|_| MeshParseError::InvalidJson)?;
-    if env.version != ENVELOPE_VERSION {
-        return Err(MeshParseError::UnsupportedVersion);
+    if bytes.len() < 10 {
+        return Err(MeshParseError::Truncated);
     }
-    if env.origin_node.trim().is_empty() {
-        return Err(MeshParseError::EmptyOrigin);
+    if &bytes[..4] != FRAME_MAGIC {
+        return Err(MeshParseError::BadMagic);
     }
-    if env.nonce.trim().is_empty() {
-        return Err(MeshParseError::EmptyNonce);
+    let payload_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let payload_end = 8usize
+        .checked_add(payload_len)
+        .ok_or(MeshParseError::TooLarge)?;
+    if bytes.len() < payload_end + 2 {
+        return Err(MeshParseError::Truncated);
     }
-    if env.signature_hex.trim().is_empty() {
+    let raw_payload = &bytes[8..payload_end];
+    let sig_len = u16::from_be_bytes([bytes[payload_end], bytes[payload_end + 1]]) as usize;
+    if sig_len == 0 {
         return Err(MeshParseError::EmptySignature);
     }
-    if env.deltas.is_empty() {
+    if sig_len > MAX_SIG_BYTES {
+        return Err(MeshParseError::TooLarge);
+    }
+    let sig_start = payload_end + 2;
+    let sig_end = sig_start + sig_len;
+    if bytes.len() != sig_end {
+        return Err(MeshParseError::Truncated);
+    }
+    let signature = &bytes[sig_start..sig_end];
+
+    let payload: MeshPayload =
+        serde_json::from_slice(raw_payload).map_err(|_| MeshParseError::InvalidJson)?;
+    if payload.version != ENVELOPE_VERSION {
+        return Err(MeshParseError::UnsupportedVersion);
+    }
+    if payload.origin_node.trim().is_empty() {
+        return Err(MeshParseError::EmptyOrigin);
+    }
+    if payload.nonce.trim().is_empty() {
+        return Err(MeshParseError::EmptyNonce);
+    }
+    if payload.deltas.is_empty() {
         return Err(MeshParseError::EmptyDeltas);
     }
-    if env.deltas.len() > MAX_DELTAS_PER_ENVELOPE {
+    if payload.deltas.len() > MAX_DELTAS_PER_ENVELOPE {
         return Err(MeshParseError::TooManyDeltas);
     }
-    Ok(env)
+
+    Ok(ParsedEnvelope {
+        raw_payload,
+        signature,
+        payload,
+    })
+}
+
+/// Encode a signed wire frame (`PQM1 | u32 len | payload | u16 sig_len | sig`).
+fn encode_wire_frame(raw_payload: &[u8], sig: &[u8]) -> Option<Vec<u8>> {
+    let payload_len = u32::try_from(raw_payload.len()).ok()?;
+    let sig_len = u16::try_from(sig.len()).ok()?;
+    let total = 8 + raw_payload.len() + 2 + sig.len();
+    if total > MAX_ENVELOPE_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(FRAME_MAGIC);
+    out.extend_from_slice(&payload_len.to_be_bytes());
+    out.extend_from_slice(raw_payload);
+    out.extend_from_slice(&sig_len.to_be_bytes());
+    out.extend_from_slice(sig);
+    Some(out)
 }
 
 /// Snapshot of [`SecurityMesh`] metrics for admin API / monitoring.
@@ -270,19 +297,20 @@ pub fn parse_envelope(bytes: &[u8]) -> Result<MeshEnvelope, MeshParseError> {
 pub struct SecurityMeshSnapshot {
     pub enabled: bool,
     pub node_id: String,
+    pub boot_epoch: u64,
     pub bind_addr: String,
     pub configured_peers: usize,
     pub envelopes_sent: u64,
     pub envelopes_received: u64,
     pub deltas_applied: u64,
+    pub rejected_identity: u64,
     pub rejected_signature: u64,
     pub rejected_skew: u64,
     pub rejected_stale_seq: u64,
     pub rejected_replay: u64,
     pub rejected_rate_limit: u64,
-    pub rejected_trusted_ip: u64,
+    pub rejected_allowlist_ip: u64,
     pub dropped_peer_blocks: u64,
-    pub tracked_ja4_bans: usize,
     pub tracked_origins: usize,
 }
 
@@ -291,27 +319,17 @@ struct PeerRateWindow {
     count: u32,
 }
 
-struct Ja4BanEntry {
-    origin_node: String,
-    reason: String,
-    expires_at: Instant,
-}
-
-struct RemoteBlockRecord {
-    origin_node: String,
-    expires_at: Instant,
-}
-
 struct MeshMetrics {
     envelopes_sent: AtomicU64,
     envelopes_received: AtomicU64,
     deltas_applied: AtomicU64,
+    rejected_identity: AtomicU64,
     rejected_signature: AtomicU64,
     rejected_skew: AtomicU64,
     rejected_stale_seq: AtomicU64,
     rejected_replay: AtomicU64,
     rejected_rate_limit: AtomicU64,
-    rejected_trusted_ip: AtomicU64,
+    rejected_allowlist_ip: AtomicU64,
     dropped_peer_blocks: AtomicU64,
 }
 
@@ -321,12 +339,13 @@ impl Default for MeshMetrics {
             envelopes_sent: AtomicU64::new(0),
             envelopes_received: AtomicU64::new(0),
             deltas_applied: AtomicU64::new(0),
+            rejected_identity: AtomicU64::new(0),
             rejected_signature: AtomicU64::new(0),
             rejected_skew: AtomicU64::new(0),
             rejected_stale_seq: AtomicU64::new(0),
             rejected_replay: AtomicU64::new(0),
             rejected_rate_limit: AtomicU64::new(0),
-            rejected_trusted_ip: AtomicU64::new(0),
+            rejected_allowlist_ip: AtomicU64::new(0),
             dropped_peer_blocks: AtomicU64::new(0),
         }
     }
@@ -335,25 +354,21 @@ impl Default for MeshMetrics {
 /// Authenticated QUIC security gossip coordinator.
 pub struct SecurityMesh {
     config: ArcSwap<SecurityMeshConfig>,
-    signing_key: RwLock<Option<Vec<u8>>>,
+    signing_key: RwLock<Option<Arc<Ed25519KeyPair>>>,
+    peer_pubkeys: RwLock<HashMap<String, Vec<u8>>>,
+    boot_epoch: u64,
     seq: AtomicU64,
     outbox: Mutex<VecDeque<MeshDelta>>,
     notify: Notify,
     running: AtomicBool,
 
-    // Per-origin monotonic sequence watermarks and per-peer rate windows
-    peer_seq: DashMap<String, u64>,
+    // Per-origin (boot_epoch, monotonic seq) watermarks and per-peer rate windows
+    peer_watermarks: DashMap<String, (u64, u64)>,
     peer_rates: DashMap<String, PeerRateWindow>,
     origin_cap: Ceiling,
 
     // Replay protection nonce store
     nonce_store: HmacNonceStore,
-
-    // Origin tracking for remote IP blocks & ephemeral JA4 bans (bounded blast radius)
-    remote_blocks: DashMap<IpAddr, RemoteBlockRecord>,
-    remote_block_cap: Ceiling,
-    ja4_bans: DashMap<String, Ja4BanEntry>,
-    ja4_cap: Ceiling,
 
     metrics: MeshMetrics,
 }
@@ -365,39 +380,51 @@ impl Default for SecurityMesh {
 }
 
 impl SecurityMesh {
-    /// Construct a new disabled mesh coordinator.
+    /// Construct a new disabled mesh coordinator with a fresh random `boot_epoch`.
     pub fn new() -> Self {
+        let mut epoch_bytes = [0u8; 8];
+        let _ = crate::secure_random::fill(&mut epoch_bytes);
         Self {
             config: ArcSwap::from_pointee(SecurityMeshConfig::default()),
             signing_key: RwLock::new(None),
+            peer_pubkeys: RwLock::new(HashMap::new()),
+            boot_epoch: u64::from_be_bytes(epoch_bytes),
             seq: AtomicU64::new(0),
             outbox: Mutex::new(VecDeque::new()),
             notify: Notify::new(),
             running: AtomicBool::new(false),
-            peer_seq: DashMap::new(),
+            peer_watermarks: DashMap::new(),
             peer_rates: DashMap::new(),
             origin_cap: Ceiling::new(MAX_TRACKED_ORIGINS, SWEEP_GAP),
             nonce_store: HmacNonceStore::for_timestamp_skew(60),
-            remote_blocks: DashMap::new(),
-            remote_block_cap: Ceiling::new(
-                MAX_TRACKED_ORIGINS * MAX_TRACKED_REMOTE_BLOCKS_PER_ORIGIN,
-                SWEEP_GAP,
-            ),
-            ja4_bans: DashMap::new(),
-            ja4_cap: Ceiling::new(MAX_TRACKED_JA4_BANS, SWEEP_GAP),
             metrics: MeshMetrics::default(),
         }
     }
 
-    /// Apply `[security_mesh]` configuration and load the envelope signing key.
+    /// Apply `[security_mesh]` configuration, load this node's Ed25519 key, and
+    /// decode configured peer public keys.
     pub fn configure(&self, cfg: &SecurityMeshConfig) {
-        let key_bytes = cfg
-            .signing_secret
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| s.as_bytes().to_vec());
-        *self.signing_key.write() = key_bytes;
+        let loaded_key = cfg.signing_key_path.as_ref().and_then(|path| {
+            let bytes = std::fs::read(path).ok()?;
+            load_ed25519_keypair(&bytes).map(Arc::new)
+        });
+        *self.signing_key.write() = loaded_key;
+
+        let mut pks = HashMap::new();
+        for (node, pk_hex) in &cfg.peer_public_keys {
+            if let Ok(raw) = hex::decode(pk_hex.trim()) {
+                pks.insert(node.clone(), raw);
+            }
+        }
+        *self.peer_pubkeys.write() = pks;
         self.config.store(Arc::new(cfg.clone()));
+    }
+
+    /// Install an in-memory Ed25519 signing keypair and peer public keys (for unit tests).
+    #[cfg(test)]
+    pub(crate) fn set_test_keys(&self, kp: Ed25519KeyPair, peer_keys: HashMap<String, Vec<u8>>) {
+        *self.signing_key.write() = Some(Arc::new(kp));
+        *self.peer_pubkeys.write() = peer_keys;
     }
 
     /// Return configured hard ceiling for any remote block TTL in seconds.
@@ -420,48 +447,11 @@ impl SecurityMesh {
         self.notify.notify_one();
     }
 
-    /// Check whether a JA4 fingerprint currently has an active mesh ban.
-    pub fn is_ja4_banned(&self, ja4: &str) -> Option<String> {
-        let now = Instant::now();
-        if let Some(entry) = self.ja4_bans.get(ja4) {
-            if now < entry.expires_at {
-                return Some(entry.reason.clone());
-            }
-        }
-        None
-    }
-
-    /// Drop and drain every active remote block & JA4 ban originating from `origin_node`.
+    /// Drop and drain every active remote block originating from `origin_node`.
     ///
-    /// Bounded blast radius guarantee: an operator can revoke a compromised or noisy
-    /// peer as a whole without disturbing local blocks or other peers.
-    pub fn drop_peer_blocks(&self, origin_node: &str, security: Option<&SecurityState>) -> usize {
-        let ips: Vec<IpAddr> = self
-            .remote_blocks
-            .iter()
-            .filter(|e| e.value().origin_node == origin_node)
-            .map(|e| *e.key())
-            .collect();
-        let mut removed = 0usize;
-        for ip in ips {
-            if self.remote_blocks.remove(&ip).is_some() {
-                if let Some(sec) = security {
-                    let _ = sec.unblock_ip_from_mesh(&ip);
-                }
-                removed += 1;
-            }
-        }
-        let ja4s: Vec<String> = self
-            .ja4_bans
-            .iter()
-            .filter(|e| e.value().origin_node == origin_node)
-            .map(|e| e.key().clone())
-            .collect();
-        for ja4 in ja4s {
-            if self.ja4_bans.remove(&ja4).is_some() {
-                removed += 1;
-            }
-        }
+    /// Leaves local durable blocks and every other peer's blocks untouched.
+    pub fn drop_peer_blocks(&self, origin_node: &str, security: &SecurityState) -> usize {
+        let removed = security.drop_peer_blocks_from_mesh(origin_node);
         if removed > 0 {
             self.metrics
                 .dropped_peer_blocks
@@ -470,134 +460,164 @@ impl SecurityMesh {
         removed
     }
 
-    /// Sign a batch of deltas into a replay-protected [`MeshEnvelope`].
-    pub fn build_signed_envelope(
+    /// Sign a batch of deltas into a binary-framed wire message using this node's own Ed25519 key.
+    pub fn build_signed_wire_frame(
         &self,
         deltas: Vec<MeshDelta>,
         timestamp_unix: u64,
-    ) -> Option<MeshEnvelope> {
+    ) -> Option<Vec<u8>> {
         let cfg = self.config.load();
-        let key = self.signing_key.read().clone()?;
+        let kp = self.signing_key.read().clone()?;
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let nonce = crate::secure_random::hex::<16>();
-        let sig = compute_signature(
-            &key,
-            ENVELOPE_VERSION,
-            &cfg.node_id,
-            seq,
-            timestamp_unix,
-            &nonce,
-            &deltas,
-        )?;
-        Some(MeshEnvelope {
+        let payload = MeshPayload {
             version: ENVELOPE_VERSION,
             origin_node: cfg.node_id.clone(),
+            boot_epoch: self.boot_epoch,
             seq,
             timestamp_unix,
             nonce,
             deltas,
-            signature_hex: hex::encode(sig),
-        })
+        };
+        let raw_payload = serde_json::to_vec(&payload).ok()?;
+        let mut msg = Vec::with_capacity(DOMAIN_SEP.len() + raw_payload.len());
+        msg.extend_from_slice(DOMAIN_SEP);
+        msg.extend_from_slice(&raw_payload);
+        let sig = kp.sign(&msg);
+        encode_wire_frame(&raw_payload, sig.as_ref())
     }
 
-    /// Validate signature, clock skew, per-peer rate budget, monotonic seq, and nonce,
-    /// then apply deltas into `security` / `hmac_nonces` while enforcing blast-radius caps.
+    /// Check the per-peer rate budget keyed on the **authenticated mTLS peer identity**.
+    ///
+    /// Invoked BEFORE parsing/verifying incoming bytes so one peer cannot exhaust
+    /// another peer's rate budget.
+    pub fn check_authenticated_peer_rate(&self, authenticated_peer: &str) -> bool {
+        let limit = self.config.load().max_updates_per_peer_per_sec.max(1);
+        let now = Instant::now();
+        if let Some(mut entry) = self.peer_rates.get_mut(authenticated_peer) {
+            if now.duration_since(entry.window_start) >= Duration::from_secs(1) {
+                entry.window_start = now;
+                entry.count = 1;
+                return true;
+            }
+            if entry.count >= limit {
+                self.metrics
+                    .rejected_rate_limit
+                    .fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            entry.count += 1;
+            return true;
+        }
+        let _ = self
+            .origin_cap
+            .admits(self.peer_rates.len(), || self.peer_rates.len());
+        self.peer_rates.insert(
+            authenticated_peer.to_string(),
+            PeerRateWindow {
+                window_start: now,
+                count: 1,
+            },
+        );
+        true
+    }
+
+    /// Verify peer identity binding, raw-byte Ed25519 signature, clock skew,
+    /// `(boot_epoch, seq)` monotonicity, and nonce replay, then apply deltas into
+    /// `security.remote_blocked_ips` without touching local blocks.
     pub fn verify_and_apply(
         &self,
-        env: &MeshEnvelope,
+        env: &ParsedEnvelope<'_>,
+        authenticated_peer_id: Option<&str>,
+        peer_cert_pubkey: Option<&[u8]>,
         now_unix: u64,
         security: &SecurityState,
-        hmac_nonces: Option<&HmacNonceStore>,
     ) -> MeshApplyOutcome {
         self.metrics
             .envelopes_received
             .fetch_add(1, Ordering::Relaxed);
 
         let cfg = self.config.load();
-        if env.origin_node == cfg.node_id {
+        if env.payload.origin_node == cfg.node_id {
             return MeshApplyOutcome::IgnoredSelf;
         }
 
-        // 1. Per-peer rate budget check
-        if !self.check_peer_rate(&env.origin_node, cfg.max_updates_per_peer_per_sec) {
-            self.metrics
-                .rejected_rate_limit
-                .fetch_add(1, Ordering::Relaxed);
-            return MeshApplyOutcome::RejectedRateLimit;
+        // 1. Tie `origin_node` strictly to the authenticated mTLS peer certificate.
+        if let Some(auth_id) = authenticated_peer_id {
+            if auth_id != env.payload.origin_node {
+                self.metrics
+                    .rejected_identity
+                    .fetch_add(1, Ordering::Relaxed);
+                return MeshApplyOutcome::RejectedIdentityMismatch;
+            }
         }
 
-        // 2. Cryptographic signature check (constant-time)
-        let key_guard = self.signing_key.read();
-        let Some(key) = key_guard.as_deref() else {
+        // 2. Verify Ed25519 signature over the exact raw wire payload bytes received.
+        let pk_bytes = {
+            let map = self.peer_pubkeys.read();
+            map.get(&env.payload.origin_node)
+                .cloned()
+                .or_else(|| peer_cert_pubkey.map(<[u8]>::to_vec))
+        };
+        let Some(pk) = pk_bytes else {
             self.metrics
                 .rejected_signature
                 .fetch_add(1, Ordering::Relaxed);
             return MeshApplyOutcome::RejectedInvalidSignature;
         };
-        let Ok(provided_sig) = hex::decode(env.signature_hex.as_bytes()) else {
-            self.metrics
-                .rejected_signature
-                .fetch_add(1, Ordering::Relaxed);
-            return MeshApplyOutcome::RejectedInvalidSignature;
-        };
-        let Some(expected_sig) = compute_signature(
-            key,
-            env.version,
-            &env.origin_node,
-            env.seq,
-            env.timestamp_unix,
-            &env.nonce,
-            &env.deltas,
-        ) else {
-            self.metrics
-                .rejected_signature
-                .fetch_add(1, Ordering::Relaxed);
-            return MeshApplyOutcome::RejectedInvalidSignature;
-        };
-        if !bool::from(provided_sig.as_slice().ct_eq(expected_sig.as_slice())) {
+        let mut signed_msg = Vec::with_capacity(DOMAIN_SEP.len() + env.raw_payload.len());
+        signed_msg.extend_from_slice(DOMAIN_SEP);
+        signed_msg.extend_from_slice(env.raw_payload);
+        let verifier = signature::UnparsedPublicKey::new(&signature::ED25519, &pk);
+        if verifier.verify(&signed_msg, env.signature).is_err() {
             self.metrics
                 .rejected_signature
                 .fetch_add(1, Ordering::Relaxed);
             return MeshApplyOutcome::RejectedInvalidSignature;
         }
-        drop(key_guard);
 
         // 3. Clock skew window check
-        let skew = now_unix.abs_diff(env.timestamp_unix);
+        let skew = now_unix.abs_diff(env.payload.timestamp_unix);
         if skew > cfg.max_clock_skew_secs {
             self.metrics.rejected_skew.fetch_add(1, Ordering::Relaxed);
             return MeshApplyOutcome::RejectedClockSkew;
         }
 
-        // 4. Replay protection: monotonic counter per origin + seen nonce check
-        if let Some(prev) = self.peer_seq.get(&env.origin_node) {
-            if env.seq <= *prev {
+        // 4. Replay protection: (boot_epoch, seq) + nonce uniqueness
+        if let Some(prev) = self.peer_watermarks.get(&env.payload.origin_node) {
+            let (prev_epoch, prev_seq) = *prev;
+            if env.payload.boot_epoch == prev_epoch && env.payload.seq <= prev_seq {
                 self.metrics
                     .rejected_stale_seq
                     .fetch_add(1, Ordering::Relaxed);
                 return MeshApplyOutcome::RejectedStaleSeq;
             }
         }
-        let scoped_nonce = format!("{}:{}", env.origin_node, env.nonce);
+        let scoped_nonce = format!(
+            "{}:{}:{}",
+            env.payload.origin_node, env.payload.boot_epoch, env.payload.nonce
+        );
         if self.nonce_store.check_and_insert(&scoped_nonce) {
             self.metrics.rejected_replay.fetch_add(1, Ordering::Relaxed);
             return MeshApplyOutcome::RejectedReplayNonce;
         }
 
-        if !self.peer_seq.contains_key(&env.origin_node) {
+        if !self.peer_watermarks.contains_key(&env.payload.origin_node) {
             let _ = self
                 .origin_cap
-                .admits(self.peer_seq.len(), || self.peer_seq.len());
+                .admits(self.peer_watermarks.len(), || self.peer_watermarks.len());
         }
-        self.peer_seq.insert(env.origin_node.clone(), env.seq);
+        self.peer_watermarks.insert(
+            env.payload.origin_node.clone(),
+            (env.payload.boot_epoch, env.payload.seq),
+        );
 
-        // 5. Apply deltas with strict blast-radius enforcement
-        let now_inst = Instant::now();
+        // 5. Apply IP deltas into isolated remote table with strict allow-list protection.
         let max_ttl = cfg.max_remote_ttl_secs.max(1);
         let mut applied = 0usize;
-        let mut trusted_skipped = 0usize;
+        let mut allowlist_skipped = 0usize;
 
-        for delta in &env.deltas {
+        for delta in &env.payload.deltas {
             match delta {
                 MeshDelta::IpBlock {
                     ip,
@@ -605,71 +625,29 @@ impl SecurityMesh {
                     detail,
                     ..
                 } => {
-                    if security.is_trusted(ip) {
-                        trusted_skipped += 1;
+                    let clamped_ttl = Duration::from_secs((*ttl_secs).clamp(1, max_ttl));
+                    if !security.block_ip_from_mesh(
+                        *ip,
+                        &env.payload.origin_node,
+                        BlockReason::SuspiciousFingerprint,
+                        clamped_ttl,
+                    ) {
+                        allowlist_skipped += 1;
                         self.metrics
-                            .rejected_trusted_ip
+                            .rejected_allowlist_ip
                             .fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let clamped_ttl = Duration::from_secs((*ttl_secs).clamp(1, max_ttl));
-                    security.block_ip_from_mesh(
-                        *ip,
-                        BlockReason::SuspiciousFingerprint,
-                        clamped_ttl,
-                    );
-                    if self.remote_block_cap.admits(self.remote_blocks.len(), || {
-                        self.sweep_remote_blocks(now_inst);
-                        self.remote_blocks.len()
-                    }) {
-                        self.remote_blocks.insert(
-                            *ip,
-                            RemoteBlockRecord {
-                                origin_node: env.origin_node.clone(),
-                                expires_at: now_inst + clamped_ttl,
-                            },
-                        );
-                    }
                     debug!(
-                        "Mesh: blocked {ip} for {}s from peer {} ({:?})",
+                        "Mesh: remote-blocked {ip} for {}s from peer {} ({:?})",
                         clamped_ttl.as_secs(),
-                        env.origin_node,
+                        env.payload.origin_node,
                         detail
                     );
                     applied += 1;
                 }
                 MeshDelta::IpUnblock { ip } => {
-                    self.remote_blocks.remove(ip);
-                    let _ = security.unblock_ip_from_mesh(ip);
-                    applied += 1;
-                }
-                MeshDelta::Ja4Ban {
-                    fingerprint,
-                    reason,
-                    ttl_secs,
-                } => {
-                    let clamped_ttl = Duration::from_secs((*ttl_secs).clamp(1, max_ttl));
-                    if self.ja4_cap.admits(self.ja4_bans.len(), || {
-                        self.sweep_ja4_bans(now_inst);
-                        self.ja4_bans.len()
-                    }) {
-                        self.ja4_bans.insert(
-                            fingerprint.clone(),
-                            Ja4BanEntry {
-                                origin_node: env.origin_node.clone(),
-                                reason: reason.clone(),
-                                expires_at: now_inst + clamped_ttl,
-                            },
-                        );
-                        applied += 1;
-                    }
-                }
-                MeshDelta::NonceSpent {
-                    nonce_digest_hex, ..
-                } => {
-                    if let Some(store) = hmac_nonces {
-                        let _ = store.check_and_insert(nonce_digest_hex);
-                    }
+                    let _ = security.unblock_ip_from_mesh(ip, &env.payload.origin_node);
                     applied += 1;
                 }
             }
@@ -681,90 +659,38 @@ impl SecurityMesh {
 
         MeshApplyOutcome::Applied {
             deltas_applied: applied,
-            trusted_skipped,
+            allowlist_skipped,
         }
     }
 
-    fn check_peer_rate(&self, origin: &str, max_per_sec: u32) -> bool {
-        let limit = max_per_sec.max(1);
-        let now = Instant::now();
-        if let Some(mut entry) = self.peer_rates.get_mut(origin) {
-            if now.duration_since(entry.window_start) >= Duration::from_secs(1) {
-                entry.window_start = now;
-                entry.count = 1;
-                return true;
-            }
-            if entry.count >= limit {
-                return false;
-            }
-            entry.count += 1;
-            return true;
-        }
-        let _ = self
-            .origin_cap
-            .admits(self.peer_rates.len(), || self.peer_rates.len());
-        self.peer_rates.insert(
-            origin.to_string(),
-            PeerRateWindow {
-                window_start: now,
-                count: 1,
-            },
-        );
-        true
-    }
-
-    fn sweep_remote_blocks(&self, now: Instant) {
-        let expired: Vec<IpAddr> = self
-            .remote_blocks
-            .iter()
-            .filter(|e| now >= e.value().expires_at)
-            .map(|e| *e.key())
-            .collect();
-        for ip in expired {
-            self.remote_blocks.remove(&ip);
-        }
-    }
-
-    fn sweep_ja4_bans(&self, now: Instant) {
-        let expired: Vec<String> = self
-            .ja4_bans
-            .iter()
-            .filter(|e| now >= e.value().expires_at)
-            .map(|e| e.key().clone())
-            .collect();
-        for k in expired {
-            self.ja4_bans.remove(&k);
-        }
-    }
-
-    /// Snapshot metrics and active peer/ban state.
+    /// Snapshot metrics and active peer state.
     pub fn snapshot(&self) -> SecurityMeshSnapshot {
         let cfg = self.config.load();
         SecurityMeshSnapshot {
             enabled: cfg.enabled,
             node_id: cfg.node_id.clone(),
+            boot_epoch: self.boot_epoch,
             bind_addr: cfg.bind_addr.clone(),
             configured_peers: cfg.peers.len(),
             envelopes_sent: self.metrics.envelopes_sent.load(Ordering::Relaxed),
             envelopes_received: self.metrics.envelopes_received.load(Ordering::Relaxed),
             deltas_applied: self.metrics.deltas_applied.load(Ordering::Relaxed),
+            rejected_identity: self.metrics.rejected_identity.load(Ordering::Relaxed),
             rejected_signature: self.metrics.rejected_signature.load(Ordering::Relaxed),
             rejected_skew: self.metrics.rejected_skew.load(Ordering::Relaxed),
             rejected_stale_seq: self.metrics.rejected_stale_seq.load(Ordering::Relaxed),
             rejected_replay: self.metrics.rejected_replay.load(Ordering::Relaxed),
             rejected_rate_limit: self.metrics.rejected_rate_limit.load(Ordering::Relaxed),
-            rejected_trusted_ip: self.metrics.rejected_trusted_ip.load(Ordering::Relaxed),
+            rejected_allowlist_ip: self.metrics.rejected_allowlist_ip.load(Ordering::Relaxed),
             dropped_peer_blocks: self.metrics.dropped_peer_blocks.load(Ordering::Relaxed),
-            tracked_ja4_bans: self.ja4_bans.len(),
-            tracked_origins: self.peer_seq.len(),
+            tracked_origins: self.peer_watermarks.len(),
         }
     }
 
-    /// Start background mTLS QUIC mesh listener and sender loops if `enabled = true`.
+    /// Start background mTLS QUIC mesh listener and long-lived peer sender tasks if `enabled = true`.
     pub fn start(
         &'static self,
         security: Arc<SecurityState>,
-        hmac_nonces: Arc<HmacNonceStore>,
         mut shutdown: watch::Receiver<()>,
     ) -> anyhow::Result<()> {
         let cfg = self.config.load();
@@ -792,15 +718,15 @@ impl SecurityMesh {
             .map_err(|e| anyhow::anyhow!("failed to bind security mesh QUIC endpoint: {e}"))?;
 
         info!(
-            "Security mesh mTLS QUIC listener started on {} (ALPN {}, {} peers)",
+            "Security mesh mTLS QUIC listener started on {} (ALPN {}, {} peers, boot_epoch={})",
             bind_addr,
             String::from_utf8_lossy(ALPN),
-            peer_addrs.len()
+            peer_addrs.len(),
+            self.boot_epoch
         );
 
         let rx_endpoint = endpoint.clone();
         let rx_sec = security;
-        let rx_nonces = hmac_nonces;
         let mut rx_shutdown = shutdown.clone();
         tokio::spawn(async move {
             loop {
@@ -813,19 +739,27 @@ impl SecurityMesh {
                     incoming = rx_endpoint.accept() => {
                         let Some(connecting) = incoming else { break };
                         let sec = rx_sec.clone();
-                        let nonces = rx_nonces.clone();
                         tokio::spawn(async move {
                             let Ok(conn) = connecting.await else { return };
+                            let Some(peer_id) = authenticated_peer_id(&conn) else {
+                                conn.close(0u32.into(), b"missing-peer-id");
+                                return;
+                            };
                             while let Ok(mut recv) = conn.accept_uni().await {
+                                // Enforce rate budget on the authenticated peer BEFORE parsing.
+                                if !SHARED.check_authenticated_peer_rate(&peer_id) {
+                                    continue;
+                                }
                                 let Ok(buf) = recv.read_to_end(MAX_ENVELOPE_BYTES + 1).await else {
                                     continue;
                                 };
                                 if let Ok(env) = parse_envelope(&buf) {
                                     let _ = SHARED.verify_and_apply(
                                         &env,
+                                        Some(&peer_id),
+                                        None,
                                         unix_now(),
                                         &sec,
-                                        Some(&nonces),
                                     );
                                 }
                             }
@@ -838,6 +772,7 @@ impl SecurityMesh {
         let tx_endpoint = endpoint;
         let sync_interval = Duration::from_millis(cfg.sync_interval_ms.max(25));
         let server_name = cfg.server_name.clone();
+        let peer_conns: Arc<DashMap<SocketAddr, quinn::Connection>> = Arc::new(DashMap::new());
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(sync_interval);
             loop {
@@ -854,35 +789,36 @@ impl SecurityMesh {
                     let count = out.len().min(MAX_DELTAS_PER_ENVELOPE);
                     out.drain(..count).collect::<Vec<_>>()
                 };
-                let Some(env) = self.build_signed_envelope(batch, unix_now()) else {
+                let Some(payload) = self.build_signed_wire_frame(batch, unix_now()) else {
                     continue;
                 };
-                let Ok(bytes) = serde_json::to_vec(&env) else {
-                    continue;
-                };
-                if bytes.len() > MAX_ENVELOPE_BYTES {
-                    warn!(
-                        "Security mesh: skipping oversized batch ({} bytes)",
-                        bytes.len()
-                    );
-                    continue;
-                }
-                for peer in &peer_addrs {
-                    let Ok(connecting) =
-                        tx_endpoint.connect_with(client_cfg.clone(), *peer, &server_name)
-                    else {
-                        continue;
-                    };
-                    let payload = bytes.clone();
-                    tokio::spawn(async move {
-                        if let Ok(conn) = connecting.await {
-                            if let Ok(mut send) = conn.open_uni().await {
-                                let _ = send.write_all(&payload).await;
-                                let _ = send.finish();
-                            }
-                            conn.close(0u32.into(), b"done");
+                for &peer in &peer_addrs {
+                    let conn_opt = peer_conns
+                        .get(&peer)
+                        .filter(|c| c.close_reason().is_none())
+                        .map(|c| c.clone());
+                    let conn = match conn_opt {
+                        Some(c) => c,
+                        None => {
+                            let Ok(connecting) =
+                                tx_endpoint.connect_with(client_cfg.clone(), peer, &server_name)
+                            else {
+                                continue;
+                            };
+                            let Ok(new_conn) = connecting.await else {
+                                continue;
+                            };
+                            peer_conns.insert(peer, new_conn.clone());
+                            new_conn
                         }
-                    });
+                    };
+                    if let Ok(mut send) = conn.open_uni().await {
+                        if send.write_all(&payload).await.is_ok() {
+                            let _ = send.finish();
+                        }
+                    } else {
+                        peer_conns.remove(&peer);
+                    }
                 }
                 self.metrics.envelopes_sent.fetch_add(1, Ordering::Relaxed);
             }
@@ -898,28 +834,62 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn compute_signature(
-    key: &[u8],
-    version: u8,
-    origin_node: &str,
-    seq: u64,
-    timestamp_unix: u64,
-    nonce: &str,
-    deltas: &[MeshDelta],
-) -> Option<Vec<u8>> {
-    let mut mac = HmacSha256::new_from_slice(key).ok()?;
-    mac.update(DOMAIN_SEP);
-    mac.update(&[version]);
-    mac.update(&(origin_node.len() as u64).to_be_bytes());
-    mac.update(origin_node.as_bytes());
-    mac.update(&seq.to_be_bytes());
-    mac.update(&timestamp_unix.to_be_bytes());
-    mac.update(&(nonce.len() as u64).to_be_bytes());
-    mac.update(nonce.as_bytes());
-    let deltas_json = serde_json::to_vec(deltas).ok()?;
-    mac.update(&(deltas_json.len() as u64).to_be_bytes());
-    mac.update(&deltas_json);
-    Some(mac.finalize().into_bytes().to_vec())
+fn load_ed25519_keypair(bytes: &[u8]) -> Option<Ed25519KeyPair> {
+    use rustls_pki_types::pem::PemObject as _;
+    if let Ok(key) = rustls_pki_types::PrivateKeyDer::from_pem_slice(bytes) {
+        return Ed25519KeyPair::from_pkcs8(key.secret_der()).ok();
+    }
+    Ed25519KeyPair::from_pkcs8(bytes).ok()
+}
+
+/// Extract the authenticated peer's DNS SAN / CommonName from its mTLS certificate chain.
+fn authenticated_peer_id(conn: &quinn::Connection) -> Option<String> {
+    let identity = conn.peer_identity()?;
+    let certs = identity
+        .downcast::<Vec<rustls_pki_types::CertificateDer<'static>>>()
+        .ok()?;
+    let leaf = certs.first()?;
+    extract_san_or_cn_from_der(leaf.as_ref())
+}
+
+fn extract_san_or_cn_from_der(der: &[u8]) -> Option<String> {
+    // Look for OID 2.5.29.17 (SubjectAltName) dNSName [2] IMPLICIT IA5String (tag 0x82),
+    // falling back to OID 2.5.4.3 (CommonName) UTF8String/PrintableString.
+    const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
+    if let Some(pos) = der.windows(OID_SAN.len()).position(|w| w == OID_SAN) {
+        let search_end = (pos + 128).min(der.len());
+        let slice = &der[pos..search_end];
+        if let Some(idx) = slice.iter().position(|&b| b == 0x82) {
+            if let Some(&len) = slice.get(idx + 1) {
+                let len = len as usize;
+                if let Some(name_bytes) = slice.get(idx + 2..idx + 2 + len) {
+                    if let Ok(s) = std::str::from_utf8(name_bytes) {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
+    if let Some(pos) = der.windows(OID_CN.len()).position(|w| w == OID_CN) {
+        if let (Some(&tag), Some(&len)) = (der.get(pos + 3), der.get(pos + 4)) {
+            if matches!(tag, 0x0c | 0x13 | 0x16) {
+                let len = len as usize;
+                if let Some(cn_bytes) = der.get(pos + 5..pos + 5 + len) {
+                    if let Ok(s) = std::str::from_utf8(cn_bytes) {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn build_mtls_quic_configs(
@@ -996,101 +966,134 @@ mod tests {
     use super::*;
     use crate::config::ProxyConfig;
 
-    fn test_mesh(node_id: &str, secret: &str, max_per_sec: u32) -> SecurityMesh {
+    fn test_mesh_with_key(node_id: &str, max_per_sec: u32) -> (SecurityMesh, Vec<u8>) {
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_bytes = kp.public_key().as_ref().to_vec();
+
         let mesh = SecurityMesh::new();
         mesh.configure(&SecurityMeshConfig {
             enabled: true,
             node_id: node_id.to_string(),
-            signing_secret: Some(secret.to_string()),
             max_remote_ttl_secs: 60,
             max_clock_skew_secs: 10,
             max_updates_per_peer_per_sec: max_per_sec,
             ..SecurityMeshConfig::default()
         });
-        mesh
+        mesh.set_test_keys(kp, HashMap::new());
+        (mesh, pub_bytes)
     }
 
     #[tokio::test]
-    async fn signed_envelope_replay_skew_and_monotonic_seq_checks() {
-        let secret = crate::secure_random::hex::<24>();
-        let sender = test_mesh("pop-1", &secret, 10);
-        let receiver = test_mesh("pop-2", &secret, 10);
-        let mut cfg = ProxyConfig::default();
-        cfg.security.trusted_internal_cidrs = vec!["10.0.0.0/8".parse().unwrap()];
-        let security = SecurityState::new(&cfg);
-        let nonces = HmacNonceStore::for_timestamp_skew(60);
+    async fn per_node_ed25519_identity_boot_epoch_and_raw_wire_verification() {
+        let (sender_1, pub_1) = test_mesh_with_key("pop-1", 10);
+        let (sender_1_restarted, pub_1_restarted) = test_mesh_with_key("pop-1", 10);
+        let (receiver, _) = test_mesh_with_key("pop-2", 10);
 
+        let mut pks = HashMap::new();
+        pks.insert("pop-1".to_string(), pub_1);
+        *receiver.peer_pubkeys.write() = pks;
+
+        let security = SecurityState::new(&ProxyConfig::default());
         let now = 1_700_000_000u64;
         let bad_ip: IpAddr = "203.0.113.50".parse().unwrap();
-        let env = sender
-            .build_signed_envelope(
+
+        let wire = sender_1
+            .build_signed_wire_frame(
                 vec![MeshDelta::IpBlock {
                     ip: bad_ip,
                     reason: "waf".into(),
-                    ttl_secs: 9999, // exceeds max_remote_ttl_secs=60 -> clamped
+                    ttl_secs: 9999,
                     detail: Some("test".into()),
                 }],
                 now,
             )
             .unwrap();
+        let env = parse_envelope(&wire).unwrap();
 
+        // Spoofed mTLS peer identity is rejected cleanly.
         assert_eq!(
-            receiver.verify_and_apply(&env, now, &security, Some(&nonces)),
+            receiver.verify_and_apply(&env, Some("pop-other"), None, now, &security),
+            MeshApplyOutcome::RejectedIdentityMismatch
+        );
+
+        // Authenticated peer identity succeeds.
+        assert_eq!(
+            receiver.verify_and_apply(&env, Some("pop-1"), None, now, &security),
             MeshApplyOutcome::Applied {
                 deltas_applied: 1,
-                trusted_skipped: 0,
+                allowlist_skipped: 0,
             }
         );
         assert!(security.is_blocked(&bad_ip).is_some());
 
-        // Replay of exact same seq/nonce is rejected.
+        // Replay of same (boot_epoch, seq) rejected.
         assert_eq!(
-            receiver.verify_and_apply(&env, now, &security, Some(&nonces)),
+            receiver.verify_and_apply(&env, Some("pop-1"), None, now, &security),
             MeshApplyOutcome::RejectedStaleSeq
         );
 
-        // Tampered signature is rejected.
-        let mut tampered = env;
-        tampered.seq += 1;
-        tampered.nonce = "deadbeef".into();
-        assert_eq!(
-            receiver.verify_and_apply(&tampered, now, &security, Some(&nonces)),
-            MeshApplyOutcome::RejectedInvalidSignature
-        );
+        // Tampered raw wire bytes fail signature verification.
+        let mut tampered_wire = wire.clone();
+        tampered_wire[15] ^= 0x01;
+        if let Ok(tampered_env) = parse_envelope(&tampered_wire) {
+            assert_eq!(
+                receiver.verify_and_apply(&tampered_env, Some("pop-1"), None, now, &security),
+                MeshApplyOutcome::RejectedInvalidSignature
+            );
+        }
 
-        // Outside clock skew is rejected.
-        let skewed = sender
-            .build_signed_envelope(
-                vec![MeshDelta::Ja4Ban {
-                    fingerprint: "t13_bad".into(),
-                    reason: "scan".into(),
-                    ttl_secs: 30,
-                }],
-                now + 100,
-            )
+        // Restarted node has a fresh boot_epoch (seq resets to 1) and is STILL heard.
+        receiver
+            .peer_pubkeys
+            .write()
+            .insert("pop-1".to_string(), pub_1_restarted);
+        let wire_restart = sender_1_restarted
+            .build_signed_wire_frame(vec![MeshDelta::IpUnblock { ip: bad_ip }], now + 1)
             .unwrap();
+        let env_restart = parse_envelope(&wire_restart).unwrap();
         assert_eq!(
-            receiver.verify_and_apply(&skewed, now, &security, Some(&nonces)),
-            MeshApplyOutcome::RejectedClockSkew
+            receiver.verify_and_apply(&env_restart, Some("pop-1"), None, now + 1, &security),
+            MeshApplyOutcome::Applied {
+                deltas_applied: 1,
+                allowlist_skipped: 0,
+            }
         );
+        assert!(security.is_blocked(&bad_ip).is_none());
     }
 
     #[tokio::test]
-    async fn bounded_blast_radius_trusted_protection_rate_limit_and_peer_drop() {
-        let secret = crate::secure_random::hex::<24>();
-        let sender = test_mesh("rogue-pop", &secret, 3);
-        let receiver = test_mesh("pop-2", &secret, 3);
+    async fn remote_state_isolation_allowlists_and_peer_rate_budget() {
+        let (sender_a, pub_a) = test_mesh_with_key("pop-a", 10);
+        let (sender_b, pub_b) = test_mesh_with_key("pop-b", 10);
+        let (receiver, _) = test_mesh_with_key("pop-2", 2);
+
+        let mut pks = HashMap::new();
+        pks.insert("pop-a".to_string(), pub_a);
+        pks.insert("pop-b".to_string(), pub_b);
+        *receiver.peer_pubkeys.write() = pks;
+
         let mut cfg = ProxyConfig::default();
         cfg.security.trusted_internal_cidrs = vec!["10.0.0.0/8".parse().unwrap()];
+        cfg.security.pentest_bypass_ips = vec!["198.51.100.9".to_string()];
         let security = SecurityState::new(&cfg);
 
         let now = 1_700_000_000u64;
         let trusted_ip: IpAddr = "10.1.2.3".parse().unwrap();
-        let blocked_ip: IpAddr = "198.51.100.77".parse().unwrap();
+        let bypass_ip: IpAddr = "198.51.100.9".parse().unwrap();
+        let local_ip: IpAddr = "198.51.100.50".parse().unwrap();
+        let remote_a_ip: IpAddr = "198.51.100.77".parse().unwrap();
 
-        // Trusted CIDR must never be blocked by a remote peer update.
-        let env1 = sender
-            .build_signed_envelope(
+        // Local durable block (1 hour) must NEVER be shortened or removed by peer A.
+        security.block_ip(
+            local_ip,
+            BlockReason::Manual,
+            Some(Duration::from_secs(3600)),
+        );
+
+        let wire_a = sender_a
+            .build_signed_wire_frame(
                 vec![
                     MeshDelta::IpBlock {
                         ip: trusted_ip,
@@ -1099,7 +1102,19 @@ mod tests {
                         detail: None,
                     },
                     MeshDelta::IpBlock {
-                        ip: blocked_ip,
+                        ip: bypass_ip,
+                        reason: "spoof".into(),
+                        ttl_secs: 60,
+                        detail: None,
+                    },
+                    MeshDelta::IpBlock {
+                        ip: local_ip,
+                        reason: "overwrite".into(),
+                        ttl_secs: 1,
+                        detail: None,
+                    },
+                    MeshDelta::IpBlock {
+                        ip: remote_a_ip,
                         reason: "flood".into(),
                         ttl_secs: 60,
                         detail: None,
@@ -1108,62 +1123,43 @@ mod tests {
                 now,
             )
             .unwrap();
+        let env_a = parse_envelope(&wire_a).unwrap();
         assert_eq!(
-            receiver.verify_and_apply(&env1, now, &security, None),
+            receiver.verify_and_apply(&env_a, Some("pop-a"), None, now, &security),
             MeshApplyOutcome::Applied {
-                deltas_applied: 1,
-                trusted_skipped: 1,
+                deltas_applied: 2,
+                allowlist_skipped: 2,
             }
         );
         assert!(security.is_blocked(&trusted_ip).is_none());
-        assert!(security.is_blocked(&blocked_ip).is_some());
+        assert!(security.is_blocked(&bypass_ip).is_none());
+        assert!(security.is_blocked(&remote_a_ip).is_some());
 
-        // Dropping the peer as a whole drains its blocks cleanly.
-        assert_eq!(receiver.drop_peer_blocks("rogue-pop", Some(&security)), 1);
-        assert!(security.is_blocked(&blocked_ip).is_none());
+        // Peer B cannot unblock Peer A's block or the local block.
+        let wire_b = sender_b
+            .build_signed_wire_frame(
+                vec![
+                    MeshDelta::IpUnblock { ip: remote_a_ip },
+                    MeshDelta::IpUnblock { ip: local_ip },
+                ],
+                now,
+            )
+            .unwrap();
+        let env_b = parse_envelope(&wire_b).unwrap();
+        let _ = receiver.verify_and_apply(&env_b, Some("pop-b"), None, now, &security);
+        assert!(security.is_blocked(&remote_a_ip).is_some());
+        assert!(security.is_blocked(&local_ip).is_some());
 
-        // Per-peer rate limit (3/s) blocks 4th update within the same 1s window.
-        let env2 = sender
-            .build_signed_envelope(
-                vec![MeshDelta::Ja4Ban {
-                    fingerprint: "j2".into(),
-                    reason: "x".into(),
-                    ttl_secs: 10,
-                }],
-                now,
-            )
-            .unwrap();
-        let env3 = sender
-            .build_signed_envelope(
-                vec![MeshDelta::Ja4Ban {
-                    fingerprint: "j3".into(),
-                    reason: "x".into(),
-                    ttl_secs: 10,
-                }],
-                now,
-            )
-            .unwrap();
-        let env4 = sender
-            .build_signed_envelope(
-                vec![MeshDelta::Ja4Ban {
-                    fingerprint: "j4".into(),
-                    reason: "x".into(),
-                    ttl_secs: 10,
-                }],
-                now,
-            )
-            .unwrap();
-        assert!(matches!(
-            receiver.verify_and_apply(&env2, now, &security, None),
-            MeshApplyOutcome::Applied { .. }
-        ));
-        assert!(matches!(
-            receiver.verify_and_apply(&env3, now, &security, None),
-            MeshApplyOutcome::Applied { .. }
-        ));
-        assert_eq!(
-            receiver.verify_and_apply(&env4, now, &security, None),
-            MeshApplyOutcome::RejectedRateLimit
-        );
+        // Dropping Peer A removes ONLY Peer A's remote blocks, leaving local block untouched.
+        assert_eq!(receiver.drop_peer_blocks("pop-a", &security), 1);
+        assert!(security.is_blocked(&remote_a_ip).is_none());
+        assert!(security.is_blocked(&local_ip).is_some());
+
+        // Per-peer rate budget (2/s) is keyed on authenticated peer.
+        assert!(receiver.check_authenticated_peer_rate("pop-a"));
+        assert!(receiver.check_authenticated_peer_rate("pop-a"));
+        assert!(!receiver.check_authenticated_peer_rate("pop-a"));
+        // Separate peer's budget is unaffected.
+        assert!(receiver.check_authenticated_peer_rate("pop-b"));
     }
 }

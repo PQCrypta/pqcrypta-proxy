@@ -2441,10 +2441,8 @@ async fn security_mesh_drop_peer_handler(
     State(state): State<Arc<AdminState>>,
     axum::extract::Path(node_id): axum::extract::Path<String>,
 ) -> AdminJson {
-    let dropped = match security_state(&state) {
-        Ok(sec) => crate::security_mesh::shared().drop_peer_blocks(&node_id, Some(&sec)),
-        Err(_) => crate::security_mesh::shared().drop_peer_blocks(&node_id, None),
-    };
+    let sec = security_state(&state)?;
+    let dropped = crate::security_mesh::shared().drop_peer_blocks(&node_id, &sec);
     Ok(Json(serde_json::json!({
         "origin_node": node_id,
         "dropped": dropped

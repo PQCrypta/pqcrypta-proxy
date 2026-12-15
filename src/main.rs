@@ -1408,11 +1408,8 @@ async fn run() -> anyhow::Result<()> {
     redirect_shutdown_senders.push(passthrough_shutdown_tx);
 
     let (mesh_shutdown_tx, mesh_shutdown_rx) = tokio::sync::watch::channel(());
-    pqcrypta_proxy::security_mesh::shared().start(
-        Arc::new(security_state.clone()),
-        Arc::new(pqcrypta_proxy::tls_acceptor::HmacNonceStore::for_timestamp_skew(60)),
-        mesh_shutdown_rx,
-    )?;
+    pqcrypta_proxy::security_mesh::shared()
+        .start(Arc::new(security_state.clone()), mesh_shutdown_rx)?;
     redirect_shutdown_senders.push(mesh_shutdown_tx);
 
     // Start HTTPS reverse proxy listeners (TCP) on all ports

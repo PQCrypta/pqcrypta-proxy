@@ -466,9 +466,10 @@
     "max_remote_ttl_secs": 300,
     "max_updates_per_peer_per_sec": 100,
     "node_id": "edge-1",
+    "peer_public_keys": {},
     "peers": [],
     "server_name": "mesh.pqcrypta.internal",
-    "signing_secret": null,
+    "signing_key_path": null,
     "sync_interval_ms": 250
   },
   "server": {
