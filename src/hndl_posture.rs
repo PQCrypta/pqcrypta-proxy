@@ -43,7 +43,7 @@ const MAX_TRACKED_HOSTS: usize = 2_048;
 const MAX_TRACKED_ROUTES: usize = 4_096;
 const MAX_TRACKED_JA4: usize = 8_192;
 const SWEEP_GAP: Duration = Duration::from_secs(30);
-const STALE_BUCKET_TTL: Duration = Duration::from_secs(6 * 3600);
+const STALE_BUCKET_TTL: Duration = Duration::from_hours(6);
 
 static ACTIVE_POLICY: LazyLock<ArcSwap<PqcShadowPolicy>> =
     LazyLock::new(|| ArcSwap::from_pointee(PqcShadowPolicy::default()));
