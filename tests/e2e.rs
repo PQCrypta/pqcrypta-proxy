@@ -4295,14 +4295,31 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
     let (reload_status, _) = proxy.admin_post("/reload").await;
     assert_eq!(reload_status, StatusCode::OK);
 
+    // `POST /reload` broadcasts `ConfigReloadEvent::ConfigReloaded`, which the
+    // background reload loop applies to `pqc_policy::configure` asynchronously.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = send_tls_get_via_proxy_protocol(
+            proxy.https,
+            classical_tls.clone(),
+            "/r/classical-exposed/",
+        )
+        .await;
+        sent_requests += 1;
+        if status == StatusCode::MISDIRECTED_REQUEST {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected downgrade_action=block to enforce 421 after /reload, got {status}\n{}",
+            proxy.log()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     assert_eq!(
         send_tls_get_via_proxy_protocol(proxy.https, pqc_tls, "/r/pq-ok/").await,
         StatusCode::OK
-    );
-    sent_requests += 1;
-    assert_eq!(
-        send_tls_get_via_proxy_protocol(proxy.https, classical_tls, "/r/classical-exposed/").await,
-        StatusCode::MISDIRECTED_REQUEST
     );
     sent_requests += 1;
 
