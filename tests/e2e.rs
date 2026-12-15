@@ -4275,7 +4275,7 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
         .filter_map(|r| r["key"].as_str())
         .collect();
     assert!(!route_keys.contains(&"/r/classical-exposed/"));
-    assert!(route_keys.first().is_some());
+    assert!(route_keys.iter().any(|k| !k.is_empty()));
 
     let (m_status, metrics_body) = proxy.admin_get("/metrics").await;
     assert_eq!(m_status, StatusCode::OK);

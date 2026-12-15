@@ -652,7 +652,6 @@ async fn run() -> anyhow::Result<()> {
     }
     // What a classical key exchange means on every listener (pqc_policy.rs).
     pqcrypta_proxy::pqc_policy::configure(&config.pqc);
-    pqcrypta_proxy::security_mesh::configure(&config.security_mesh);
     pqcrypta_proxy::pqc_policy::set_audit_logger(audit_logger.clone());
 
     // One advanced rate limiter for the process: every TCP listener, every QUIC
@@ -1072,7 +1071,6 @@ async fn run() -> anyhow::Result<()> {
                     );
                     pqcrypta_proxy::host_names::watch("masque", new_config.masque.client_names());
                     pqcrypta_proxy::pqc_policy::configure(&new_config.pqc);
-                    pqcrypta_proxy::security_mesh::configure(&new_config.security_mesh);
                     pqcrypta_proxy::http_listener::passthrough::configure(&new_config);
                     pqcrypta_proxy::backend_limits::configure(&new_config);
                     pqcrypta_proxy::cache::shared(&new_config.cache)
@@ -1407,11 +1405,6 @@ async fn run() -> anyhow::Result<()> {
         passthrough_shutdown_rx,
     );
     redirect_shutdown_senders.push(passthrough_shutdown_tx);
-
-    let (mesh_shutdown_tx, mesh_shutdown_rx) = tokio::sync::watch::channel(());
-    pqcrypta_proxy::security_mesh::shared()
-        .start(Arc::new(security_state.clone()), mesh_shutdown_rx)?;
-    redirect_shutdown_senders.push(mesh_shutdown_tx);
 
     // Start HTTPS reverse proxy listeners (TCP) on all ports
     // Priority: PQC+fingerprinting > fingerprinting-only > PQC-only > standard rustls
