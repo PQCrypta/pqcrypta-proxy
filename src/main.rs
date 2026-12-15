@@ -615,6 +615,7 @@ async fn run() -> anyhow::Result<()> {
     // queued while this process started arrives at once (crate::inherited)
     let security_state = pqcrypta_proxy::security::SecurityState::new(&config)
         .with_audit_logger(audit_logger.clone())
+        .with_metrics(metrics_registry.clone())
         .with_startup_grace(pqcrypta_proxy::security::STARTUP_GRACE);
 
     // The connection limits every listener applies (see conn_limits.rs).

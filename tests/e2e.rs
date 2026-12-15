@@ -4177,16 +4177,22 @@ mod media_over_quic {
     }
 }
 
-/// End-to-end shadow PQC enforcement test: run live PQC and classical
-/// traffic through the real listener under `downgrade_action = "log"`, inspect
-/// `/pqc/posture` and `/metrics`, then reload with `downgrade_action = "block"`
-/// and verify the exact routes/clients flagged by the shadow simulator are
-/// refused with 421 Misdirected Request while PQC traffic continues to succeed.
+/// End-to-end shadow PQC enforcement test:
+/// - Runs PQC (level-3 `X25519MLKEM768`) and classical (`X25519`) traffic through
+///   the real listener under `downgrade_action = "log"` with `[pqc.shadow] min_security_level = 5`
+///   (so the level-3 PQC request is flagged ONLY by `candidate_policy`, not `shadow`).
+/// - Verifies `/pqc/posture` (`shadow` + `candidate_policy` + configured route key) and `/metrics`.
+/// - Reloads with `downgrade_action = "block"`, verifies classical is refused 421 and STILL
+///   recorded (`shadow.actual_refused`), while the candidate-flagged level-3 PQC request still succeeds 200.
+/// - Verifies `POST /pqc/shadow/reset` resets the `/pqc/posture` window while `/metrics` stays monotonic.
 #[tokio::test(flavor = "multi_thread")]
 async fn shadow_posture_predicts_exact_hard_block_enforcement() {
     let (backend, _) = backend().await;
     let proxy = Proxy::start_with(backend, |config, _| {
-        format!("{config}\n[pqc]\nenabled = true\ndowngrade_action = \"log\"\n")
+        format!(
+            "{config}\n[pqc]\nenabled = true\ndowngrade_action = \"log\"\n\
+             [pqc.shadow]\nmin_security_level = 5\n"
+        )
     })
     .await;
 
@@ -4235,27 +4241,33 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
         }
     };
 
-    // Under `downgrade_action = "log"`, both PQ and classical succeed.
+    // Under `downgrade_action = "log"`, both PQ (level 3) and classical succeed.
     assert_eq!(send_get(pqc_tls.clone(), "/r/pq-ok/").await, StatusCode::OK);
     assert_eq!(
         send_get(classical_tls.clone(), "/r/classical-exposed/").await,
         StatusCode::OK
     );
 
-    // Shadow report on `/pqc/posture` and `/metrics` shares one set of numbers.
+    // Shadow report matches exact `downgrade_action` predicate; candidate policy flags both.
     let (status, posture_body) = proxy.admin_get("/pqc/posture").await;
     assert_eq!(status, StatusCode::OK);
     let posture: serde_json::Value = serde_json::from_slice(&posture_body).unwrap();
     assert_eq!(posture["shadow"]["would_allow"], 1);
     assert_eq!(posture["shadow"]["would_block"], 1);
-    assert_eq!(posture["shadow"]["reasons"]["missing_pq_kem"], 1);
-    let flagged_route = posture["top_exposed_routes"]
+    assert_eq!(
+        posture["candidate_policy"]["enforced_by_downgrade_action"],
+        false
+    );
+    assert_eq!(posture["candidate_policy"]["would_block"], 2);
+    // Routes are keyed by configured route/backend name, never by raw URL path.
+    let route_keys: Vec<&str> = posture["top_exposed_routes"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["shadow_would_block"] == 1)
-        .expect("shadow report should name the exposed classical route");
-    assert_eq!(flagged_route["key"], "/r/classical-exposed/");
+        .filter_map(|r| r["key"].as_str())
+        .collect();
+    assert!(!route_keys.contains(&"/r/classical-exposed/"));
+    assert!(!route_keys.is_empty());
 
     let (m_status, metrics_body) = proxy.admin_get("/metrics").await;
     assert_eq!(m_status, StatusCode::OK);
@@ -4263,8 +4275,9 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
     assert!(metrics_text.contains("pqcrypta_tls_shadow_would_block_total 1"));
     assert!(metrics_text.contains("pqcrypta_tls_shadow_would_allow_total 1"));
 
-    // Flip `downgrade_action` to "block" and reload; the exact route flagged by
-    // the shadow report is now refused with 421, while PQC still succeeds.
+    // Flip `downgrade_action` to "block" and reload:
+    // - Classical request is refused 421 AND still recorded (`actual_refused >= 1`)
+    // - Level-3 PQC request (flagged ONLY by candidate_policy) is STILL served 200.
     let raw_cfg = std::fs::read_to_string(proxy.config_path()).unwrap();
     let updated_cfg = raw_cfg.replace("downgrade_action = \"log\"", "downgrade_action = \"block\"");
     std::fs::write(proxy.config_path(), updated_cfg).unwrap();
@@ -4277,10 +4290,24 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
         StatusCode::MISDIRECTED_REQUEST
     );
 
-    // Reset endpoint zeroes the shared posture and shadow simulator state.
+    let (_, after_block_body) = proxy.admin_get("/pqc/posture").await;
+    let after_block: serde_json::Value = serde_json::from_slice(&after_block_body).unwrap();
+    assert!(
+        after_block["shadow"]["actual_refused"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "refused requests must still be recorded at the gate"
+    );
+
+    // Reset restarts the /pqc/posture report window while Prometheus counters stay monotonic.
     let (reset_status, _) = proxy.admin_post("/pqc/shadow/reset").await;
     assert_eq!(reset_status, StatusCode::OK);
     let (_, after_reset) = proxy.admin_get("/pqc/posture").await;
     let reset_json: serde_json::Value = serde_json::from_slice(&after_reset).unwrap();
     assert_eq!(reset_json["total_requests"], 0);
+
+    let (_, prom_after_reset) = proxy.admin_get("/metrics").await;
+    let prom_text = String::from_utf8_lossy(&prom_after_reset);
+    assert!(prom_text.contains("pqcrypta_tls_hndl_requests_total 4"));
 }

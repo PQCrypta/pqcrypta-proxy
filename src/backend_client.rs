@@ -283,6 +283,17 @@ pub fn idle_by_backend() -> Vec<(String, u64)> {
         .collect()
 }
 
+/// Measured transport and TLS facts observed on an established upstream connection.
+#[derive(Debug, Clone)]
+pub struct UpstreamConnectionFacts {
+    pub is_tls: bool,
+    pub is_unix: bool,
+    pub peer_addr: Option<std::net::SocketAddr>,
+    pub tls_version: Option<String>,
+    pub kex_group: Option<String>,
+    pub post_quantum: Option<bool>,
+}
+
 /// One backend: where it is, how to reach it, and its connections.
 struct Origin<B> {
     /// The backend's name, which its idle connections are counted under
@@ -310,6 +321,8 @@ struct Origin<B> {
     /// What its TLS was made from, for a backend reached over TLS (or QUIC):
     /// [`TlsSource`]
     tls_source: Option<TlsSource>,
+    /// Most recently observed upstream transport/TLS facts on this origin.
+    last_facts: arc_swap::ArcSwapOption<UpstreamConnectionFacts>,
 }
 
 /// The settings and files a backend's TLS (its connector, or its QUIC client
@@ -458,6 +471,13 @@ pub struct Lease<B> {
     /// The request's place under its backend's limit (`backend_limits`),
     /// given back with the connection
     _place: crate::backend_limits::Place,
+}
+
+impl<B> Lease<B> {
+    /// Measured transport and TLS facts from the established upstream connection.
+    pub fn connection_facts(&self) -> Option<UpstreamConnectionFacts> {
+        self.origin.last_facts.load().as_deref().cloned()
+    }
 }
 
 impl<B> std::fmt::Debug for Lease<B> {
@@ -1042,6 +1062,7 @@ where
             max_idle: self.max_idle,
             pooling: !backend.disable_pooling,
             tls_source,
+            last_facts: arc_swap::ArcSwapOption::empty(),
         });
         self.origins
             .write()
@@ -1056,6 +1077,16 @@ where
                 tokio::time::timeout(self.connect_timeout, tokio::net::UnixStream::connect(path))
                     .await
                     .map_err(|_| anyhow::anyhow!("connect to {} timed out", path.display()))??;
+            origin
+                .last_facts
+                .store(Some(Arc::new(UpstreamConnectionFacts {
+                    is_tls: false,
+                    is_unix: true,
+                    peer_addr: None,
+                    tls_version: None,
+                    kex_group: None,
+                    post_quantum: None,
+                })));
             let (tx, conn) = http1::handshake(TokioIo::new(socket)).await?;
             tokio::spawn(async move {
                 if let Err(e) = conn.await {
@@ -1082,6 +1113,18 @@ where
                 )
                 .await
                 .map_err(|_| anyhow::anyhow!("TLS to {} timed out", origin.address))??;
+                let (io, conn) = tls.get_ref();
+                let facts = crate::tls_acceptor::HandshakeFacts::from_connection(conn);
+                origin
+                    .last_facts
+                    .store(Some(Arc::new(UpstreamConnectionFacts {
+                        is_tls: true,
+                        is_unix: false,
+                        peer_addr: io.peer_addr().ok(),
+                        tls_version: facts.tls_version.clone(),
+                        post_quantum: facts.kex_group.as_ref().map(|_| facts.is_post_quantum()),
+                        kex_group: facts.kex_group,
+                    })));
                 let (tx, conn) = http1::handshake(TokioIo::new(tls)).await?;
                 tokio::spawn(async move {
                     if let Err(e) = conn.await {
@@ -1091,6 +1134,16 @@ where
                 Ok(tx)
             }
             None => {
+                origin
+                    .last_facts
+                    .store(Some(Arc::new(UpstreamConnectionFacts {
+                        is_tls: false,
+                        is_unix: false,
+                        peer_addr: tcp.peer_addr().ok(),
+                        tls_version: None,
+                        kex_group: None,
+                        post_quantum: None,
+                    })));
                 let (tx, conn) = http1::handshake(TokioIo::new(tcp)).await?;
                 tokio::spawn(async move {
                     if let Err(e) = conn.await {
@@ -1185,6 +1238,18 @@ where
                         origin.address
                     ));
                 }
+                let (io, conn) = tls.get_ref();
+                let facts = crate::tls_acceptor::HandshakeFacts::from_connection(conn);
+                origin
+                    .last_facts
+                    .store(Some(Arc::new(UpstreamConnectionFacts {
+                        is_tls: true,
+                        is_unix: false,
+                        peer_addr: io.peer_addr().ok(),
+                        tls_version: facts.tls_version.clone(),
+                        post_quantum: facts.kex_group.as_ref().map(|_| facts.is_post_quantum()),
+                        kex_group: facts.kex_group,
+                    })));
                 let (tx, conn) = http2::handshake(exec, TokioIo::new(tls)).await?;
                 tokio::spawn(async move {
                     if let Err(e) = conn.await {
@@ -1195,6 +1260,16 @@ where
             }
             // Cleartext: HTTP/2 with prior knowledge (RFC 9113 section 3.3)
             None => {
+                origin
+                    .last_facts
+                    .store(Some(Arc::new(UpstreamConnectionFacts {
+                        is_tls: false,
+                        is_unix: false,
+                        peer_addr: tcp.peer_addr().ok(),
+                        tls_version: None,
+                        kex_group: None,
+                        post_quantum: None,
+                    })));
                 let (tx, conn) = http2::handshake(exec, TokioIo::new(tcp)).await?;
                 tokio::spawn(async move {
                     if let Err(e) = conn.await {

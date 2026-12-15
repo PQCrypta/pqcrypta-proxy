@@ -509,6 +509,24 @@ impl QuicListener {
         // A connection whose key exchange was classical, where the server
         // refuses those (pqc.downgrade_action = "block"; see pqc_policy.rs).
         if crate::pqc_policy::refuses(conn_headers.pqc_enabled == "true") {
+            let kex_group = handshake.kex_group.as_deref();
+            let post_quantum = kex_group.map(|_| handshake.is_post_quantum());
+            let ech = (!handshake.ech.is_empty()).then_some(handshake.ech);
+            metrics
+                .tls
+                .hndl_posture()
+                .record(&crate::hndl_posture::RequestPostureInput {
+                    client_tls: true,
+                    kex_group,
+                    post_quantum,
+                    ech,
+                    ja4: fingerprint.ja4_hash.as_deref(),
+                    configured_host: None,
+                    configured_route: None,
+                    origin_configured_tls_mode: None,
+                    origin_connected_leg: None,
+                    enforced_refused: true,
+                });
             metrics
                 .requests
                 .request_end_full(421, start_time.elapsed(), 0, 0, Some(&path));
@@ -2249,18 +2267,11 @@ impl QuicListener {
             let kex_group = handshake.kex_group.as_deref();
             let post_quantum = kex_group.map(|_| handshake.is_post_quantum());
             let ech = (!handshake.ech.is_empty()).then_some(handshake.ech);
-            let effective_tls_mode = if backend.wants_tls() {
-                crate::config::TlsMode::Reencrypt
-            } else {
-                backend.tls_mode.clone()
-            };
-            let origin_connected_leg = backend_ok.then(|| {
-                crate::hndl_posture::OriginLegSecurity::classify(
-                    backend.wants_tls(),
-                    &effective_tls_mode,
-                    &backend.address,
-                )
-            });
+            let origin_connected_leg = proxied
+                .as_ref()
+                .ok()
+                .and_then(|(_, _, _, lease)| lease.connection_facts())
+                .map(|facts| crate::hndl_posture::OriginLegSecurity::from_upstream_facts(&facts));
             metrics
                 .tls
                 .hndl_posture()
@@ -2270,10 +2281,11 @@ impl QuicListener {
                     post_quantum,
                     ech,
                     ja4: fingerprint.ja4_hash.as_deref(),
-                    host: host.as_deref(),
-                    route: Some(path.as_ref()),
+                    configured_host: route.host.as_deref(),
+                    configured_route: Some(route.name.as_deref().unwrap_or(route.backend.as_str())),
                     origin_configured_tls_mode: Some(backend.tls_mode.clone()),
                     origin_connected_leg,
+                    enforced_refused: false,
                 });
         }
         if let Some(server) = &pool_server {

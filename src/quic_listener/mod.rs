@@ -1461,11 +1461,29 @@ impl QuicListener {
                 })
             };
             if let Some(service) = doq {
+                let refuses_pqc = crate::pqc_policy::refuses(pqc);
+                if refuses_pqc {
+                    metrics
+                        .tls
+                        .hndl_posture()
+                        .record(&crate::hndl_posture::RequestPostureInput {
+                            client_tls: true,
+                            kex_group: group.as_deref(),
+                            post_quantum: group.as_ref().map(|_| pqc),
+                            ech: None,
+                            ja4: None,
+                            configured_host: None,
+                            configured_route: Some("doq"),
+                            origin_configured_tls_mode: None,
+                            origin_connected_leg: None,
+                            enforced_refused: true,
+                        });
+                }
                 crate::doq::serve(
                     connection,
                     established,
                     early_data,
-                    crate::pqc_policy::refuses(pqc),
+                    refuses_pqc,
                     remote_addr.ip(),
                     service,
                     advanced_rate_limiter,
@@ -1516,6 +1534,21 @@ impl QuicListener {
                 };
                 crate::pqc_policy::handshake_completed(remote_addr.ip(), group.as_deref(), pqc);
                 if crate::pqc_policy::refuses(pqc) {
+                    metrics
+                        .tls
+                        .hndl_posture()
+                        .record(&crate::hndl_posture::RequestPostureInput {
+                            client_tls: true,
+                            kex_group: group.as_deref(),
+                            post_quantum: group.as_ref().map(|_| pqc),
+                            ech: None,
+                            ja4: None,
+                            configured_host: None,
+                            configured_route: Some("moq"),
+                            origin_configured_tls_mode: None,
+                            origin_connected_leg: None,
+                            enforced_refused: true,
+                        });
                     let code = crate::moq::error::SessionCode::Unauthorized.code(version);
                     connection.close(
                         VarInt::from_u64(code).unwrap_or(VarInt::from_u32(0x2)),

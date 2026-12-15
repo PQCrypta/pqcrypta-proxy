@@ -544,6 +544,7 @@ where
 
     fn call(&mut self, mut req: Request<B>) -> Self::Future {
         self.conn.apply_headers(req.headers_mut(), self.is_http1);
+        req.extensions_mut().insert(Arc::clone(&self.conn));
         self.inner.call(req)
     }
 }
@@ -4331,29 +4332,28 @@ async fn proxy_handler(
         };
 
         {
-            let client_tls = headers.contains_key("x-tls-version")
-                || headers.contains_key("x-tls-group")
-                || headers.contains_key("x-pqc-enabled");
-            let kex_group = headers.get("x-tls-group").and_then(|v| v.to_str().ok());
-            let post_quantum = headers
-                .get("x-pqc-enabled")
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v == "true");
-            let ech = headers.get("x-tls-ech").and_then(|v| v.to_str().ok());
-            let ja4 = headers.get("x-ja4-hash").and_then(|v| v.to_str().ok());
-            let effective_tls_mode = if backend_cfg.wants_tls() {
-                TlsMode::Reencrypt
-            } else {
-                backend_cfg.tls_mode.clone()
+            let conn_info = req
+                .extensions()
+                .get::<Arc<crate::tls_acceptor::FingerprintedConnection>>();
+            let (client_tls, kex_group, post_quantum, ech, ja4) = match conn_info {
+                Some(ci) => (
+                    true,
+                    ci.handshake.kex_group.as_deref(),
+                    ci.handshake
+                        .kex_group
+                        .as_ref()
+                        .map(|_| ci.handshake.is_post_quantum()),
+                    (!ci.handshake.ech.is_empty()).then_some(ci.handshake.ech),
+                    ci.ja4_hash.as_deref(),
+                ),
+                None => (false, None, None, None, None),
             };
-            let origin_connected_leg = match &result {
-                Ok(Ok(_)) => Some(crate::hndl_posture::OriginLegSecurity::classify(
-                    backend_cfg.wants_tls(),
-                    &effective_tls_mode,
-                    &backend_cfg.address,
-                )),
-                _ => None,
-            };
+            let origin_connected_leg = result
+                .as_ref()
+                .ok()
+                .and_then(|r| r.as_ref().ok())
+                .and_then(|(_, lease)| lease.connection_facts())
+                .map(|facts| crate::hndl_posture::OriginLegSecurity::from_upstream_facts(&facts));
             state
                 .metrics
                 .tls
@@ -4364,10 +4364,11 @@ async fn proxy_handler(
                     post_quantum,
                     ech,
                     ja4,
-                    host: Some(host.as_str()),
-                    route: Some(path.as_str()),
+                    configured_host: route.host.as_deref(),
+                    configured_route: Some(route.name.as_deref().unwrap_or(route.backend.as_str())),
                     origin_configured_tls_mode: Some(backend_cfg.tls_mode.clone()),
                     origin_connected_leg,
+                    enforced_refused: false,
                 });
         }
 
