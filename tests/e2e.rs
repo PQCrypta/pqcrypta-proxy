@@ -4209,7 +4209,10 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
         let addr = proxy.https;
         let path = path.to_string();
         async move {
-            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            use tokio::io::AsyncWriteExt as _;
+            let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let header = format!("PROXY TCP4 127.0.0.1 127.0.0.1 40000 {}\r\n", addr.port());
+            tcp.write_all(header.as_bytes()).await.unwrap();
             let stream = tokio_rustls::TlsConnector::from(tls)
                 .connect(
                     rustls::pki_types::ServerName::try_from("localhost").unwrap(),
