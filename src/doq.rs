@@ -170,6 +170,7 @@ fn decide(query: &[u8], in_early_data: bool, classical_refused: bool) -> Reply {
 /// `established` resolves when the handshake completes; `classical_refused`,
 /// whether the key-exchange policy refuses this connection's
 /// (`pqc_policy::refuses`).
+#[expect(clippy::too_many_arguments)]
 pub async fn serve(
     connection: quinn::Connection,
     established: impl std::future::Future<Output = bool> + Send + 'static,
