@@ -241,7 +241,15 @@ pub(super) async fn serve(arrival: Arrival, services: Services) {
     let route = config
         .find_route(host.as_deref(), &path, true)
         .filter(|r| r.webtransport);
-    let refusal = if crate::pqc_policy::refuses(conn_headers.pqc_enabled == "true") {
+    let post_quantum = conn_headers.pqc_enabled == "true";
+    let pqc_refused = crate::pqc_policy::refuses(post_quantum);
+    if let Some(ref metrics) = security.metrics {
+        metrics
+            .tls
+            .hndl_posture()
+            .record_shadow_gate(post_quantum, pqc_refused);
+    }
+    let refusal = if pqc_refused {
         if let Some(ref metrics) = security.metrics {
             let pq = conn_headers.pqc_enabled == "true";
             let kex = arrival.handshake.kex_group.as_deref();

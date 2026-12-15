@@ -735,7 +735,34 @@ impl HndlPostureTracker {
         current_policy()
     }
 
-    /// Evaluate and record a single request from its measured facts.
+    /// Record the exact enforcement shadow verdict at the gate where
+    /// `pqc_policy::refuses(post_quantum)` is evaluated (in both `log` and
+    /// `block` modes), independent of whether the request later hits cache,
+    /// returns a local answer, or reaches a backend.
+    pub fn record_shadow_gate(&self, post_quantum: bool, refused: bool) {
+        let would_refuse = crate::pqc_policy::would_refuse(post_quantum);
+        if would_refuse {
+            self.window
+                .shadow_would_block
+                .fetch_add(1, Ordering::Relaxed);
+            self.prom.shadow_would_block.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.window
+                .shadow_would_allow
+                .fetch_add(1, Ordering::Relaxed);
+            self.prom.shadow_would_allow.fetch_add(1, Ordering::Relaxed);
+        }
+        if refused {
+            self.window
+                .shadow_actual_refused
+                .fetch_add(1, Ordering::Relaxed);
+            self.prom
+                .shadow_actual_refused
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Evaluate and record a single request's posture (grades, exposure, origin leg, cohorts).
     pub fn record(&self, input: &RequestPostureInput<'_>) -> RequestPostureVerdict {
         let policy = self.policy();
         let kex_group = input.kex_group.map(str::trim).filter(|s| !s.is_empty());
@@ -769,9 +796,10 @@ impl HndlPostureTracker {
             (true, Some(true), _) => HndlGrade::HybridEdgeProtected,
         };
 
-        // 1. Exact enforcement shadow verdict: `pqc.downgrade_action = "block"`
-        // refuses TLS connections whose measured key exchange is classical (`post_quantum == Some(false)`).
-        let shadow_would_refuse = input.client_tls && measured_pq == Some(false);
+        // 1. Exact enforcement shadow verdict: uses the single `pqc_policy::would_refuse`
+        // predicate (unmeasured TLS handshakes count as `post_quantum = false`).
+        let shadow_would_refuse =
+            input.client_tls && crate::pqc_policy::would_refuse(measured_pq.unwrap_or(false));
 
         // 2. Stricter candidate policy (informational; NOT enforced by `downgrade_action`).
         let candidate_reason = if !policy.enabled {
@@ -902,26 +930,6 @@ impl HndlPostureTracker {
                     .origin_not_connected
                     .fetch_add(1, Ordering::Relaxed);
             }
-        }
-
-        if shadow_would_refuse {
-            self.window
-                .shadow_would_block
-                .fetch_add(1, Ordering::Relaxed);
-            self.prom.shadow_would_block.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.window
-                .shadow_would_allow
-                .fetch_add(1, Ordering::Relaxed);
-            self.prom.shadow_would_allow.fetch_add(1, Ordering::Relaxed);
-        }
-        if input.enforced_refused {
-            self.window
-                .shadow_actual_refused
-                .fetch_add(1, Ordering::Relaxed);
-            self.prom
-                .shadow_actual_refused
-                .fetch_add(1, Ordering::Relaxed);
         }
 
         if policy.enabled {
@@ -1342,7 +1350,7 @@ mod tests {
         });
         assert_eq!(v_unknown.grade, HndlGrade::Unmeasured);
         assert!(v_unknown.exposure_score.is_none());
-        assert!(!v_unknown.shadow_would_refuse);
+        assert!(v_unknown.shadow_would_refuse);
         assert!(v_unknown.candidate_would_block);
 
         // ECH-accepted PQ request WITHOUT an opened origin leg MUST NOT claim QuantumSafeEndToEnd.
@@ -1378,6 +1386,7 @@ mod tests {
         }));
 
         // PQ client over classical re-encrypt origin leg: allowed by `downgrade_action`, flagged by candidate!
+        tracker.record_shadow_gate(true, false);
         let v_origin_cls = tracker.record(&RequestPostureInput {
             client_tls: true,
             kex_group: Some("X25519MLKEM768"),
@@ -1399,6 +1408,7 @@ mod tests {
         );
 
         // Classical client: refused by `downgrade_action`.
+        tracker.record_shadow_gate(false, true);
         let v_cls = tracker.record(&RequestPostureInput {
             client_tls: true,
             kex_group: Some("X25519"),

@@ -110,10 +110,19 @@ pub fn handshake_completed(client: IpAddr, group: Option<&str>, post_quantum: bo
     }
 }
 
+/// Whether a request on a connection would be refused if
+/// `pqc.downgrade_action = "block"` were active.
+///
+/// Unmeasured handshakes count as `post_quantum = false`, matching enforcement.
+#[inline]
+pub fn would_refuse(post_quantum: bool) -> bool {
+    !post_quantum
+}
+
 /// Whether a request on a connection is answered 421 for its key exchange:
 /// `post_quantum` is what the connection's handshake negotiated.
 pub fn refuses(post_quantum: bool) -> bool {
-    !post_quantum && action() == ClassicalAction::Block
+    would_refuse(post_quantum) && action() == ClassicalAction::Block
 }
 
 /// Why a refusal was made, in each protocol's place for a reason: the 421's

@@ -3368,10 +3368,17 @@ pub async fn security_middleware(
     // those (pqc.downgrade_action = "block"; see pqc_policy.rs). The listener
     // sets x-pqc-enabled from the handshake on every TLS connection, in place
     // of whatever the client sent.
-    let classical = headers
+    let post_quantum = headers
         .get("x-pqc-enabled")
-        .is_some_and(|post_quantum| post_quantum.as_bytes() == b"false");
-    if classical && crate::pqc_policy::refuses(false) {
+        .map(|v| v.as_bytes() == b"true");
+    let refused = post_quantum.is_some_and(|pq| {
+        let refused = crate::pqc_policy::refuses(pq);
+        if let Some(ref metrics) = security.metrics {
+            metrics.tls.hndl_posture().record_shadow_gate(pq, refused);
+        }
+        refused
+    });
+    if refused {
         if let Some(ref metrics) = security.metrics {
             let conn = request
                 .extensions()

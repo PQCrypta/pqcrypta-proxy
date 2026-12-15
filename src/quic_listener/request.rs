@@ -508,7 +508,13 @@ impl QuicListener {
 
         // A connection whose key exchange was classical, where the server
         // refuses those (pqc.downgrade_action = "block"; see pqc_policy.rs).
-        if crate::pqc_policy::refuses(conn_headers.pqc_enabled == "true") {
+        let post_quantum = conn_headers.pqc_enabled == "true";
+        let pqc_refused = crate::pqc_policy::refuses(post_quantum);
+        metrics
+            .tls
+            .hndl_posture()
+            .record_shadow_gate(post_quantum, pqc_refused);
+        if pqc_refused {
             let kex_group = handshake.kex_group.as_deref();
             let post_quantum = kex_group.map(|_| handshake.is_post_quantum());
             let ech = (!handshake.ech.is_empty()).then_some(handshake.ech);
