@@ -1896,8 +1896,7 @@ impl QuicListener {
             };
 
         // Pool-aware backend selection on cache miss, matching the TCP listener order.
-        let path_telemetry =
-            crate::transport_steering::PathTelemetry::from_quinn_stats(&quic_connection.stats());
+        let path_telemetry = crate::transport_steering::PathTelemetry::from_quinn_connection(&quic);
         let (steered_link, mut pool_steering_active) =
             (crate::transport_steering::LinkClass::Unknown, false);
         let mut pool_slot: Option<crate::load_balancer::ConnectionSlot> = None;

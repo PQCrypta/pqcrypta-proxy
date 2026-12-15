@@ -94,15 +94,17 @@ pub struct PathTelemetry {
 
 impl PathTelemetry {
     /// Extract real measured path statistics from a live QUIC connection.
-    pub fn from_quinn_stats(stats: &quinn::ConnectionStats) -> Self {
-        let rtt_ms = Some(u64::try_from(stats.path.rtt.as_millis()).unwrap_or(u64::MAX));
-        let cwnd_bytes = Some(stats.path.cwnd);
-        let packet_loss_bps = (stats.path.sent_packets > 0).then(|| {
-            let bps = stats
-                .path
+    pub fn from_quinn_connection(quic: &quinn::Connection) -> Self {
+        let Some(path) = quic.path_stats(quinn::PathId::ZERO) else {
+            return Self::default();
+        };
+        let rtt_ms = Some(u64::try_from(path.rtt.as_millis()).unwrap_or(u64::MAX));
+        let cwnd_bytes = Some(path.cwnd);
+        let packet_loss_bps = (path.sent_packets > 0).then(|| {
+            let bps = path
                 .lost_packets
                 .saturating_mul(10_000)
-                .checked_div(stats.path.sent_packets)
+                .checked_div(path.sent_packets)
                 .unwrap_or(0);
             u32::try_from(bps).unwrap_or(u32::MAX)
         });
