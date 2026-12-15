@@ -1832,7 +1832,7 @@ impl QuicListener {
                     let swr_backend_name = route.backend.clone();
                     let swr_timeout_ms = route.timeout_override_ms;
                     let swr_method = request.method().clone();
-                    let swr_path_q = path_with_query.clone();
+                    let swr_path_q = path_with_query.to_string();
                     let swr_key = plan.key.clone();
                     let swr_cred = plan.credentialed;
                     let swr_hdrs = request.headers().clone();

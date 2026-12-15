@@ -215,32 +215,6 @@ impl StaleGrant {
         }
         false
     }
-
-    /// Join or lead a single-flight coalescing group for safe GET/HEAD requests
-    /// on constrained connections when `coalescing_enabled` is true.
-    pub fn coalesce_flight(&self, key: &str, link: LinkClass) -> CoalesceFlight {
-        let cfg = self.config.load();
-        if !cfg.enabled || !cfg.coalescing_enabled || link != LinkClass::Constrained {
-            return CoalesceFlight::Bypass;
-        }
-        if let Some(rx) = self.coalesce_flights.get(key) {
-            self.coalesced_requests.fetch_add(1, Ordering::Relaxed);
-            return CoalesceFlight::Waiter(rx.clone());
-        }
-        if !self
-            .coalesce_cap
-            .admits(self.coalesce_flights.len(), || self.coalesce_flights.len())
-        {
-            return CoalesceFlight::Bypass;
-        }
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        self.coalesce_flights.insert(key.to_string(), rx);
-        CoalesceFlight::Leader(CoalesceLeader {
-            key: key.to_string(),
-            tx,
-            flights: Arc::clone(&self.coalesce_flights),
-        })
-    }
 }
 
 /// Snapshot of transport steering activity and guardrail skips.
@@ -578,7 +552,9 @@ mod tests {
 
     #[tokio::test]
     async fn constrained_connection_steers_and_coalesces_while_unconstrained_does_not() {
-        use crate::config::{BackendPoolConfig, PoolServerConfig};
+        use crate::config::{
+            AffinityMode, BackendPoolConfig, LoadBalancerConfig, PoolServerConfig, TlsMode,
+        };
         use crate::load_balancer::{BackendPool, SelectionContext};
 
         let steering = TransportSteering::new();
@@ -588,28 +564,42 @@ mod tests {
             ..TransportSteeringConfig::default()
         });
 
-        let pool = BackendPool::from_config(
-            "api-pool",
-            &BackendPoolConfig {
-                algorithm: "round_robin".into(),
-                servers: vec![
-                    PoolServerConfig {
-                        id: Some("slow".into()),
-                        address: "127.0.0.1:19001".into(),
-                        ..PoolServerConfig::default()
-                    },
-                    PoolServerConfig {
-                        id: Some("fast".into()),
-                        address: "127.0.0.1:19002".into(),
-                        ..PoolServerConfig::default()
-                    },
-                ],
-                ..BackendPoolConfig::default()
-            },
-            None,
-        );
+        let make_srv = |address: &str| PoolServerConfig {
+            address: address.to_string(),
+            weight: 100,
+            priority: 1,
+            max_connections: 100,
+            timeout_ms: 30_000,
+            tls_mode: TlsMode::Terminate,
+            tls_cert: None,
+            tls_skip_verify: false,
+            tls_sni: None,
+            cb_failure_threshold: None,
+            cb_half_open_delay_secs: None,
+            cb_success_threshold: None,
+            canary: false,
+            canary_weight_percent: 0,
+            disable_pooling: false,
+            retries: None,
+            retry_backoff_ms: None,
+            retry_on: None,
+        };
+        let pool_cfg = BackendPoolConfig {
+            name: "api-pool".to_string(),
+            algorithm: "round_robin".to_string(),
+            health_aware: false,
+            affinity: AffinityMode::None,
+            affinity_header: None,
+            queue_max_size: None,
+            queue_timeout_ms: None,
+            health_check_path: None,
+            health_check_interval_secs: 10,
+            servers: vec![make_srv("127.0.0.1:19001"), make_srv("127.0.0.1:19002")],
+            canary: None,
+        };
+        let pool = BackendPool::from_config(&pool_cfg, &LoadBalancerConfig::default());
         for s in pool.get_healthy_servers() {
-            if s.id == "slow" {
+            if s.id == "127.0.0.1:19001" {
                 s.avg_response_time_us
                     .store(80_000, std::sync::atomic::Ordering::Relaxed);
             } else {
@@ -618,7 +608,18 @@ mod tests {
             }
         }
 
-        let ctx = SelectionContext::default();
+        let ctx = SelectionContext {
+            client_ip: "127.0.0.1".parse().unwrap(),
+            session_cookie: None,
+            affinity_header: None,
+            path: "/".to_string(),
+            host: "localhost".to_string(),
+            canary_cookie: None,
+            canary_header: None,
+            query: None,
+            cohort_header: None,
+            hash_header: None,
+        };
         let constrained = PathTelemetry {
             rtt_ms: Some(250),
             packet_loss_bps: Some(0),
@@ -640,19 +641,19 @@ mod tests {
         assert_eq!(u_link, LinkClass::Unconstrained);
         assert!(!u_steerable);
 
-        // Constrained connection repeatedly steers to "fast" (lowest avg_response_time_us).
+        // Constrained connection repeatedly steers to "127.0.0.1:19002" (lowest avg_response_time_us).
         for _ in 0..4 {
             let chosen = pool.select_steered(&ctx).await.unwrap();
-            assert_eq!(chosen.server.id, "fast");
+            assert_eq!(chosen.server.id, "127.0.0.1:19002");
         }
 
-        // Unconstrained connection on the exact same pool uses round_robin (hits both "slow" and "fast").
+        // Unconstrained connection on the exact same pool uses round_robin (hits both slow and fast).
         let mut seen = std::collections::HashSet::new();
         for _ in 0..4 {
             let chosen = pool.select_queued(&ctx).await.unwrap();
             seen.insert(chosen.server.id.clone());
         }
-        assert!(seen.contains("slow") && seen.contains("fast"));
+        assert!(seen.contains("127.0.0.1:19001") && seen.contains("127.0.0.1:19002"));
 
         // Single-flight coalescing: first constrained request leads, second awaits leader's outcome.
         let CoalesceFlight::Leader(leader) = steering.coalesce_flight("/items?q=1", c_link) else {
