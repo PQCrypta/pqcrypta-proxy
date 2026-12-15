@@ -4020,7 +4020,7 @@ async fn proxy_handler(
                 .cache
                 .lookup_response(plan, &method, &path, &headers)
                 .await;
-            if let Some(mut resp) = stored {
+            if let Some(resp) = stored {
                 if resp
                     .extensions()
                     .get::<crate::cache::StaleWhileRevalidatePending>()
