@@ -1786,6 +1786,30 @@ impl SecurityState {
                 block_count,
             },
         );
+        crate::security_mesh::notify_ip_block(ip, reason, duration, detail);
+    }
+
+    /// Apply an ephemeral block received from an authenticated peer in the
+    /// security mesh without re-broadcasting it.
+    pub fn block_ip_from_mesh(&self, ip: IpAddr, reason: BlockReason, duration: Duration) {
+        if self.is_trusted(&ip) {
+            return;
+        }
+        let now = Instant::now();
+        self.blocked_ips.insert(
+            ip,
+            BlockedIpInfo {
+                blocked_at: now,
+                expires_at: Some(now + duration),
+                reason,
+                block_count: 1,
+            },
+        );
+    }
+
+    /// Remove an IP applied by a remote mesh peer without re-broadcasting.
+    pub fn unblock_ip_from_mesh(&self, ip: &IpAddr) -> usize {
+        usize::from(self.blocked_ips.remove(ip).is_some())
     }
 
     /// Remove an IP from the in-memory blocklist, including any CIDR entry that
@@ -1806,6 +1830,7 @@ impl SecurityState {
         removed += before - cidrs.len();
         if removed > 0 {
             info!("Unblocked IP {} ({} entry/entries removed)", ip, removed);
+            crate::security_mesh::notify_ip_unblock(ip);
         }
         removed
     }
