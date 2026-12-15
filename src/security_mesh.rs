@@ -749,10 +749,11 @@ impl SecurityMesh {
                         let sec = rx_sec.clone();
                         tokio::spawn(async move {
                             let Ok(conn) = connecting.await else { return };
-                            let Some(peer_id) = {
+                            let peer_id_opt = {
                                 let peers = SHARED.peer_pubkeys.read();
                                 authenticated_peer_id(&conn, &peers)
-                            } else {
+                            };
+                            let Some(peer_id) = peer_id_opt else {
                                 conn.close(0u32.into(), b"missing-peer-id");
                                 return;
                             };
