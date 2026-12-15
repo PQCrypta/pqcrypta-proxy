@@ -4195,9 +4195,7 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
 
     let pqc_tls = Arc::new(proxy.client_tls(b"http/1.1"));
     let mut classical_provider = build_pqc_provider();
-    classical_provider
-        .kx_groups
-        .retain(|g| g.name() == rustls::NamedGroup::X25519);
+    classical_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
     let mut classical_cfg =
         rustls::ClientConfig::builder_with_provider(Arc::new(classical_provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
