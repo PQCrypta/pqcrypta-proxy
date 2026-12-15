@@ -92,6 +92,28 @@ pub struct PathTelemetry {
     pub cwnd_bytes: Option<u64>,
 }
 
+impl PathTelemetry {
+    /// Extract real measured path statistics from a live QUIC connection.
+    pub fn from_quinn_stats(stats: &quinn::ConnectionStats) -> Self {
+        let rtt_ms = Some(u64::try_from(stats.path.rtt.as_millis()).unwrap_or(u64::MAX));
+        let cwnd_bytes = Some(stats.path.cwnd);
+        let packet_loss_bps = (stats.path.sent_packets > 0).then(|| {
+            let bps = stats
+                .path
+                .lost_packets
+                .saturating_mul(10_000)
+                .checked_div(stats.path.sent_packets)
+                .unwrap_or(0);
+            u32::try_from(bps).unwrap_or(u32::MAX)
+        });
+        Self {
+            rtt_ms,
+            packet_loss_bps,
+            cwnd_bytes,
+        }
+    }
+}
+
 /// Link classification derived strictly from measured [`PathTelemetry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -427,6 +449,35 @@ mod tests {
         assert_eq!(
             steering.evaluate_path(&good_link, "round_robin", false, false, false),
             (LinkClass::Unconstrained, false)
+        );
+
+        // Threshold boundary checks: crossing ANY single threshold triggers Constrained.
+        assert_eq!(
+            PathTelemetry {
+                rtt_ms: Some(150),
+                packet_loss_bps: Some(0),
+                cwnd_bytes: Some(65536),
+            }
+            .classify(&steering.config()),
+            LinkClass::Constrained
+        );
+        assert_eq!(
+            PathTelemetry {
+                rtt_ms: Some(10),
+                packet_loss_bps: Some(200),
+                cwnd_bytes: Some(65536),
+            }
+            .classify(&steering.config()),
+            LinkClass::Constrained
+        );
+        assert_eq!(
+            PathTelemetry {
+                rtt_ms: Some(10),
+                packet_loss_bps: Some(0),
+                cwnd_bytes: Some(16_384),
+            }
+            .classify(&steering.config()),
+            LinkClass::Constrained
         );
     }
 }

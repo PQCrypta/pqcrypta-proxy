@@ -1896,6 +1896,10 @@ impl QuicListener {
             };
 
         // Pool-aware backend selection on cache miss, matching the TCP listener order.
+        let path_telemetry =
+            crate::transport_steering::PathTelemetry::from_quinn_stats(&quic_connection.stats());
+        let (steered_link, mut pool_steering_active) =
+            (crate::transport_steering::LinkClass::Unknown, false);
         let mut pool_slot: Option<crate::load_balancer::ConnectionSlot> = None;
         let mut pool_choice: Option<(Arc<crate::load_balancer::BackendPool>, SelectionContext)> =
             None;
@@ -1905,6 +1909,24 @@ impl QuicListener {
             Option<Arc<crate::load_balancer::BackendServer>>,
         ) = {
             if let Some(pool) = load_balancer.get_pool(&route.backend) {
+                if let Some(pool_cfg) = config.backend_pools.get(&route.backend) {
+                    let has_canary = pool_cfg.canary.as_ref().is_some_and(|c| c.enabled)
+                        || pool_cfg.servers.iter().any(|s| s.canary);
+                    let has_affinity = pool_cfg.affinity != crate::config::AffinityMode::None;
+                    let has_custom_weights = pool_cfg
+                        .servers
+                        .iter()
+                        .any(|s| s.weight != 100 && s.weight != 1);
+                    let (link, eligible) = crate::transport_steering::shared().evaluate_path(
+                        &path_telemetry,
+                        &pool_cfg.algorithm,
+                        has_canary,
+                        has_affinity,
+                        has_custom_weights,
+                    );
+                    pool_steering_active =
+                        eligible && link == crate::transport_steering::LinkClass::Constrained;
+                }
                 let ctx = SelectionContext::for_request(
                     &pool,
                     &load_balancer.cookie_config,
@@ -2174,6 +2196,15 @@ impl QuicListener {
         let request_body_len = request_body.len() as u64;
 
         let backend_start = std::time::Instant::now();
+        if pool_steering_active
+            && matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
+        {
+            let _ = crate::transport_steering::shared().try_coalesce(
+                &path_with_query,
+                crate::transport_steering::LinkClass::Constrained,
+            );
+        }
+        let _ = steered_link;
         // Kept for another member of a pool, should the first be unreachable
         let headers_again = pool_choice.as_ref().map(|_| headers.clone());
         let mut proxied = backend_pool

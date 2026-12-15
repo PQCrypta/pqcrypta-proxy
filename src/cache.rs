@@ -650,10 +650,18 @@ impl ResponseCache {
         };
 
         if entry.is_expired() {
-            // The map's guard goes before `queues` is taken (see the type).
-            drop(entry);
-            self.remove_expired(key);
-            return CacheLookup::Miss;
+            let stale_age_secs = Instant::now()
+                .saturating_duration_since(entry.expires_at)
+                .as_secs();
+            let granted = entry.cache_control.as_deref().is_some_and(|cc| {
+                crate::transport_steering::shared().check_stale_grant(cc, stale_age_secs, false)
+            });
+            if !granted {
+                // The map's guard goes before `queues` is taken (see the type).
+                drop(entry);
+                self.remove_expired(key);
+                return CacheLookup::Miss;
+            }
         }
         if credentialed && !entry.explicit {
             return CacheLookup::Miss;
