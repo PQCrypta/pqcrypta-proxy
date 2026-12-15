@@ -4236,9 +4236,9 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
     };
 
     // Under `downgrade_action = "log"`, both PQ and classical succeed.
-    assert_eq!(send_get(pqc_tls.clone(), "/pq-ok").await, StatusCode::OK);
+    assert_eq!(send_get(pqc_tls.clone(), "/r/pq-ok/").await, StatusCode::OK);
     assert_eq!(
-        send_get(classical_tls.clone(), "/classical-exposed").await,
+        send_get(classical_tls.clone(), "/r/classical-exposed/").await,
         StatusCode::OK
     );
 
@@ -4255,7 +4255,7 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
         .iter()
         .find(|r| r["shadow_would_block"] == 1)
         .expect("shadow report should name the exposed classical route");
-    assert_eq!(flagged_route["key"], "/classical-exposed");
+    assert_eq!(flagged_route["key"], "/r/classical-exposed/");
 
     let (m_status, metrics_body) = proxy.admin_get("/metrics").await;
     assert_eq!(m_status, StatusCode::OK);
@@ -4271,9 +4271,9 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
     let (reload_status, _) = proxy.admin_post("/reload").await;
     assert_eq!(reload_status, StatusCode::OK);
 
-    assert_eq!(send_get(pqc_tls, "/pq-ok").await, StatusCode::OK);
+    assert_eq!(send_get(pqc_tls, "/r/pq-ok/").await, StatusCode::OK);
     assert_eq!(
-        send_get(classical_tls, "/classical-exposed").await,
+        send_get(classical_tls, "/r/classical-exposed/").await,
         StatusCode::MISDIRECTED_REQUEST
     );
 
