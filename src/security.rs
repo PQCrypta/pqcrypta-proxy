@@ -1681,7 +1681,7 @@ impl SecurityState {
                 self.decrement_remote_block_count(&origin, 1);
             }
             if empty {
-                self.remote_blocked_ips.remove(ip);
+                self.remote_blocked_ips.remove_if(ip, |_, m| m.is_empty());
             }
             if let Some(info) = best {
                 return Some(info);
