@@ -4185,6 +4185,36 @@ mod media_over_quic {
 /// - Reloads with `downgrade_action = "block"`, verifies classical is refused 421 and STILL
 ///   recorded (`shadow.actual_refused`), while the candidate-flagged level-3 PQC request still succeeds 200.
 /// - Verifies `POST /pqc/shadow/reset` resets the `/pqc/posture` window while `/metrics` stays monotonic.
+async fn send_tls_get_via_proxy_protocol(
+    addr: SocketAddr,
+    tls: Arc<rustls::ClientConfig>,
+    path: &str,
+) -> StatusCode {
+    use tokio::io::AsyncWriteExt as _;
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let header = format!("PROXY TCP4 127.0.0.1 127.0.0.1 40000 {}\r\n", addr.port());
+    tcp.write_all(header.as_bytes()).await.unwrap();
+    let stream = tokio_rustls::TlsConnector::from(tls)
+        .connect(
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+            tcp,
+        )
+        .await
+        .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .uri(format!("https://localhost{path}"))
+        .header("host", "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    sender.send_request(req).await.unwrap().status()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn shadow_posture_predicts_exact_hard_block_enforcement() {
     let (backend, _) = backend().await;
@@ -4211,40 +4241,18 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
     classical_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let classical_tls = Arc::new(classical_cfg);
 
-    let send_get = |tls: Arc<rustls::ClientConfig>, path: &str| {
-        let addr = proxy.https;
-        let path = path.to_string();
-        async move {
-            use tokio::io::AsyncWriteExt as _;
-            let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let header = format!("PROXY TCP4 127.0.0.1 127.0.0.1 40000 {}\r\n", addr.port());
-            tcp.write_all(header.as_bytes()).await.unwrap();
-            let stream = tokio_rustls::TlsConnector::from(tls)
-                .connect(
-                    rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-                    tcp,
-                )
-                .await
-                .unwrap();
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                .await
-                .unwrap();
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let req = Request::builder()
-                .uri(format!("https://localhost{path}"))
-                .header("host", "localhost")
-                .body(Full::new(Bytes::new()))
-                .unwrap();
-            sender.send_request(req).await.unwrap().status()
-        }
-    };
-
     // Under `downgrade_action = "log"`, both PQ (level 3) and classical succeed.
-    assert_eq!(send_get(pqc_tls.clone(), "/r/pq-ok/").await, StatusCode::OK);
     assert_eq!(
-        send_get(classical_tls.clone(), "/r/classical-exposed/").await,
+        send_tls_get_via_proxy_protocol(proxy.https, pqc_tls.clone(), "/r/pq-ok/").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_tls_get_via_proxy_protocol(
+            proxy.https,
+            classical_tls.clone(),
+            "/r/classical-exposed/"
+        )
+        .await,
         StatusCode::OK
     );
 
@@ -4267,7 +4275,7 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
         .filter_map(|r| r["key"].as_str())
         .collect();
     assert!(!route_keys.contains(&"/r/classical-exposed/"));
-    assert!(!route_keys.is_empty());
+    assert!(route_keys.first().is_some());
 
     let (m_status, metrics_body) = proxy.admin_get("/metrics").await;
     assert_eq!(m_status, StatusCode::OK);
@@ -4284,9 +4292,12 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
     let (reload_status, _) = proxy.admin_post("/reload").await;
     assert_eq!(reload_status, StatusCode::OK);
 
-    assert_eq!(send_get(pqc_tls, "/r/pq-ok/").await, StatusCode::OK);
     assert_eq!(
-        send_get(classical_tls, "/r/classical-exposed/").await,
+        send_tls_get_via_proxy_protocol(proxy.https, pqc_tls, "/r/pq-ok/").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_tls_get_via_proxy_protocol(proxy.https, classical_tls, "/r/classical-exposed/").await,
         StatusCode::MISDIRECTED_REQUEST
     );
 
