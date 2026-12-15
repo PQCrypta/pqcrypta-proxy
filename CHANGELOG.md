@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.5](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.4...v0.36.5) (2026-12-15)
+
+
+### Bug Fixes
+
+* **h3:** an answer the proxy gives itself takes the request body first, so a malformed request is refused ([#422](https://github.com/PQCrypta/pqcrypta-proxy/issues/422)) ([3b5cf64](https://github.com/PQCrypta/pqcrypta-proxy/commit/3b5cf64d4634b1a9f877eb01dc1420d8773e6131))
+
 ## [0.36.4](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.3...v0.36.4) (2026-12-14)
 
 
