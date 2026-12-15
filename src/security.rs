@@ -2714,6 +2714,7 @@ impl SecurityState {
 
     /// Attach the shared metrics registry so gate-level refusals (e.g. 421)
     /// record directly into HNDL posture telemetry.
+    #[must_use]
     pub fn with_metrics(mut self, metrics: Arc<crate::metrics::MetricsRegistry>) -> Self {
         self.metrics = Some(metrics);
         self

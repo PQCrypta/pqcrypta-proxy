@@ -27,7 +27,6 @@
 //! `POST /pqc/shadow/reset` restarts only the `/pqc/posture` report window.
 
 use std::fmt::Write as _;
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
