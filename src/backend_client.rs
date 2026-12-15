@@ -1510,7 +1510,7 @@ where
         let facts = UpstreamConnectionFacts {
             is_tls: true,
             is_unix: false,
-            peer_addr: Some(connection.remote_address()),
+            peer_addr: Some(target),
             tls_version: Some("TLSv1_3".to_string()),
             kex_group,
             post_quantum,
