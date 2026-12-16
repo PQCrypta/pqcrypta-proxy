@@ -10,9 +10,18 @@ name: Release PR checks
 # own conclusion is reported on the commit as a status of the job's name, with
 # a link to the job: the pull request reads it, and it merges as any other
 # does, when every required check has passed.
+#
+# A re-run of a job (one that a runner or a registry failed) is not reported by
+# itself: start this again with `runs`, the re-run's run IDs, and their jobs'
+# conclusions are reported as they are now, with nothing started over.
 
 on:
   workflow_dispatch:
+    inputs:
+      runs:
+        description: Run IDs whose jobs to report again after a re-run (empty starts the checks)
+        type: string
+        default: ''
 
 # Read only unless a job asks for more
 permissions:
@@ -38,7 +47,35 @@ jobs:
       SHA: ${{ github.sha }}
       WORKFLOWS: ci.yml codeql.yml cargo-deny.yml secret-scan.yml
     steps:
+      - name: Take the runs to report again
+        if: inputs.runs != ''
+        env:
+          AGAIN: ${{ inputs.runs }}
+        run: |
+          # This commit's own runs of the checks, and nothing else
+          : > "$RUNNER_TEMP/runs"
+          read -ra again <<< "$AGAIN"
+          for run in "${again[@]}"; do
+            [[ $run =~ ^[0-9]+$ ]] || { echo "::error::not a run ID: $run"; exit 1; }
+            IFS=$'\t' read -r sha path < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '[.head_sha, .path] | @tsv')
+            known=no
+            for workflow in $WORKFLOWS; do
+              [ "$path" = ".github/workflows/$workflow" ] && known=yes
+            done
+            [ "$sha" = "$SHA" ] && [ "$known" = yes ] || {
+              echo "::error::run $run is not one of this commit's checks"
+              exit 1
+            }
+            echo "$run" >> "$RUNNER_TEMP/runs"
+          done
+          {
+            echo "RUNS<<EOF"
+            cat "$RUNNER_TEMP/runs"
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+
       - name: Start the workflows on the release commit
+        if: inputs.runs == ''
         run: |
           echo "STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
           for workflow in $WORKFLOWS; do
@@ -46,6 +83,7 @@ jobs:
           done
 
       - name: Find their runs
+        if: inputs.runs == ''
         run: |
           # Each workflow's run of this commit started by the dispatch above
           for _ in $(seq 60); do
