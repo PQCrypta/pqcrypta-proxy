@@ -134,21 +134,23 @@ async fn websocket_echo(mut io: impl tokio::io::AsyncRead + tokio::io::AsyncWrit
     }
 }
 
-/// The backend's 101 for a WebSocket upgrade (RFC 6455 section 4.2.2)
-fn websocket_accepted(key: &hyper::header::HeaderValue) -> Response<Full<Bytes>> {
+/// The Sec-WebSocket-Accept that answers a client's key (RFC 6455 section 4.2.2)
+fn websocket_accept(key: &[u8]) -> String {
     use base64::Engine as _;
     use sha1::Digest as _;
     let mut sha = sha1::Sha1::new();
-    sha.update(key.as_bytes());
+    sha.update(key);
     sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64::engine::general_purpose::STANDARD.encode(sha.finalize())
+}
+
+/// The backend's 101 for a WebSocket upgrade (RFC 6455 section 4.2.2)
+fn websocket_accepted(key: &hyper::header::HeaderValue) -> Response<Full<Bytes>> {
     Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header("upgrade", "websocket")
         .header("connection", "upgrade")
-        .header(
-            "sec-websocket-accept",
-            base64::engine::general_purpose::STANDARD.encode(sha.finalize()),
-        )
+        .header("sec-websocket-accept", websocket_accept(key.as_bytes()))
         .body(Full::new(Bytes::new()))
         .unwrap()
 }
@@ -2115,6 +2117,12 @@ async fn every_tls_listener_the_configuration_chooses_serves() {
     futures::future::join_all(runs).await;
 }
 
+/// A client's Sec-WebSocket-Key: 16 random bytes in base64 (RFC 6455 section 4.1)
+fn websocket_key() -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(pqcrypta_proxy::secure_random::bytes::<16>())
+}
+
 /// A WebSocket through the proxy over HTTP/1.1 (an upgrade, RFC 6455): the
 /// 101, then a frame echoed by the backend
 async fn websocket_over_http1(proxy: &Proxy, path: &str) -> (StatusCode, Vec<u8>) {
@@ -2126,12 +2134,13 @@ async fn websocket_over_http1(proxy: &Proxy, path: &str) -> (StatusCode, Vec<u8>
     );
     let (mut send, conn) = hyper::client::conn::http1::handshake(stream).await.unwrap();
     tokio::spawn(conn.with_upgrades());
+    let key = websocket_key();
     let request = Request::builder()
         .uri(path)
         .header("host", "localhost")
         .header("upgrade", "websocket")
         .header("connection", "upgrade")
-        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-key", &key)
         .header("sec-websocket-version", "13")
         .body(Full::new(Bytes::new()))
         .unwrap();
@@ -2142,7 +2151,7 @@ async fn websocket_over_http1(proxy: &Proxy, path: &str) -> (StatusCode, Vec<u8>
     }
     assert_eq!(
         response.headers()["sec-websocket-accept"],
-        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        websocket_accept(key.as_bytes()),
         "the client's own key answered"
     );
     let mut io = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
