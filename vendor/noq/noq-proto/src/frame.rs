@@ -1536,6 +1536,25 @@ impl Encodable for PathCidsBlocked {
     }
 }
 
+impl FrameType {
+    /// Whether this is one of RFC 10069's frames, all of which start with a path ID.
+    const fn is_multipath(&self) -> bool {
+        matches!(
+            self,
+            Self::PathAck
+                | Self::PathAckEcn
+                | Self::PathAbandon
+                | Self::PathStatusBackup
+                | Self::PathStatusAvailable
+                | Self::PathNewConnectionId
+                | Self::PathRetireConnectionId
+                | Self::MaxPathId
+                | Self::PathsBlocked
+                | Self::PathCidsBlocked
+        )
+    }
+}
+
 pub(crate) struct Iter {
     bytes: Bytes,
     last_ty: MaybeFrame,
@@ -1575,6 +1594,11 @@ impl Iter {
             MaybeFrame::Unknown(_other) => return Err(IterErr::InvalidFrameId),
             MaybeFrame::Known(frame_type) => frame_type,
         };
+        if ty.is_multipath()
+            && VarInt::decode(&mut &self.bytes[..]).is_ok_and(|id| id.0 > u64::from(u32::MAX))
+        {
+            return Err(IterErr::PathIdOutOfRange);
+        }
         Ok(match ty {
             FrameType::Padding => {
                 // The type byte just read was the first of the run.
@@ -1788,6 +1812,7 @@ impl Iterator for Iter {
                 self.bytes.clear();
                 Some(Err(InvalidFrame {
                     ty: self.last_ty,
+                    code: e.code(),
                     reason: e.reason(),
                 }))
             }
@@ -1798,12 +1823,13 @@ impl Iterator for Iter {
 #[derive(Debug)]
 pub(crate) struct InvalidFrame {
     pub(crate) ty: MaybeFrame,
+    pub(crate) code: TransportErrorCode,
     pub(crate) reason: &'static str,
 }
 
 impl From<InvalidFrame> for TransportError {
     fn from(err: InvalidFrame) -> Self {
-        let mut te = Self::FRAME_ENCODING_ERROR(err.reason);
+        let mut te = Self::new(err.code, err.reason.into());
         te.frame = err.ty;
         te
     }
@@ -1856,6 +1882,7 @@ enum IterErr {
     UnexpectedEnd,
     InvalidFrameId,
     Malformed,
+    PathIdOutOfRange,
 }
 
 impl IterErr {
@@ -1865,6 +1892,19 @@ impl IterErr {
             UnexpectedEnd => "unexpected end",
             InvalidFrameId => "invalid frame ID",
             Malformed => "malformed",
+            PathIdOutOfRange => "path ID larger than 2^32-1",
+        }
+    }
+
+    /// The error the connection closes with.
+    ///
+    /// Every multipath frame starts with a path ID (MAX_PATH_ID and PATHS_BLOCKED with a maximum
+    /// path ID). One above 2^32-1 is above any limit this endpoint can have announced, which
+    /// RFC 10069 sections 4, 4.6 and 4.7 make a PROTOCOL_VIOLATION.
+    fn code(&self) -> TransportErrorCode {
+        match *self {
+            Self::PathIdOutOfRange => TransportErrorCode::PROTOCOL_VIOLATION,
+            _ => TransportErrorCode::FRAME_ENCODING_ERROR,
         }
     }
 }
