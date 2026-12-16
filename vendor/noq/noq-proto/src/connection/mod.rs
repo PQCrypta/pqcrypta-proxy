@@ -5,13 +5,14 @@ use alloc::{
     format,
     string::String,
     sync::Arc,
+    vec,
     vec::Vec,
 };
 use core::{
     cmp,
     convert::TryFrom,
     fmt, mem,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
 };
 use std::io;
@@ -53,7 +54,7 @@ use crate::{
         ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint,
         EndpointEvent, EndpointEventInner,
     },
-    token::{ResetToken, Token, TokenPayload},
+    token::{MAX_TOKEN_IPS, ResetToken, Token, TokenPayload},
     transport_parameters::TransportParameters,
 };
 
@@ -68,6 +69,7 @@ use cid_state::CidState;
 
 mod datagrams;
 use datagrams::DatagramState;
+pub(crate) use datagrams::max_datagram_frame_size;
 pub use datagrams::{Datagrams, SendDatagramError};
 
 mod mtud;
@@ -77,6 +79,7 @@ mod packet_builder;
 use packet_builder::{PacketBuilder, PadDatagram};
 
 mod packet_crypto;
+mod packet_map;
 use packet_crypto::CryptoState;
 pub(crate) use packet_crypto::EncryptionLevel;
 
@@ -95,7 +98,9 @@ pub use spaces::Retransmits;
 #[cfg(not(fuzzing))]
 use spaces::Retransmits;
 pub(crate) use spaces::SpaceKind;
-use spaces::{OpenStatus, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
+use spaces::{
+    OpenStatus, PacketNumberSpace, PacketSpace, SendableFrames, SentPacket, ThinRetransmits,
+};
 
 mod stats;
 pub use stats::{ConnectionStats, EcnFeedback, FrameStats, PathStats, UdpStats};
@@ -325,6 +330,16 @@ pub struct Connection {
     /// [`Connection::local_cid_state`] since some of this has to be kept around for some
     /// time after a path is abandoned.
     abandoned_paths: AbandonedPaths,
+    /// What the peer said of paths not in use yet (RFC 10069 section 4.3), taken up when the path
+    /// is created. No larger than the number of path IDs the peer may use.
+    early_path_status: BTreeMap<PathId, (VarInt, PathStatus)>,
+    /// The address the peer had in the handshake.
+    handshake_remote: SocketAddr,
+    /// Client addresses validated on this connection, the latest first, for NEW_TOKEN tokens.
+    validated_ips: Vec<IpAddr>,
+    /// Frames a test writes as they are.
+    #[cfg(test)]
+    pub(crate) raw_frames: VecDeque<Vec<u8>>,
 
     /// State for n0's (<https://n0.computer>) nat traversal protocol.
     n0_nat_traversal: n0_nat_traversal::State,
@@ -443,8 +458,9 @@ impl Connection {
                 config.send_window,
                 config.receive_window,
                 config.stream_receive_window,
+                config.send_fairness,
             ),
-            datagrams: DatagramState::default(),
+            datagrams: DatagramState::new(&config),
             config,
             remote_cids: FxHashMap::from_iter([(PathId::ZERO, CidQueue::new(remote_cid))]),
             rng,
@@ -461,6 +477,11 @@ impl Connection {
             remote_max_path_id: PathId::ZERO,
             max_path_id_with_cids: PathId::ZERO,
             abandoned_paths: Default::default(),
+            early_path_status: BTreeMap::new(),
+            handshake_remote: network_path.remote,
+            validated_ips: Vec::new(),
+            #[cfg(test)]
+            raw_frames: VecDeque::new(),
 
             n0_nat_traversal: Default::default(),
             qlog,
@@ -497,6 +518,12 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn timer_pending(&self, timer: Timer) -> Option<Instant> {
         self.timers.get(timer)
+    }
+
+    /// Whether the connection is in the draining state
+    #[cfg(test)]
+    pub(crate) fn is_draining(&self) -> bool {
+        matches!(self.state.as_type(), StateType::Draining)
     }
 
     /// Returns application-facing events
@@ -609,12 +636,21 @@ impl Connection {
             return Err(PathError::ServerSideNotAllowed);
         }
 
-        let max_abandoned = self.abandoned_paths.max();
-        let max_used = self.paths.keys().last().copied();
-        let path_id = max_abandoned
-            .max(max_used)
-            .unwrap_or(PathId::ZERO)
-            .saturating_add(1u8);
+        if self.active_migration_disabled(network_path.remote) {
+            return Err(PathError::ActiveMigrationDisabled);
+        }
+
+        // The smallest path ID neither used nor given up (RFC 10069 section 3.2.1)
+        let mut path_id = PathId::ZERO;
+        while self.paths.contains_key(&path_id) || self.abandoned_paths.contains(&path_id) {
+            path_id = match self.abandoned_paths.end_of_run(&path_id) {
+                Some(end) => end,
+                None => path_id.next(),
+            };
+            if path_id == PathId::MAX {
+                break;
+            }
+        }
 
         if path_id > max_path_id {
             self.spaces[SpaceId::Data].pending.paths_blocked = Some(self.remote_max_path_id);
@@ -669,11 +705,15 @@ impl Connection {
         if !self.is_multipath_negotiated() {
             return Err(ClosePathError::MultipathNotNegotiated);
         }
-        if self.abandoned_paths.contains(&path_id)
-            || Some(path_id) > self.max_path_id()
-            || !self.paths.contains_key(&path_id)
-        {
+        if self.abandoned_paths.contains(&path_id) {
             return Err(ClosePathError::ClosedPath);
+        }
+        if !self.paths.contains_key(&path_id) {
+            if !reason.is_remote() {
+                return Err(ClosePathError::ClosedPath);
+            }
+            self.abandon_unused_path(now, path_id, reason);
+            return Ok(());
         }
 
         let is_last_path = !self
@@ -704,6 +744,67 @@ impl Connection {
             );
         }
 
+        Ok(())
+    }
+
+    /// Gives up a path ID the peer abandoned before either side used it.
+    ///
+    /// RFC 10069 section 3.4: this is not an error, the PATH_ABANDON is answered with one, the
+    /// connection IDs the peer issued for the path are retired at once, those issued to it are
+    /// known for another 3 PTOs, and the path ID is never used.
+    fn abandon_unused_path(&mut self, now: Instant, path_id: PathId, reason: PathAbandonReason) {
+        trace!(%path_id, ?reason, "abandoning unused path");
+        self.abandoned_paths.insert(path_id);
+        self.early_path_status.remove(&path_id);
+        self.remote_cids.remove(&path_id);
+
+        let pending = &mut self.spaces[SpaceId::Data].pending;
+        pending.new_cids.retain(|cid| cid.path_id != path_id);
+        pending.path_cids_blocked.remove(&path_id);
+        // An ID above the peer's own limit must not be named to it: the answer then waits for
+        // the MAX_PATH_ID that allows it (`issue_first_path_cids`).
+        if path_id <= self.remote_max_path_id {
+            pending.path_abandon.insert(path_id, reason.error_code());
+        }
+        for space in self.spaces[SpaceId::Data].iter_paths_mut() {
+            for sent_packet in space.sent_packets.values_mut() {
+                if let Some(retransmits) = sent_packet.retransmits.get_mut() {
+                    retransmits.new_cids.retain(|cid| cid.path_id != path_id);
+                }
+            }
+        }
+
+        self.timers.set(
+            Timer::PerPath(path_id, PathTimer::PathDrained),
+            now + 3 * self.max_pto_for_space(SpaceKind::Data),
+            self.qlog.with_time(now),
+        );
+        // As many paths stay available to the peer as before
+        self.set_max_path_id(now, self.local_max_path_id.saturating_add(1u8));
+    }
+
+    /// Whether the peer forbids new paths to `remote`: it sent `disable_active_migration`, and
+    /// `remote` is its handshake address (RFC 10069 section 2.2). Its other addresses, such as a
+    /// preferred address, are not covered.
+    fn active_migration_disabled(&self, remote: SocketAddr) -> bool {
+        self.side.is_client()
+            && self.peer_params.disable_active_migration
+            && remote == self.handshake_remote
+    }
+
+    /// Refuses a multipath frame without the extension, or naming a path ID above the limit this
+    /// endpoint announced (RFC 10069 sections 2 and 4).
+    fn check_peer_path_id(&self, path_id: PathId) -> Result<(), TransportError> {
+        if !self.is_multipath_negotiated() {
+            return Err(TransportError::PROTOCOL_VIOLATION(
+                "received multipath frame when multipath was not negotiated",
+            ));
+        }
+        if path_id > self.local_max_path_id {
+            return Err(TransportError::PROTOCOL_VIOLATION(
+                "multipath frame contains path_id exceeding current max",
+            ));
+        }
         Ok(())
     }
 
@@ -923,6 +1024,8 @@ impl Connection {
     /// The timer is extended to 3*PTO if such value is greater than the configured timeout,
     /// applying the guidance of RFC9000 §10.1 to multipaths.
     ///
+    /// The extension is at most [`MAX_THREE_PTO`].
+    ///
     /// The timer only applies for non-closed, multiplath-negotiated connections.
     fn rearm_path_max_idle_timer(&mut self, now: Instant, space: SpaceKind, path_id: PathId) {
         let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
@@ -932,7 +1035,10 @@ impl Connection {
         }
 
         if let Some(timeout) = self.path_data(path_id).idle_timeout {
-            let dt = cmp::max(timeout, 3 * self.pto(space, path_id));
+            let dt = cmp::max(
+                timeout,
+                cmp::min(3 * self.pto(space, path_id), MAX_THREE_PTO),
+            );
             self.timers.set(timer, now + dt, self.qlog.with_time(now));
         } else {
             self.timers.stop(timer, self.qlog.with_time(now));
@@ -1015,6 +1121,9 @@ impl Connection {
         );
 
         data.validated = validated;
+        if let Some((seq, status)) = self.early_path_status.remove(&path_id) {
+            data.status.remote_update(status, seq);
+        }
         if let Some(initial_rtt) = initial_rtt {
             data.rtt.reset_initial_rtt(initial_rtt);
         }
@@ -1697,22 +1806,20 @@ impl Connection {
                 // especially important with ack delay, since the peer might not
                 // have gotten any other ACK for the data earlier on.
                 let is_multipath_negotiated = self.is_multipath_negotiated();
-                for path_id in self.spaces[space_id]
+                for (path_id, pns) in self.spaces[space_id]
                     .number_spaces
-                    .iter()
+                    .iter_mut()
                     .filter(|(_, pns)| !pns.pending_acks.ranges().is_empty())
-                    .map(|(&path_id, _)| path_id)
-                    .collect::<Vec<_>>()
                 {
                     Self::populate_acks(
                         now,
                         self.receiving_ecn,
-                        path_id,
+                        *path_id,
                         space_id,
-                        &mut self.spaces[space_id],
+                        pns,
                         is_multipath_negotiated,
                         &mut builder,
-                        &mut self.path_stats.get_mut(path_id).frame_tx,
+                        &mut self.path_stats.get_mut(*path_id).frame_tx,
                         self.crypto_state.has_keys(space_id.encryption_level()),
                     );
                 }
@@ -2655,7 +2762,10 @@ impl Connection {
                                     );
                                 }
                             }
-                            self.discard_path(path_id, now);
+                            // A path ID given up before it was used has no path state
+                            if self.paths.contains_key(&path_id) {
+                                self.discard_path(path_id, now);
+                            }
                         }
                     }
                 }
@@ -3260,12 +3370,12 @@ impl Connection {
 
         for range in ack.iter() {
             let spurious_losses: Vec<u64> = lost_packets
-                .iter_range(range.clone())
-                .map(|(pn, _info)| pn)
+                .range(range.clone())
+                .map(|(&pn, _info)| pn)
                 .collect();
 
             for pn in spurious_losses {
-                lost_packets.remove(pn);
+                lost_packets.remove(&pn);
             }
         }
 
@@ -3360,10 +3470,8 @@ impl Connection {
                 .prev_crypto
                 .as_ref()
                 .expect("no previous keys")
-                .end_packet
-                .as_ref()
+                .end_time
                 .expect("update not acknowledged yet")
-                .1
         };
 
         // QUIC-MULTIPATH § 2.5 Key Phase Update Process: use largest PTO of all paths.
@@ -3633,8 +3741,14 @@ impl Connection {
                 let Some(info) = self.spaces[pn_space].for_path(path_id).take(packet) else {
                     continue;
                 };
-                self.qlog
-                    .emit_packet_lost(packet, &info, loss_delay, pn_space.kind(), now);
+                self.qlog.emit_packet_lost(
+                    path_id,
+                    packet,
+                    &info,
+                    loss_delay,
+                    pn_space.kind(),
+                    now,
+                );
                 self.paths
                     .get_mut(&path_id)
                     .unwrap()
@@ -3661,7 +3775,7 @@ impl Connection {
             if path.mtud.black_hole_detected(now) {
                 path.congestion.on_mtu_update(path.mtud.current_mtu());
                 if let Some(max_datagram_size) = self.datagrams().max_size()
-                    && self.datagrams.drop_oversized(max_datagram_size)
+                    && self.datagrams.outgoing.drop_oversized(max_datagram_size)
                     && self.datagrams.send_blocked
                 {
                     self.datagrams.send_blocked = false;
@@ -4021,7 +4135,10 @@ impl Connection {
                 self.timers
                     .stop(Timer::Conn(ConnTimer::Idle), self.qlog.with_time(now));
             } else {
-                let dt = cmp::max(timeout, 3 * self.max_pto_for_space(space));
+                let dt = cmp::max(
+                    timeout,
+                    cmp::min(3 * self.max_pto_for_space(space), MAX_THREE_PTO),
+                );
                 self.timers.set(
                     Timer::Conn(ConnTimer::Idle),
                     now + dt,
@@ -4128,7 +4245,16 @@ impl Connection {
             &mut qlog,
         )?;
         self.qlog.emit_packet_received(qlog, now);
-        if let Some(data) = remaining {
+
+        // The first packet may already close the connection, e.g. via a CONNECTION_CLOSE
+        // frame. In that case, clean up, arm the close timer as `handle_packet` does on
+        // closing, and skip any remaining coalesced packets.
+        if self.state.is_closed() {
+            self.close_common();
+            if !self.state.is_drained() {
+                self.set_close_timer(now);
+            }
+        } else if let Some(data) = remaining {
             self.handle_coalesced(now, network_path, path_id, ecn, data);
         }
 
@@ -4323,7 +4449,7 @@ impl Connection {
             .paths
             .get_mut(&PathId::ZERO)
             .expect("PathId::ZERO is alive while Initial/Handshake spaces exist");
-        for (_, packet) in sent_packets.into_iter() {
+        for packet in sent_packets.into_values() {
             path.data.remove_in_flight(&packet);
         }
 
@@ -4423,6 +4549,23 @@ impl Connection {
                 network_path,
                 packet.header.dst_cid(),
             );
+        }
+
+        // Per RFC 9000 §10.2.2, a draining endpoint must discard all further packets
+        // (https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2.2), except for a
+        // stateless reset, which transitions the connection to drained immediately.
+        //
+        // Returning before `decrypt_packet` also keeps the error handling below from ever
+        // seeing a draining or drained connection: it would otherwise try to close it on a
+        // transport error from a malformed packet, which is not a valid state transition.
+        if !stateless_reset
+            && matches!(
+                self.state.as_type(),
+                StateType::Draining | StateType::Drained
+            )
+        {
+            trace!("dropping packet on draining connection");
+            return;
         }
 
         let was_closed = self.state.is_closed();
@@ -4676,19 +4819,14 @@ impl Connection {
             // vulnerable to an attacker faking a migration at the right time and then we'd
             // be unable to send the CONNECTION_CLOSE to the real remote.
             //
-            // Before the path is validated, an Initial the client sends again on the path
-            // the connection began on, while the Initial keys exist, is answered too: the
-            // client sends it again because the first CONNECTION_CLOSE did not arrive (a
-            // ClientHello refused after its second datagram, n0-computer/noq#892). What
-            // goes out on an unvalidated path stays within the 3x anti-amplification limit
-            // (path_congestion_check).
+            // While the Initial keys exist no migration is possible, so an unvalidated path
+            // is the original one and the anti-amplification limit bounds the close.
             if self
                 .paths
                 .get(&path_id)
                 .map(|p| {
-                    p.data.network_path.is_probably_same_path(&network_path)
-                        && (p.data.validated
-                            || self.crypto_state.has_keys(EncryptionLevel::Initial))
+                    (p.data.validated || self.crypto_state.has_keys(EncryptionLevel::Initial))
+                        && p.data.network_path.is_probably_same_path(&network_path)
                 })
                 .unwrap_or(false)
             {
@@ -4846,7 +4984,7 @@ impl Connection {
                         .for_path(PathId::ZERO)
                         .sent_packets,
                 );
-                for (_, info) in zero_rtt.into_iter() {
+                for info in zero_rtt.into_values() {
                     self.paths
                         .get_mut(&PathId::ZERO)
                         .unwrap()
@@ -4922,7 +5060,7 @@ impl Connection {
                             let sent_packets = mem::take(
                                 &mut self.spaces[SpaceId::Data].for_path(path_id).sent_packets,
                             );
-                            for (_, packet) in sent_packets.into_iter() {
+                            for packet in sent_packets.into_values() {
                                 self.paths
                                     .get_mut(&path_id)
                                     .unwrap()
@@ -5328,8 +5466,9 @@ impl Connection {
                     }
                 }
                 Frame::RetireConnectionId(frame::RetireConnectionId { path_id, sequence }) => {
-                    if let Some(ref path_id) = path_id {
+                    if let Some(path_id) = path_id {
                         span.record("path", tracing::field::display(&path_id));
+                        self.check_peer_path_id(path_id)?;
                     }
                     let path_id = path_id.unwrap_or_default();
                     match self.local_cid_state.get_mut(&path_id) {
@@ -5452,10 +5591,7 @@ impl Connection {
                     token_store.insert(server_name, token);
                 }
                 Frame::Datagram(datagram) => {
-                    if self
-                        .datagrams
-                        .received(datagram, &self.config.datagram_receive_buffer_size)?
-                    {
+                    if self.datagrams.received(datagram)? {
                         self.events.push_back(Event::DatagramReceived);
                     }
                 }
@@ -5548,6 +5684,7 @@ impl Connection {
                     error_code,
                 }) => {
                     span.record("path", tracing::field::display(&path_id));
+                    self.check_peer_path_id(path_id)?;
                     match self.close_path_inner(
                         now,
                         path_id,
@@ -5592,33 +5729,25 @@ impl Connection {
                 }
                 Frame::PathStatusAvailable(info) => {
                     span.record("path", tracing::field::display(&info.path_id));
-                    if self.is_multipath_negotiated() {
-                        self.on_path_status(
-                            info.path_id,
-                            PathStatus::Available,
-                            info.status_seq_no,
-                        );
-                    } else {
-                        return Err(TransportError::PROTOCOL_VIOLATION(
-                            "received PATH_STATUS_AVAILABLE frame when multipath was not negotiated",
-                        ));
-                    }
+                    self.check_peer_path_id(info.path_id)?;
+                    self.on_path_status(info.path_id, PathStatus::Available, info.status_seq_no);
                 }
                 Frame::PathStatusBackup(info) => {
                     span.record("path", tracing::field::display(&info.path_id));
-                    if self.is_multipath_negotiated() {
-                        self.on_path_status(info.path_id, PathStatus::Backup, info.status_seq_no);
-                    } else {
-                        return Err(TransportError::PROTOCOL_VIOLATION(
-                            "received PATH_STATUS_BACKUP frame when multipath was not negotiated",
-                        ));
-                    }
+                    self.check_peer_path_id(info.path_id)?;
+                    self.on_path_status(info.path_id, PathStatus::Backup, info.status_seq_no);
                 }
                 Frame::MaxPathId(frame::MaxPathId(path_id)) => {
                     span.record("path", tracing::field::display(&path_id));
                     if !self.is_multipath_negotiated() {
                         return Err(TransportError::PROTOCOL_VIOLATION(
                             "received MAX_PATH_ID frame when multipath was not negotiated",
+                        ));
+                    }
+                    // RFC 10069 section 4.6: never lower than initial_max_path_id
+                    if Some(path_id) < self.peer_params.initial_max_path_id {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "MAX_PATH_ID lower than initial_max_path_id",
                         ));
                     }
                     // frames that do not increase the path id are ignored
@@ -5946,6 +6075,7 @@ impl Connection {
                     PathError::MultipathNotNegotiated
                     | PathError::ServerSideNotAllowed
                     | PathError::ValidationFailed
+                    | PathError::ActiveMigrationDisabled
                     | PathError::InvalidRemoteAddress(_) => {
                         error!(
                             ?err,
@@ -6101,6 +6231,10 @@ impl Connection {
         let is_multipath_negotiated = self.is_multipath_negotiated();
         let is_client = self.side().is_client();
         let immediate_ack_allowed = self.peer_supports_ack_frequency();
+        // No new path may replace one to this address
+        let fixed_remote = self
+            .active_migration_disabled(self.handshake_remote)
+            .then_some(self.handshake_remote);
 
         for (path_id, path) in self.paths.iter_mut() {
             if self.abandoned_paths.contains(path_id) {
@@ -6120,7 +6254,7 @@ impl Connection {
             // Without multipath, the connection tries to recover the single path, whereas with
             // multipath, even in a single-path scenario, we attempt to migrate the path to a new
             // PathId.
-            let attempt_to_recover = if is_multipath_negotiated {
+            let attempt_to_recover = if is_multipath_negotiated && fixed_remote != Some(remote) {
                 // Use the hint to determine if the path can recover. When no hint is
                 // provided, clients default to non-recoverable (abandon and re-open)
                 // while servers default to recoverable (attempt in-place recovery).
@@ -6292,12 +6426,20 @@ impl Connection {
         if let Some(max_path_id) = self.max_path_id() {
             let mut path_id = self.max_path_id_with_cids.next();
             while path_id <= max_path_id {
-                self.endpoint_events
-                    .push_back(EndpointEventInner::NeedIdentifiers(
-                        path_id,
-                        now,
-                        self.peer_params.issue_cids_limit(),
-                    ));
+                if self.abandoned_paths.contains(&path_id) {
+                    // Given up while above the peer's limit: the answer it is owed can go now
+                    self.spaces[SpaceId::Data]
+                        .pending
+                        .path_abandon
+                        .insert(path_id, TransportErrorCode::NO_ERROR);
+                } else {
+                    self.endpoint_events
+                        .push_back(EndpointEventInner::NeedIdentifiers(
+                            path_id,
+                            now,
+                            self.peer_params.issue_cids_limit(),
+                        ));
+                }
                 path_id = path_id.next();
             }
             self.max_path_id_with_cids = max_path_id;
@@ -6364,19 +6506,17 @@ impl Connection {
             && scheduling_info.can_send_data
             && scheduling_info.status_allows_data
         {
-            for path_id in space
+            for (path_id, pns) in space
                 .number_spaces
                 .iter_mut()
                 .filter(|(_, pns)| pns.pending_acks.can_send())
-                .map(|(&path_id, _)| path_id)
-                .collect::<Vec<_>>()
             {
                 Self::populate_acks(
                     now,
                     self.receiving_ecn,
-                    path_id,
+                    *path_id,
                     space_id,
-                    space,
+                    pns,
                     is_multipath_negotiated,
                     builder,
                     stats,
@@ -6710,13 +6850,14 @@ impl Connection {
                 break;
             };
             // Path was discarded after this CID was queued, drop.
-            let Some(cid_state) = self.local_cid_state.get(&issued.path_id) else {
+            let Some(cid_state) = self.local_cid_state.get_mut(&issued.path_id) else {
                 debug!(
                     path = %issued.path_id, seq = issued.sequence,
                     "dropping queued NEW_CONNECTION_ID for discarded path",
                 );
                 continue;
             };
+            cid_state.on_cid_sent(issued.sequence);
             let retire_prior_to = cid_state.retire_prior_to();
 
             let cid_path_id = match is_multipath_negotiated {
@@ -6795,7 +6936,12 @@ impl Connection {
 
                 let token = Token::new(
                     TokenPayload::Validation {
-                        ip: network_path.remote.ip(),
+                        // Every address validated here, so whichever token the client keeps
+                        // serves it from any of them (RFC 10069 section 3.1.3)
+                        ips: match self.validated_ips.is_empty() {
+                            true => vec![network_path.remote.ip()],
+                            false => self.validated_ips.clone(),
+                        },
                         issued: server_config.time_source.now(),
                     },
                     &mut self.rng,
@@ -6899,6 +7045,18 @@ impl Connection {
             builder.ack_eliciting = true;
         }
 
+        #[cfg(test)]
+        while space_id == SpaceId::Data
+            && !is_0rtt
+            && !scheduling_info.is_abandoned
+            && let Some(frame) = self
+                .raw_frames
+                .pop_front_if(|frame| builder.frame_space_remaining() >= frame.len())
+        {
+            bytes::BufMut::put_slice(&mut builder.buf, &frame);
+            builder.ack_eliciting = true;
+        }
+
         // Owed ACKs ride on a packet that is leaving anyway; see
         // `TransportConfig::ack_piggyback`. Decided here, after everything else
         // is written, because only now is it known that the packet really does
@@ -6951,7 +7109,7 @@ impl Connection {
                     self.receiving_ecn,
                     pid,
                     space_id,
-                    &mut self.spaces[space_id],
+                    self.spaces[space_id].for_path(pid),
                     is_multipath_negotiated,
                     builder,
                     &mut self.path_stats.get_mut(pid).frame_tx,
@@ -6967,7 +7125,7 @@ impl Connection {
         receiving_ecn: bool,
         path_id: PathId,
         space_id: SpaceId,
-        space: &mut PacketSpace,
+        pns: &mut PacketNumberSpace,
         is_multipath_negotiated: bool,
         builder: &mut PacketBuilder<'a, 'b>,
         stats: &mut FrameStats,
@@ -6987,7 +7145,6 @@ impl Connection {
             );
         }
 
-        let pns = space.for_path(path_id);
         let ranges = pns.pending_acks.ranges();
         debug_assert!(!ranges.is_empty(), "can not send empty ACK range");
         let ecn = if receiving_ecn {
@@ -7022,7 +7179,7 @@ impl Connection {
         let pto_max = self.max_pto_for_space(self.highest_space);
         self.timers.set(
             Timer::Conn(ConnTimer::Close),
-            now + 3 * pto_max,
+            now + cmp::min(3 * pto_max, MAX_THREE_PTO),
             self.qlog.with_time(now),
         );
     }
@@ -7149,14 +7306,20 @@ impl Connection {
         if result.outgoing_key_update_acked
             && let Some(prev) = self.crypto_state.prev_crypto.as_mut()
         {
-            prev.end_packet = Some((result.packet_number, now));
+            prev.end_time = Some(now);
             self.set_key_discard_timer(now, packet.header.space());
+        }
+
+        if result.current_keys
+            && let Some(prev) = self.crypto_state.prev_crypto.as_mut()
+        {
+            prev.record_end(path_id, result.packet_number);
         }
 
         if result.incoming_key_update {
             trace!("key update authenticated");
             self.crypto_state
-                .update_keys(Some((result.packet_number, now)), true);
+                .update_keys(Some((path_id, result.packet_number, now)), true);
             self.set_key_discard_timer(now, packet.header.space());
         }
 
@@ -7461,6 +7624,10 @@ impl Connection {
             return;
         };
         let network_path = self.path_data(path_id).network_path;
+        let ip = network_path.remote.ip();
+        self.validated_ips.retain(|known| *known != ip);
+        self.validated_ips.insert(0, ip);
+        self.validated_ips.truncate(MAX_TOKEN_IPS);
         let new_tokens = &mut self.spaces[SpaceId::Data as usize].pending.new_tokens;
         new_tokens.clear();
         for _ in 0..server_config.validation_token.sent {
@@ -7470,10 +7637,21 @@ impl Connection {
 
     /// Handle new path status information: PATH_STATUS_AVAILABLE, PATH_STATUS_BACKUP
     fn on_path_status(&mut self, path_id: PathId, status: PathStatus, status_seq_no: VarInt) {
-        if let Some(path) = self.paths.get_mut(&path_id) {
-            path.data.status.remote_update(status, status_seq_no);
-        } else {
-            debug!("PATH_STATUS_AVAILABLE received unknown path {:?}", path_id);
+        if self.abandoned_paths.contains(&path_id) {
+            trace!(%path_id, "ignoring path status for abandoned path");
+            return;
+        }
+        let Some(path) = self.paths.get_mut(&path_id) else {
+            // Allowed before the path is in use, such as beside its first connection IDs
+            let known = self.early_path_status.get(&path_id);
+            if known.is_none_or(|(seq, _)| *seq < status_seq_no) {
+                self.early_path_status
+                    .insert(path_id, (status_seq_no, status));
+            }
+            return;
+        };
+        if !path.data.status.remote_update(status, status_seq_no) {
+            return;
         }
         self.events.push_back(
             PathEvent::RemoteStatus {
@@ -7638,9 +7816,13 @@ impl AbandonedPaths {
         self.0.elts_count()
     }
 
-    /// The largest abandoned path.
-    fn max(&self) -> Option<PathId> {
-        self.0.max().map(PathId::from)
+    /// The path ID after the run of abandoned ones `val` is in.
+    fn end_of_run(&self, val: &PathId) -> Option<PathId> {
+        let val = val.as_u32();
+        self.0
+            .iter()
+            .find(|run| run.contains(&val))
+            .map(|run| PathId::from(run.end))
     }
 
     /// Whether the path is already abandoned.
@@ -7909,6 +8091,9 @@ pub enum PathError {
     /// Path could not be validated and will be abandoned
     #[error("path validation failed")]
     ValidationFailed,
+    /// The peer does not allow new paths to the address it had in the handshake
+    #[error("the peer disabled active migration")]
+    ActiveMigrationDisabled,
     /// The remote address for the path is not supported by the endpoint
     #[error("invalid remote address")]
     InvalidRemoteAddress(SocketAddr),
@@ -7985,6 +8170,11 @@ const MAX_BACKOFF_EXPONENT: u32 = 16;
 ///
 /// This is the "normal" value we use.
 const MAX_PTO_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The longest time 3*PTO extends an idle timeout or keeps a closing connection.
+// The peer controls the PTO through its ACK timing. Without this bound it decides how long a
+// silent connection or a graceful close lasts.
+const MAX_THREE_PTO: Duration = Duration::from_secs(60);
 
 /// The idle time, below which we use the shorter [`MAX_PTO_FAST_INTERVAL`].
 const MIN_IDLE_FOR_FAST_PTO: Duration = Duration::from_secs(25);
@@ -8196,7 +8386,8 @@ mod tests {
         assert!(t.contains(&PathId(1)));
         assert!(!t.contains(&PathId(2)));
         assert!(!t.contains(&PathId(3)));
-        assert_eq!(t.max(), Some(PathId(1)));
+        assert_eq!(t.end_of_run(&PathId(0)), Some(PathId(2)));
+        assert_eq!(t.end_of_run(&PathId(2)), None);
 
         t.insert(PathId(3));
         assert_eq!(t.len(), 3);
@@ -8205,7 +8396,8 @@ mod tests {
         assert!(t.contains(&PathId(1)));
         assert!(!t.contains(&PathId(2)));
         assert!(t.contains(&PathId(3)));
-        assert_eq!(t.max(), Some(PathId(3)));
+        assert_eq!(t.end_of_run(&PathId(1)), Some(PathId(2)));
+        assert_eq!(t.end_of_run(&PathId(3)), Some(PathId(4)));
 
         t.insert(PathId(2));
         assert_eq!(t.len(), 4);
@@ -8214,7 +8406,7 @@ mod tests {
         assert!(t.contains(&PathId(1)));
         assert!(t.contains(&PathId(2)));
         assert!(t.contains(&PathId(3)));
-        assert_eq!(t.max(), Some(PathId(3)));
+        assert_eq!(t.end_of_run(&PathId(0)), Some(PathId(4)));
     }
 
     #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]

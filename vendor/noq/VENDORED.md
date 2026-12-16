@@ -1,7 +1,7 @@
 # noq (vendored fork)
 
 Upstream: [n0-computer/noq](https://github.com/n0-computer/noq), `main` at
-2f3ba68 (2026-11-09; the workspace says 1.5.0, after the 1.4.0 release), with
+8c7e447c (2026-12-16; the workspace says 1.7.0), with
 this proxy's changes merged in. Kept: the `noq`, `noq-proto` and `noq-udp`
 crates, the workspace manifest and the licences. Not kept: upstream's book,
 CI, benches, fuzzing and perf tools (the workspace's `members` name the three
@@ -93,15 +93,36 @@ when the proxy builds noq as a dependency.
   and so, by `validation_token_refused`, sent a Retry it had no need of; after
   a restart the first token presented decided which.
 
+- RFC 10069 (multipath) where upstream follows the drafts less closely, each
+  with a test in `tests/multipath.rs` or `token.rs`:
+  - every multipath frame naming a path ID above the announced limit, or above
+    2^32-1, closes the connection with PROTOCOL_VIOLATION, as does any of them
+    where the extension was not negotiated (sections 2 and 4);
+  - a MAX_PATH_ID below the peer's initial_max_path_id does too (section 4.6);
+  - a PATH_ABANDON for a path ID not used yet is answered with one, its
+    connection IDs are retired, the ID is never used and the peer is allowed
+    one more (section 3.4); a new path takes the smallest unused ID;
+  - a path's status received before the path is in use is kept for it, and an
+    outdated one is no longer reported as an event (section 4.3);
+  - a client opens no path to the handshake address of a server that sent
+    disable_active_migration: `PathError::ActiveMigrationDisabled`
+    (section 2.2);
+  - a NEW_TOKEN token holds up to four addresses validated on the connection
+    (section 3.1.3). One for a single address is written as before, so tokens
+    issued before an upgrade stay valid.
+- `multipath_cid_rotation` counts the rounds that completed: this fork's
+  acknowledgements leave earlier than upstream's, so one more does.
+
 ## Updating it
 
 The fork was taken at upstream 5cf07f4 (1.1.0 and four commits) on 2026-07-24
-and moved onto 2f3ba68 on 2026-11-11 by a three-way merge rather than a patch
+and moved onto 2f3ba68 on 2026-11-11, then onto 8c7e447c on 2026-12-16, by a
+three-way merge rather than a patch
 replay: the fork's changes came in through merged pull requests, so
 `git format-patch` over this repository's history skips the merges and
 reorders what was developed in parallel. In a clone of upstream:
 
-1. Branch at the base this copy was merged onto (2f3ba68 now) and commit this
+1. Branch at the base this copy was merged onto (8c7e447c now) and commit this
    directory's three crates and manifest over it.
 2. `git merge` upstream's newer `main` (or release tag) into that branch; each
    conflicting region comes up once.

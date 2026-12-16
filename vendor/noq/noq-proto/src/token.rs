@@ -172,8 +172,8 @@ impl IncomingToken {
                     validation_token_refused: false,
                 })
             }
-            TokenPayload::Validation { ip, issued } => {
-                if ip != remote_address.ip() {
+            TokenPayload::Validation { ips, issued } => {
+                if !ips.contains(&remote_address.ip()) {
                     return Ok(refused);
                 }
                 if issued + server_config.validation_token.lifetime
@@ -228,8 +228,8 @@ impl Token {
         let mut buf = Vec::new();
 
         // Encode payload
-        match self.payload {
-            TokenPayload::Retry {
+        match &self.payload {
+            &TokenPayload::Retry {
                 address,
                 orig_dst_cid,
                 issued,
@@ -239,10 +239,17 @@ impl Token {
                 orig_dst_cid.encode_long(&mut buf);
                 encode_unix_secs(&mut buf, issued);
             }
-            TokenPayload::Validation { ip, issued } => {
-                buf.put_u8(TokenType::Validation as u8);
-                encode_ip(&mut buf, ip);
-                encode_unix_secs(&mut buf, issued);
+            TokenPayload::Validation { ips, issued } => {
+                if let [ip] = ips[..] {
+                    buf.put_u8(TokenType::Validation as u8);
+                    encode_ip(&mut buf, ip);
+                } else {
+                    let ips = &ips[..ips.len().min(MAX_TOKEN_IPS)];
+                    buf.put_u8(TokenType::ValidationMany as u8);
+                    buf.put_u8(ips.len() as u8);
+                    ips.iter().for_each(|ip| encode_ip(&mut buf, *ip));
+                }
+                encode_unix_secs(&mut buf, *issued);
             }
         }
 
@@ -272,9 +279,21 @@ impl Token {
                 issued: decode_unix_secs(&mut data)?,
             },
             TokenType::Validation => TokenPayload::Validation {
-                ip: decode_ip(&mut data)?,
+                ips: vec![decode_ip(&mut data)?],
                 issued: decode_unix_secs(&mut data)?,
             },
+            TokenType::ValidationMany => {
+                let count = usize::from((&mut data).get::<u8>().ok()?);
+                if count > MAX_TOKEN_IPS {
+                    return None;
+                }
+                TokenPayload::Validation {
+                    ips: (0..count)
+                        .map(|_| decode_ip(&mut data))
+                        .collect::<Option<_>>()?,
+                    issued: decode_unix_secs(&mut data)?,
+                }
+            }
         };
 
         if !data.is_empty() {
@@ -285,6 +304,10 @@ impl Token {
         Some(Self { nonce, payload })
     }
 }
+
+/// The most client addresses one NEW_TOKEN token is for: an IPv6 address takes 17 bytes of every
+/// Initial the token is sent in.
+pub(crate) const MAX_TOKEN_IPS: usize = 4;
 
 /// Content of a [`Token`] that is encrypted from the client
 pub(crate) enum TokenPayload {
@@ -299,8 +322,9 @@ pub(crate) enum TokenPayload {
     },
     /// Token originating from a NEW_TOKEN frame
     Validation {
-        /// The client's IP address (its port is likely to change between sessions)
-        ip: IpAddr,
+        /// The client's IP addresses validated on the connection that issued the token, the
+        /// latest first (its port is likely to change between sessions)
+        ips: Vec<IpAddr>,
         /// The time at which this token was issued
         issued: SystemTime,
     },
@@ -311,13 +335,18 @@ pub(crate) enum TokenPayload {
 #[repr(u8)]
 enum TokenType {
     Retry = 0,
+    /// For one address
     Validation = 1,
+    /// For several, preceded by their number
+    ValidationMany = 2,
 }
 
 impl TokenType {
     fn from_byte(n: u8) -> Option<Self> {
         use TokenType::*;
-        [Retry, Validation].into_iter().find(|ty| *ty as u8 == n)
+        [Retry, Validation, ValidationMany]
+            .into_iter()
+            .find(|ty| *ty as u8 == n)
     }
 }
 
@@ -467,23 +496,43 @@ mod test {
 
         use core::net::Ipv6Addr;
 
-        let ip_1 = Ipv6Addr::LOCALHOST.into();
+        let ips_1 = vec![IpAddr::from(Ipv6Addr::LOCALHOST)];
         let issued_1 = UNIX_EPOCH + Duration::from_secs(42); // Fractional seconds would be lost
 
         let payload_1 = TokenPayload::Validation {
-            ip: ip_1,
+            ips: ips_1.clone(),
             issued: issued_1,
         };
         let TokenPayload::Validation {
-            ip: ip_2,
+            ips: ips_2,
             issued: issued_2,
         } = token_round_trip(payload_1)
         else {
             panic!("token decoded as wrong variant");
         };
 
-        assert_eq!(ip_1, ip_2);
+        assert_eq!(ips_1, ips_2);
         assert_eq!(issued_1, issued_2);
+    }
+
+    /// RFC 10069 section 3.1.3: one token for every address the connection validated
+    #[test]
+    fn validation_token_for_several_addresses() {
+        use crate::UNIX_EPOCH;
+
+        use super::*;
+
+        let ips: Vec<IpAddr> = (1..=6u8).map(|n| IpAddr::from([192, 0, 2, n])).collect();
+        for count in 1..=ips.len() {
+            let payload = TokenPayload::Validation {
+                ips: ips[..count].to_vec(),
+                issued: UNIX_EPOCH,
+            };
+            let TokenPayload::Validation { ips: decoded, .. } = token_round_trip(payload) else {
+                panic!("token decoded as wrong variant");
+            };
+            assert_eq!(decoded, ips[..count.min(MAX_TOKEN_IPS)]);
+        }
     }
 
     #[test]
