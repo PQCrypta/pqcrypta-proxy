@@ -109,6 +109,7 @@ src/
 ├── fuzz_support.rs         # Mutation fuzzing for the parsers that read raw client bytes
 ├── fuzzing.rs              # Entry points for the coverage-guided fuzz targets in fuzz/ (built under cfg(fuzzing))
 ├── health.rs               # Backend health probes on each backend's interval; what the admin API reports
+├── hndl_posture.rs         # End-to-end HNDL cryptographic posture tracker and shadow PQC enforcement simulator
 ├── host_names.rs           # Host names in security.pentest_bypass_ips and the [masque] client lists
 ├── http3_features.rs       # HTTP/3 Advanced Features Module
 ├── http_listener/          # HTTP/1.1 and HTTP/2 reverse proxy with TLS termination, re-encryption, and passthrough

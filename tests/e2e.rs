@@ -4185,3 +4185,186 @@ mod media_over_quic {
         assert_eq!(header.group, 2, "the group after the fill");
     }
 }
+
+/// End-to-end shadow PQC enforcement test:
+/// - Runs PQC (level-3 `X25519MLKEM768`) and classical (`X25519`) traffic through
+///   the real listener under `downgrade_action = "log"` with `[pqc.shadow] min_security_level = 5`
+///   (so the level-3 PQC request is flagged ONLY by `candidate_policy`, not `shadow`).
+/// - Verifies `/pqc/posture` (`shadow` + `candidate_policy` + configured route key) and `/metrics`.
+/// - Reloads with `downgrade_action = "block"`, verifies classical is refused 421 and STILL
+///   recorded (`shadow.actual_refused`), while the candidate-flagged level-3 PQC request still succeeds 200.
+/// - Verifies `POST /pqc/shadow/reset` resets the `/pqc/posture` window while `/metrics` stays monotonic.
+async fn send_tls_get_via_proxy_protocol(
+    addr: SocketAddr,
+    tls: Arc<rustls::ClientConfig>,
+    path: &str,
+) -> StatusCode {
+    use tokio::io::AsyncWriteExt as _;
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let header = format!("PROXY TCP4 127.0.0.1 127.0.0.1 40000 {}\r\n", addr.port());
+    tcp.write_all(header.as_bytes()).await.unwrap();
+    let stream = tokio_rustls::TlsConnector::from(tls)
+        .connect(
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+            tcp,
+        )
+        .await
+        .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .uri(format!("https://localhost{path}"))
+        .header("host", "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    sender.send_request(req).await.unwrap().status()
+}
+
+async fn wait_for_tls_status_via_proxy_protocol(
+    addr: std::net::SocketAddr,
+    tls: Arc<rustls::ClientConfig>,
+    path: &str,
+    expected: StatusCode,
+) -> (u64, Result<(), StatusCode>) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut attempts = 0u64;
+    loop {
+        let status = send_tls_get_via_proxy_protocol(addr, tls.clone(), path).await;
+        attempts += 1;
+        if status == expected {
+            return (attempts, Ok(()));
+        }
+        if Instant::now() >= deadline {
+            return (attempts, Err(status));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shadow_posture_predicts_exact_hard_block_enforcement() {
+    let (backend, _) = backend().await;
+    let proxy = Proxy::start_with(backend, |config, _| {
+        format!(
+            "{config}\n[pqc]\nenabled = true\ndowngrade_action = \"log\"\n\
+             [pqc.shadow]\nmin_security_level = 5\n"
+        )
+    })
+    .await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(proxy.cert_der.clone()).unwrap();
+
+    let pqc_tls = Arc::new(proxy.client_tls(b"http/1.1"));
+    let mut classical_provider = build_pqc_provider();
+    classical_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let mut classical_cfg =
+        rustls::ClientConfig::builder_with_provider(Arc::new(classical_provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    classical_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let classical_tls = Arc::new(classical_cfg);
+
+    // Under `downgrade_action = "log"`, both PQ (level 3) and classical succeed.
+    let mut sent_requests = 0u64;
+    assert_eq!(
+        send_tls_get_via_proxy_protocol(proxy.https, pqc_tls.clone(), "/r/pq-ok/").await,
+        StatusCode::OK
+    );
+    sent_requests += 1;
+    assert_eq!(
+        send_tls_get_via_proxy_protocol(
+            proxy.https,
+            classical_tls.clone(),
+            "/r/classical-exposed/"
+        )
+        .await,
+        StatusCode::OK
+    );
+    sent_requests += 1;
+
+    // Shadow report matches exact `downgrade_action` predicate; candidate policy flags both.
+    let (status, posture_body) = proxy.admin_get("/pqc/posture").await;
+    assert_eq!(status, StatusCode::OK);
+    let posture: serde_json::Value = serde_json::from_slice(&posture_body).unwrap();
+    assert_eq!(posture["shadow"]["would_allow"], 1);
+    assert_eq!(posture["shadow"]["would_block"], 1);
+    assert_eq!(
+        posture["candidate_policy"]["enforced_by_downgrade_action"],
+        false
+    );
+    assert_eq!(posture["candidate_policy"]["would_block"], 2);
+    // Routes are keyed by configured route/backend name, never by raw URL path.
+    let route_keys: Vec<&str> = posture["top_exposed_routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["key"].as_str())
+        .collect();
+    assert!(!route_keys.contains(&"/r/classical-exposed/"));
+    assert!(route_keys.iter().any(|k| !k.is_empty()));
+
+    let (m_status, metrics_body) = proxy.admin_get("/metrics").await;
+    assert_eq!(m_status, StatusCode::OK);
+    let metrics_text = String::from_utf8_lossy(&metrics_body);
+    assert!(metrics_text.contains("pqcrypta_tls_shadow_would_block_total 1"));
+    assert!(metrics_text.contains("pqcrypta_tls_shadow_would_allow_total 1"));
+
+    // Flip `downgrade_action` to "block" and reload:
+    // - Classical request is refused 421 AND still recorded (`actual_refused >= 1`)
+    // - Level-3 PQC request (flagged ONLY by candidate_policy) is STILL served 200.
+    let raw_cfg = std::fs::read_to_string(proxy.config_path()).unwrap();
+    let updated_cfg = raw_cfg.replace("downgrade_action = \"log\"", "downgrade_action = \"block\"");
+    std::fs::write(proxy.config_path(), updated_cfg).unwrap();
+    let (reload_status, _) = proxy.admin_post("/reload").await;
+    assert_eq!(reload_status, StatusCode::OK);
+
+    // `POST /reload` broadcasts `ConfigReloadEvent::ConfigReloaded`, which the
+    // background reload loop applies to `pqc_policy::configure` asynchronously.
+    let (attempts, block_res) = wait_for_tls_status_via_proxy_protocol(
+        proxy.https,
+        classical_tls,
+        "/r/classical-exposed/",
+        StatusCode::MISDIRECTED_REQUEST,
+    )
+    .await;
+    sent_requests += attempts;
+    assert_eq!(block_res, Ok(()), "{}", proxy.log());
+
+    assert_eq!(
+        send_tls_get_via_proxy_protocol(proxy.https, pqc_tls, "/r/pq-ok/").await,
+        StatusCode::OK
+    );
+    sent_requests += 1;
+
+    let (_, after_block_body) = proxy.admin_get("/pqc/posture").await;
+    let after_block: serde_json::Value = serde_json::from_slice(&after_block_body).unwrap();
+    assert!(
+        after_block["shadow"]["actual_refused"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "refused requests must still be recorded at the gate"
+    );
+
+    // Reset restarts the /pqc/posture report window while Prometheus counters stay monotonic.
+    let (reset_status, _) = proxy.admin_post("/pqc/shadow/reset").await;
+    assert_eq!(reset_status, StatusCode::OK);
+    let (_, after_reset) = proxy.admin_get("/pqc/posture").await;
+    let reset_json: serde_json::Value = serde_json::from_slice(&after_reset).unwrap();
+    assert_eq!(reset_json["total_requests"], 0);
+
+    let (_, prom_after_reset) = proxy.admin_get("/metrics").await;
+    let prom_text = String::from_utf8_lossy(&prom_after_reset);
+    let expected_total = format!("pqcrypta_tls_hndl_requests_total {sent_requests}");
+    assert!(
+        prom_text.contains(&expected_total),
+        "expected `{expected_total}` in metrics"
+    );
+}

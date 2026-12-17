@@ -241,7 +241,38 @@ pub(super) async fn serve(arrival: Arrival, services: Services) {
     let route = config
         .find_route(host.as_deref(), &path, true)
         .filter(|r| r.webtransport);
-    let refusal = if crate::pqc_policy::refuses(conn_headers.pqc_enabled == "true") {
+    let post_quantum = conn_headers.pqc_enabled == "true";
+    let pqc_refused = crate::pqc_policy::refuses(post_quantum);
+    if let Some(ref metrics) = security.metrics {
+        metrics
+            .tls
+            .hndl_posture()
+            .record_shadow_gate(post_quantum, pqc_refused);
+    }
+    let refusal = if pqc_refused {
+        if let Some(ref metrics) = security.metrics {
+            let pq = conn_headers.pqc_enabled == "true";
+            let kex = arrival.handshake.kex_group.as_deref();
+            metrics
+                .tls
+                .hndl_posture()
+                .record(&crate::hndl_posture::RequestPostureInput {
+                    client_tls: true,
+                    kex_group: kex,
+                    post_quantum: kex.map(|_| pq),
+                    ech: (!arrival.handshake.ech.is_empty()).then_some(arrival.handshake.ech),
+                    ja4: arrival.fingerprint.ja4_hash.as_deref(),
+                    configured_host: route.and_then(|r| r.host.as_deref()),
+                    configured_route: Some(
+                        route
+                            .and_then(|r| r.name.as_deref())
+                            .unwrap_or("webtransport"),
+                    ),
+                    origin_configured_tls_mode: None,
+                    origin_connected_leg: None,
+                    enforced_refused: true,
+                });
+        }
         Some((http::StatusCode::MISDIRECTED_REQUEST, Vec::new()))
     } else {
         connect_refusal(

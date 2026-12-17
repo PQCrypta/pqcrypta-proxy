@@ -387,6 +387,14 @@
     "require_hybrid": false,
     "require_pqc_provider": true,
     "required": false,
+    "shadow": {
+      "enabled": true,
+      "max_breakage_percent": 5.0,
+      "min_security_level": 3,
+      "require_ech": false,
+      "require_origin_tls": false,
+      "require_pq_kem": true
+    },
     "strict_key_permissions": false,
     "verify_provider": true
   },

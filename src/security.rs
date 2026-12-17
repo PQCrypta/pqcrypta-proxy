@@ -323,6 +323,8 @@ pub struct SecurityState {
     pub circuit_breakers: Arc<DashMap<String, CircuitBreakerState>>,
     /// Configuration
     pub config: Arc<RwLock<SecurityConfig>>,
+    /// Shared metrics registry (for recording gate-level PQC posture refusals)
+    pub metrics: Option<Arc<crate::metrics::MetricsRegistry>>,
     /// Rate limit configuration
     pub rate_config: Arc<RwLock<RateLimitConfig>>,
     /// Snapshot of the routing table, used only to resolve a request's route
@@ -1091,6 +1093,7 @@ impl SecurityState {
                 &config.waf.programmatic_client_paths,
             ))),
             audit_logger: None,
+            metrics: None,
             challenger: Arc::new(crate::challenge::Challenger::new()),
             traffic: Arc::new(crate::traffic_shape::TrafficShape::new()),
             blocked_cidrs: Arc::new(RwLock::new(Vec::new())),
@@ -2709,6 +2712,14 @@ impl SecurityState {
         self
     }
 
+    /// Attach the shared metrics registry so gate-level refusals (e.g. 421)
+    /// record directly into HNDL posture telemetry.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::MetricsRegistry>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
     /// How much longer the startup grace holds the connection-rate limit
     /// off; none once it counts.
     pub fn connection_rate_grace_remaining(&self) -> Option<Duration> {
@@ -3357,10 +3368,49 @@ pub async fn security_middleware(
     // those (pqc.downgrade_action = "block"; see pqc_policy.rs). The listener
     // sets x-pqc-enabled from the handshake on every TLS connection, in place
     // of whatever the client sent.
-    let classical = headers
+    let post_quantum = headers
         .get("x-pqc-enabled")
-        .is_some_and(|post_quantum| post_quantum.as_bytes() == b"false");
-    if classical && crate::pqc_policy::refuses(false) {
+        .map(|v| v.as_bytes() == b"true");
+    let refused = post_quantum.is_some_and(|pq| {
+        let refused = crate::pqc_policy::refuses(pq);
+        if let Some(ref metrics) = security.metrics {
+            metrics.tls.hndl_posture().record_shadow_gate(pq, refused);
+        }
+        refused
+    });
+    if refused {
+        if let Some(ref metrics) = security.metrics {
+            let conn = request
+                .extensions()
+                .get::<Arc<crate::tls_acceptor::FingerprintedConnection>>();
+            let (kex_group, ech, ja4) = match conn {
+                Some(ci) => (
+                    ci.handshake.kex_group.as_deref(),
+                    (!ci.handshake.ech.is_empty()).then_some(ci.handshake.ech),
+                    ci.ja4_hash.as_deref(),
+                ),
+                None => (
+                    headers.get("x-tls-group").and_then(|v| v.to_str().ok()),
+                    headers.get("x-tls-ech").and_then(|v| v.to_str().ok()),
+                    headers.get("x-ja4-hash").and_then(|v| v.to_str().ok()),
+                ),
+            };
+            metrics
+                .tls
+                .hndl_posture()
+                .record(&crate::hndl_posture::RequestPostureInput {
+                    client_tls: true,
+                    kex_group,
+                    post_quantum: Some(false),
+                    ech,
+                    ja4,
+                    configured_host: None,
+                    configured_route: None,
+                    origin_configured_tls_mode: None,
+                    origin_connected_leg: None,
+                    enforced_refused: true,
+                });
+        }
         let response =
             (StatusCode::MISDIRECTED_REQUEST, crate::pqc_policy::REFUSAL).into_response();
         let header_str =

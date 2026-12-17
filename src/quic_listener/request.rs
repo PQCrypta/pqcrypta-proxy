@@ -508,7 +508,31 @@ impl QuicListener {
 
         // A connection whose key exchange was classical, where the server
         // refuses those (pqc.downgrade_action = "block"; see pqc_policy.rs).
-        if crate::pqc_policy::refuses(conn_headers.pqc_enabled == "true") {
+        let post_quantum = conn_headers.pqc_enabled == "true";
+        let pqc_refused = crate::pqc_policy::refuses(post_quantum);
+        metrics
+            .tls
+            .hndl_posture()
+            .record_shadow_gate(post_quantum, pqc_refused);
+        if pqc_refused {
+            let kex_group = handshake.kex_group.as_deref();
+            let post_quantum = kex_group.map(|_| handshake.is_post_quantum());
+            let ech = (!handshake.ech.is_empty()).then_some(handshake.ech);
+            metrics
+                .tls
+                .hndl_posture()
+                .record(&crate::hndl_posture::RequestPostureInput {
+                    client_tls: true,
+                    kex_group,
+                    post_quantum,
+                    ech,
+                    ja4: fingerprint.ja4_hash.as_deref(),
+                    configured_host: None,
+                    configured_route: None,
+                    origin_configured_tls_mode: None,
+                    origin_connected_leg: None,
+                    enforced_refused: true,
+                });
             metrics
                 .requests
                 .request_end_full(421, start_time.elapsed(), 0, 0, Some(&path));
@@ -1888,6 +1912,26 @@ impl QuicListener {
                         host: host.as_deref(),
                         response_time_ms: latency.as_millis().try_into().unwrap_or(u64::MAX),
                     });
+                    let kex_group = handshake.kex_group.as_deref();
+                    let post_quantum = kex_group.map(|_| handshake.is_post_quantum());
+                    let ech = (!handshake.ech.is_empty()).then_some(handshake.ech);
+                    metrics
+                        .tls
+                        .hndl_posture()
+                        .record(&crate::hndl_posture::RequestPostureInput {
+                            client_tls: true,
+                            kex_group,
+                            post_quantum,
+                            ech,
+                            ja4: fingerprint.ja4_hash.as_deref(),
+                            configured_host: route.host.as_deref(),
+                            configured_route: Some(
+                                route.name.as_deref().unwrap_or(route.backend.as_str()),
+                            ),
+                            origin_configured_tls_mode: None,
+                            origin_connected_leg: None,
+                            enforced_refused: false,
+                        });
                     return Ok(());
                 }
                 leading
@@ -2245,6 +2289,31 @@ impl QuicListener {
         }
         // The outcome goes to the pool and the circuit breaker, as it does on TCP.
         let backend_ok = proxied.is_ok();
+        {
+            let kex_group = handshake.kex_group.as_deref();
+            let post_quantum = kex_group.map(|_| handshake.is_post_quantum());
+            let ech = (!handshake.ech.is_empty()).then_some(handshake.ech);
+            let origin_connected_leg = proxied
+                .as_ref()
+                .ok()
+                .and_then(|(_, _, _, lease)| lease.connection_facts())
+                .map(|facts| crate::hndl_posture::OriginLegSecurity::from_upstream_facts(&facts));
+            metrics
+                .tls
+                .hndl_posture()
+                .record(&crate::hndl_posture::RequestPostureInput {
+                    client_tls: true,
+                    kex_group,
+                    post_quantum,
+                    ech,
+                    ja4: fingerprint.ja4_hash.as_deref(),
+                    configured_host: route.host.as_deref(),
+                    configured_route: Some(route.name.as_deref().unwrap_or(route.backend.as_str())),
+                    origin_configured_tls_mode: Some(backend.tls_mode.clone()),
+                    origin_connected_leg,
+                    enforced_refused: false,
+                });
+        }
         if let Some(server) = &pool_server {
             match &proxied {
                 Ok((status, ..)) => load_balancer.record_response(

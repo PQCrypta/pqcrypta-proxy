@@ -163,6 +163,7 @@ pub(crate) mod fuzz_support;
 #[doc(hidden)]
 pub mod fuzzing;
 pub mod health;
+pub mod hndl_posture;
 pub mod host_names;
 pub mod http3_features;
 pub mod http_listener;

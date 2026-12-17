@@ -1461,14 +1461,17 @@ impl QuicListener {
                 })
             };
             if let Some(service) = doq {
+                let refuses_pqc = crate::pqc_policy::refuses(pqc);
                 crate::doq::serve(
                     connection,
                     established,
                     early_data,
-                    crate::pqc_policy::refuses(pqc),
+                    refuses_pqc,
+                    pqc,
                     remote_addr.ip(),
                     service,
                     advanced_rate_limiter,
+                    metrics,
                 )
                 .await;
             }
@@ -1515,7 +1518,27 @@ impl QuicListener {
                     (handshake_facts.is_post_quantum(), handshake_facts.kex_group)
                 };
                 crate::pqc_policy::handshake_completed(remote_addr.ip(), group.as_deref(), pqc);
-                if crate::pqc_policy::refuses(pqc) {
+                let moq_refused = crate::pqc_policy::refuses(pqc);
+                metrics
+                    .tls
+                    .hndl_posture()
+                    .record_shadow_gate(pqc, moq_refused);
+                if moq_refused {
+                    metrics
+                        .tls
+                        .hndl_posture()
+                        .record(&crate::hndl_posture::RequestPostureInput {
+                            client_tls: true,
+                            kex_group: group.as_deref(),
+                            post_quantum: group.as_ref().map(|_| pqc),
+                            ech: None,
+                            ja4: None,
+                            configured_host: None,
+                            configured_route: Some("moq"),
+                            origin_configured_tls_mode: None,
+                            origin_connected_leg: None,
+                            enforced_refused: true,
+                        });
                     let code = crate::moq::error::SessionCode::Unauthorized.code(version);
                     connection.close(
                         VarInt::from_u64(code).unwrap_or(VarInt::from_u32(0x2)),
@@ -2104,23 +2127,28 @@ impl QuicListener {
                         // A classical key exchange where the server refuses
                         // those is answered as any other request on the
                         // connection is (pqc_policy.rs).
-                        let refusal =
-                            if crate::pqc_policy::refuses(conn_headers.pqc_enabled == "true") {
-                                Some((http::StatusCode::MISDIRECTED_REQUEST, Vec::new()))
-                            } else {
-                                connect_refusal(
-                                    &security,
-                                    &advanced_rate_limiter,
-                                    &config,
-                                    &request,
-                                    host.as_deref(),
-                                    &path,
-                                    gate_route,
-                                    remote_addr,
-                                    &fingerprint,
-                                )
-                                .await
-                            };
+                        let post_quantum = conn_headers.pqc_enabled == "true";
+                        let pqc_refused = crate::pqc_policy::refuses(post_quantum);
+                        metrics
+                            .tls
+                            .hndl_posture()
+                            .record_shadow_gate(post_quantum, pqc_refused);
+                        let refusal = if pqc_refused {
+                            Some((http::StatusCode::MISDIRECTED_REQUEST, Vec::new()))
+                        } else {
+                            connect_refusal(
+                                &security,
+                                &advanced_rate_limiter,
+                                &config,
+                                &request,
+                                host.as_deref(),
+                                &path,
+                                gate_route,
+                                remote_addr,
+                                &fingerprint,
+                            )
+                            .await
+                        };
                         if let Some((status, extra)) = refusal {
                             log_connect(
                                 &request,

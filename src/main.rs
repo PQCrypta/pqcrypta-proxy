@@ -611,10 +611,13 @@ async fn run() -> anyhow::Result<()> {
         config.security.geoip_db_path.clone(),
         config.security.geoip_asn_db_path.clone(),
     );
+    let metrics_registry = Arc::new(metrics::MetricsRegistry::new());
+
     // The connection-rate limit waits STARTUP_GRACE before it counts: what
     // queued while this process started arrives at once (crate::inherited)
     let security_state = pqcrypta_proxy::security::SecurityState::new(&config)
         .with_audit_logger(audit_logger.clone())
+        .with_metrics(metrics_registry.clone())
         .with_startup_grace(pqcrypta_proxy::security::STARTUP_GRACE);
 
     // The connection limits every listener applies (see conn_limits.rs).
@@ -1185,10 +1188,8 @@ async fn run() -> anyhow::Result<()> {
             None
         };
 
-    // Create shared metrics registry
-    let metrics_registry = Arc::new(metrics::MetricsRegistry::new());
-
-    // Initialize TLS metrics
+    // Initialize TLS metrics (metrics_registry was created above so SecurityState
+    // can record gate-level PQC refusals from startup).
     metrics_registry
         .tls
         .set_pqc_status(tls_provider.is_pqc_enabled(), &config.pqc.preferred_kem);

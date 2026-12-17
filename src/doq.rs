@@ -170,14 +170,17 @@ fn decide(query: &[u8], in_early_data: bool, classical_refused: bool) -> Reply {
 /// `established` resolves when the handshake completes; `classical_refused`,
 /// whether the key-exchange policy refuses this connection's
 /// (`pqc_policy::refuses`).
+#[expect(clippy::too_many_arguments)]
 pub async fn serve(
     connection: quinn::Connection,
     established: impl std::future::Future<Output = bool> + Send + 'static,
     early_data: bool,
     classical_refused: bool,
+    pqc_post_quantum: bool,
     peer: IpAddr,
     service: Arc<Service>,
     limiter: Arc<AdvancedRateLimiter>,
+    metrics: Arc<crate::metrics::MetricsRegistry>,
 ) {
     // A stream opened before the handshake completed came in 0-RTT data
     let handshake_done = Arc::new(AtomicBool::new(!early_data));
@@ -196,6 +199,7 @@ pub async fn serve(
                     let connection = connection.clone();
                     let service = Arc::clone(&service);
                     let limiter = Arc::clone(&limiter);
+                    let metrics = Arc::clone(&metrics);
                     tokio::spawn(async move {
                         stream(
                             connection,
@@ -203,9 +207,11 @@ pub async fn serve(
                             recv,
                             in_early_data,
                             classical_refused,
+                            pqc_post_quantum,
                             peer,
                             service,
                             limiter,
+                            metrics,
                         )
                         .await;
                     });
@@ -235,9 +241,11 @@ async fn stream(
     mut recv: quinn::RecvStream,
     in_early_data: bool,
     classical_refused: bool,
+    pqc_post_quantum: bool,
     peer: IpAddr,
     service: Arc<Service>,
     limiter: Arc<AdvancedRateLimiter>,
+    metrics: Arc<crate::metrics::MetricsRegistry>,
 ) {
     let bytes = match tokio::time::timeout(QUERY_READ_TIMEOUT, recv.read_to_end(MAX_FRAMED)).await {
         Ok(Ok(bytes)) => bytes,
@@ -268,6 +276,27 @@ async fn stream(
     if !allowed(&limiter, peer).await {
         let _ = send.reset(quinn::VarInt::from_u32(DOQ_EXCESSIVE_LOAD));
         return;
+    }
+    metrics
+        .tls
+        .hndl_posture()
+        .record_shadow_gate(pqc_post_quantum, classical_refused);
+    if classical_refused {
+        metrics
+            .tls
+            .hndl_posture()
+            .record(&crate::hndl_posture::RequestPostureInput {
+                client_tls: true,
+                kex_group: None,
+                post_quantum: Some(pqc_post_quantum),
+                ech: None,
+                ja4: None,
+                configured_host: None,
+                configured_route: Some("doq"),
+                origin_configured_tls_mode: None,
+                origin_connected_leg: None,
+                enforced_refused: true,
+            });
     }
     let answer = match decide(query, in_early_data, classical_refused) {
         Reply::ProtocolError => {
