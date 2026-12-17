@@ -513,6 +513,21 @@ impl ResponseCache {
         if_none_match: Option<&str>,
         if_modified_since: Option<&str>,
     ) -> (CacheLookup, Option<Leading>) {
+        let (res, leading, _) = self
+            .lookup_with_steering(plan, method, path, if_none_match, if_modified_since, None)
+            .await;
+        (res, leading)
+    }
+
+    async fn lookup_with_steering(
+        &self,
+        plan: &CachePlan,
+        method: &Method,
+        path: &str,
+        if_none_match: Option<&str>,
+        if_modified_since: Option<&str>,
+        steering_wait: Option<Duration>,
+    ) -> (CacheLookup, Option<Leading>, bool) {
         let first = self.get_for(
             &plan.key,
             plan.credentialed,
@@ -520,18 +535,26 @@ impl ResponseCache {
             if_modified_since,
         );
         if !matches!(first, CacheLookup::Miss) {
-            return (first, None);
+            return (first, None, false);
         }
         let settings = self.collapse.read().clone();
-        if !settings.enabled
-            || !settings.methods.contains(method)
+        let collapse_enabled = settings.enabled || steering_wait.is_some();
+        let method_allowed = settings.methods.contains(method)
+            || (steering_wait.is_some() && matches!(*method, Method::GET | Method::HEAD));
+        if !collapse_enabled
+            || !method_allowed
             || settings
                 .exclude_paths
                 .iter()
                 .any(|p| path.starts_with(p.as_str()))
         {
-            return (first, None);
+            return (first, None, false);
         }
+        let wait_duration = match steering_wait {
+            Some(window) if settings.enabled => settings.wait.max(window),
+            Some(window) => window,
+            None => settings.wait,
+        };
         let joined = match self.inflight.entry(plan.key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(fetch) => {
                 let fetch = fetch.get();
@@ -541,7 +564,7 @@ impl ResponseCache {
             dashmap::mapref::entry::Entry::Vacant(free) => {
                 if *method != Method::GET {
                     // Only a GET's response is stored: a HEAD does not lead.
-                    return (first, None);
+                    return (first, None, false);
                 }
                 let (done, watch) = tokio::sync::watch::channel(());
                 free.insert(InFlight {
@@ -555,15 +578,16 @@ impl ResponseCache {
                         key: plan.key.clone(),
                         _done: done,
                     }),
+                    false,
                 );
             }
         };
         let Some((mut done, waiting)) = joined else {
-            return (first, None);
+            return (first, None, false);
         };
         waiting.fetch_add(1, Ordering::Relaxed);
         // `changed` ends with the fetch: the sender goes when it does.
-        let _ = tokio::time::timeout(settings.wait, done.changed()).await;
+        let _ = tokio::time::timeout(wait_duration, done.changed()).await;
         waiting.fetch_sub(1, Ordering::Relaxed);
         (
             self.get_for(
@@ -573,6 +597,7 @@ impl ResponseCache {
                 if_modified_since,
             ),
             None,
+            true,
         )
     }
 
@@ -588,15 +613,33 @@ impl ResponseCache {
         path: &str,
         request_headers: &HeaderMap,
     ) -> (Option<Response<Body>>, Option<Leading>) {
+        let (resp, leading, _) = self
+            .lookup_response_with_steering(plan, method, path, request_headers, None)
+            .await;
+        (resp, leading)
+    }
+
+    /// Same as [`Self::lookup_response`], with an optional transport-steering
+    /// wait window for constrained connections. The returned boolean is `true`
+    /// when this request waited on an in-flight `Leading` fetch.
+    pub async fn lookup_response_with_steering(
+        &self,
+        plan: &CachePlan,
+        method: &Method,
+        path: &str,
+        request_headers: &HeaderMap,
+        steering_wait: Option<Duration>,
+    ) -> (Option<Response<Body>>, Option<Leading>, bool) {
         let conditional =
             |name: HeaderName| request_headers.get(name).and_then(|v| v.to_str().ok());
-        let (found, leading) = self
-            .lookup(
+        let (found, leading, waited) = self
+            .lookup_with_steering(
                 plan,
                 method,
                 path,
                 conditional(header::IF_NONE_MATCH),
                 conditional(header::IF_MODIFIED_SINCE),
+                steering_wait,
             )
             .await;
         let stored = match found {
@@ -628,7 +671,7 @@ impl ResponseCache {
             )),
             CacheLookup::Miss => None,
         };
-        (stored, leading)
+        (stored, leading, waited)
     }
 
     /// Mark a background `stale-while-revalidate` refresh for `key` complete.
@@ -2841,5 +2884,157 @@ mod purge_tests {
         assert!(c.is_excluded_host("api.internal.local:443"));
         assert!(c.is_excluded_host("INTERNAL.LOCAL"));
         assert!(!c.is_excluded_host("notinternal.local"));
+    }
+
+    #[tokio::test]
+    async fn steering_coalesce_isolates_host_cookie_vary_and_shares_cacheable_get_head() {
+        let c = Arc::new(ResponseCache::new(ResponseCacheConfig {
+            enabled: true,
+            ..Default::default()
+        }));
+        c.configure_collapse(&crate::config::Http3Config {
+            coalescing_enabled: false,
+            ..Default::default()
+        });
+        let steering_wait = Some(Duration::from_millis(250));
+
+        // 1. Different hosts never coalesce even for identical paths.
+        let p_alpha = c
+            .plan(&Method::GET, &HeaderMap::new(), "alpha.test", "/item", None)
+            .unwrap();
+        let p_beta = c
+            .plan(&Method::GET, &HeaderMap::new(), "beta.test", "/item", None)
+            .unwrap();
+        let (r1, l1, w1) = c
+            .lookup_response_with_steering(
+                &p_alpha,
+                &Method::GET,
+                "/item",
+                &HeaderMap::new(),
+                steering_wait,
+            )
+            .await;
+        assert!(r1.is_none() && l1.is_some() && !w1);
+        let (r2, l2, w2) = c
+            .lookup_response_with_steering(
+                &p_beta,
+                &Method::GET,
+                "/item",
+                &HeaderMap::new(),
+                steering_wait,
+            )
+            .await;
+        assert!(r2.is_none() && l2.is_some() && !w2);
+        drop((l1, l2));
+
+        // 2. Credentialed requests whose origin response is uncacheable miss and fetch separately.
+        let mut h_alice = HeaderMap::new();
+        h_alice.insert(header::COOKIE, "session=alice".parse().unwrap());
+        let mut h_bob = HeaderMap::new();
+        h_bob.insert(header::COOKIE, "session=bob".parse().unwrap());
+        let p_alice = c
+            .plan(&Method::GET, &h_alice, "example.test", "/profile", None)
+            .unwrap();
+        let p_bob = c
+            .plan(&Method::GET, &h_bob, "example.test", "/profile", None)
+            .unwrap();
+        let (r_a, lead_a, _) = c
+            .lookup_response_with_steering(
+                &p_alice,
+                &Method::GET,
+                "/profile",
+                &h_alice,
+                steering_wait,
+            )
+            .await;
+        assert!(r_a.is_none());
+        let lead_a = lead_a.expect("alice leads");
+
+        let c_bob = Arc::clone(&c);
+        let bob_task = tokio::spawn(async move {
+            c_bob
+                .lookup_response_with_steering(
+                    &p_bob,
+                    &Method::GET,
+                    "/profile",
+                    &h_bob,
+                    steering_wait,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        // Origin responds without `public`/explicit lifetime -> not stored for cookie requests.
+        c.put_for(
+            &p_alice.key,
+            p_alice.credentialed,
+            200,
+            &[],
+            Bytes::from_static(b"alice"),
+        );
+        drop(lead_a);
+        let (bob_cached, _, _) = bob_task.await.unwrap();
+        assert!(
+            bob_cached.is_none(),
+            "bob must fetch his own uncacheable cookie response"
+        );
+
+        // 3. Public cacheable GET + HEAD share via Leading cleanly (HEAD receives empty body).
+        let p_pub = c
+            .plan(
+                &Method::GET,
+                &HeaderMap::new(),
+                "example.test",
+                "/pub",
+                None,
+            )
+            .unwrap();
+        let (pub_r, lead_pub, _) = c
+            .lookup_response_with_steering(
+                &p_pub,
+                &Method::GET,
+                "/pub",
+                &HeaderMap::new(),
+                steering_wait,
+            )
+            .await;
+        assert!(pub_r.is_none());
+        let lead_pub = lead_pub.expect("public GET leads");
+        let c_head = Arc::clone(&c);
+        let p_head = c
+            .plan(
+                &Method::HEAD,
+                &HeaderMap::new(),
+                "example.test",
+                "/pub",
+                None,
+            )
+            .unwrap();
+        let head_task = tokio::spawn(async move {
+            c_head
+                .lookup_response_with_steering(
+                    &p_head,
+                    &Method::HEAD,
+                    "/pub",
+                    &HeaderMap::new(),
+                    steering_wait,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        c.put_for(
+            &p_pub.key,
+            false,
+            200,
+            &[("cache-control".into(), "public, max-age=60".into())],
+            Bytes::from_static(b"shared-body"),
+        );
+        drop(lead_pub);
+        let (head_resp, _, head_waited) = head_task.await.unwrap();
+        assert!(head_waited);
+        let head_resp = head_resp.expect("HEAD should hit cached entry");
+        assert_eq!(
+            head_resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "11"
+        );
     }
 }

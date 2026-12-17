@@ -1804,6 +1804,35 @@ impl QuicListener {
             host.as_deref(),
         );
 
+        // Evaluate transport steering before cache lookup so constrained links can
+        // coalesce through the shared cache's canonical single-flight (`Leading`).
+        let path_telemetry = crate::transport_steering::PathTelemetry::from_quinn_connection(&quic);
+        let (steered_link, pool_steering_active) =
+            if let Some(pool_cfg) = config.backend_pools.get(&route.backend) {
+                let has_canary = pool_cfg.canary.as_ref().is_some_and(|c| c.enabled)
+                    || pool_cfg.servers.iter().any(|s| s.canary);
+                let has_affinity = pool_cfg.affinity != crate::config::AffinityMode::None;
+                let has_custom_weights = pool_cfg
+                    .servers
+                    .iter()
+                    .any(|s| s.weight != 100 && s.weight != 1);
+                crate::transport_steering::shared().evaluate_path(
+                    &path_telemetry,
+                    &pool_cfg.algorithm,
+                    has_canary,
+                    has_affinity,
+                    has_custom_weights,
+                )
+            } else if crate::transport_steering::shared().config().enabled {
+                (
+                    path_telemetry.classify(&crate::transport_steering::shared().config()),
+                    false,
+                )
+            } else {
+                (crate::transport_steering::LinkClass::Unknown, false)
+            };
+        let steering_wait = crate::transport_steering::shared().coalescing_wait(steered_link);
+
         // Shared response cache lookup (GET / HEAD), using the same lookup and
         // compression pipeline as the TCP listener.
         let cache_plan = cache.plan(
@@ -1816,9 +1845,18 @@ impl QuicListener {
         let leading: Option<crate::cache::Leading> = if let Some(plan) =
             cache_plan.as_ref().filter(|plan| plan.lookup)
         {
-            let (cached, leading) = cache
-                .lookup_response(plan, request.method(), &path, request.headers())
+            let (cached, leading, coalesced) = cache
+                .lookup_response_with_steering(
+                    plan,
+                    request.method(),
+                    &path,
+                    request.headers(),
+                    steering_wait,
+                )
                 .await;
+            if coalesced && steering_wait.is_some() {
+                crate::transport_steering::shared().record_coalesced_request();
+            }
             if let Some(mut response) = cached {
                 if response
                     .extensions()
@@ -1928,9 +1966,6 @@ impl QuicListener {
         };
 
         // Pool-aware backend selection on cache miss, matching the TCP listener order.
-        let path_telemetry = crate::transport_steering::PathTelemetry::from_quinn_connection(&quic);
-        let (mut steered_link, mut pool_steering_active) =
-            (crate::transport_steering::LinkClass::Unknown, false);
         let mut pool_slot: Option<crate::load_balancer::ConnectionSlot> = None;
         let mut pool_choice: Option<(Arc<crate::load_balancer::BackendPool>, SelectionContext)> =
             None;
@@ -1940,25 +1975,6 @@ impl QuicListener {
             Option<Arc<crate::load_balancer::BackendServer>>,
         ) = {
             if let Some(pool) = load_balancer.get_pool(&route.backend) {
-                if let Some(pool_cfg) = config.backend_pools.get(&route.backend) {
-                    let has_canary = pool_cfg.canary.as_ref().is_some_and(|c| c.enabled)
-                        || pool_cfg.servers.iter().any(|s| s.canary);
-                    let has_affinity = pool_cfg.affinity != crate::config::AffinityMode::None;
-                    let has_custom_weights = pool_cfg
-                        .servers
-                        .iter()
-                        .any(|s| s.weight != 100 && s.weight != 1);
-                    let (link, eligible) = crate::transport_steering::shared().evaluate_path(
-                        &path_telemetry,
-                        &pool_cfg.algorithm,
-                        has_canary,
-                        has_affinity,
-                        has_custom_weights,
-                    );
-                    steered_link = link;
-                    pool_steering_active =
-                        eligible && link == crate::transport_steering::LinkClass::Constrained;
-                }
                 let ctx = SelectionContext::for_request(
                     &pool,
                     &load_balancer.cookie_config,
@@ -2232,44 +2248,6 @@ impl QuicListener {
         let request_body_len = request_body.len() as u64;
 
         let backend_start = std::time::Instant::now();
-        let mut coalesce_leader: Option<crate::transport_steering::CoalesceLeader> = None;
-        if pool_steering_active
-            && matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
-        {
-            match crate::transport_steering::shared()
-                .coalesce_flight(&path_with_query, steered_link)
-            {
-                crate::transport_steering::CoalesceFlight::Bypass => {}
-                crate::transport_steering::CoalesceFlight::Leader(leader) => {
-                    coalesce_leader = Some(leader);
-                }
-                crate::transport_steering::CoalesceFlight::Waiter(mut rx) => {
-                    let wait_ms = crate::transport_steering::shared()
-                        .config()
-                        .coalesce_window_ms
-                        .max(50);
-                    let got = tokio::time::timeout(
-                        std::time::Duration::from_millis(wait_ms),
-                        rx.wait_for(|v| v.is_some()),
-                    )
-                    .await;
-                    let outcome_opt = got
-                        .ok()
-                        .and_then(Result::ok)
-                        .and_then(|guard| guard.clone());
-                    if let Some(outcome) = outcome_opt {
-                        let mut builder = http::Response::builder().status(outcome.status);
-                        for (k, v) in &outcome.headers {
-                            builder = builder.header(k, v);
-                        }
-                        if let Ok(resp) = builder.body(axum::body::Body::from(outcome.body)) {
-                            let _ = send_h3_response(&mut stream, resp).await?;
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
         // Kept for another member of a pool, should the first be unreachable
         let headers_again = pool_choice.as_ref().map(|_| headers.clone());
         let mut proxied = backend_pool
@@ -2370,9 +2348,6 @@ impl QuicListener {
                 if let Some(stale) = cache_plan.as_ref().filter(|p| p.lookup).and_then(|p| {
                     cache.lookup_stale_on_error(&p.key, *request.method() == http::Method::HEAD)
                 }) {
-                    if let Some(leader) = coalesce_leader.take() {
-                        leader.finish(None);
-                    }
                     let _ = send_h3_response(&mut stream, stale).await?;
                     return Ok(());
                 }
@@ -2380,9 +2355,6 @@ impl QuicListener {
             }
             Ok(r) => r,
             Err(e) => {
-                if let Some(leader) = coalesce_leader.take() {
-                    leader.finish(None);
-                }
                 if let Some(stale) = cache_plan.as_ref().filter(|p| p.lookup).and_then(|p| {
                     cache.lookup_stale_on_error(&p.key, *request.method() == http::Method::HEAD)
                 }) {
@@ -2600,22 +2572,6 @@ impl QuicListener {
                 )
             })?;
             axum::body::Body::from(stripped)
-        } else if let Some(leader) = coalesce_leader.take() {
-            let whole = http_body_util::Limited::new(stream_body, crate::json_strip::MAX_BYTES)
-                .collect()
-                .await
-                .map_err(|e| {
-                    body_failed();
-                    anyhow::anyhow!("Failed to read coalesced response body: {}", e)
-                })?
-                .to_bytes();
-            backend_lease.release();
-            leader.finish(Some(crate::transport_steering::CoalescedOutcome {
-                status: stream_status,
-                headers: stream_headers.clone(),
-                body: whole.clone(),
-            }));
-            axum::body::Body::from(whole)
         } else {
             let leased = crate::backend_client::ReleaseOnEnd::new(stream_body, backend_lease);
             axum::body::Body::new(crate::http_listener::HeldBody {
