@@ -58,7 +58,7 @@ the client certificate; with `hmac_secret`, a signed request; `GET` of the three
 | `/moq/tracks` | GET | Tracks the relay holds: Largest Object, publishers, subscribers, cached bytes |
 | `/moq/namespaces` | GET | Namespaces publishers advertise (serialized form, draft-ietf-moq-transport section 8.8) |
 | `/pqc/posture` | GET | End-to-end HNDL exposure posture, configured vs connected origin telemetry, and shadow PQC enforcement report |
-| `/pqc/shadow/reset` | POST | Reset accumulated HNDL posture and shadow enforcement counters |
+| `/pqc/shadow/reset` | POST | Restart the `/pqc/posture` report window (`since_unix`) while leaving `/metrics` counters monotonic |
 
 ### Example
 

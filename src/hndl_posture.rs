@@ -727,12 +727,20 @@ impl HndlPostureTracker {
         *self.policy_override.write() = policy;
     }
 
+    /// Borrow the active policy (`policy_override` guard if set, otherwise `ACTIVE_POLICY.load()`).
+    fn with_policy<R>(&self, f: impl FnOnce(&PqcShadowPolicy) -> R) -> R {
+        let guard = self.policy_override.read();
+        if let Some(p) = guard.as_ref() {
+            return f(p);
+        }
+        drop(guard);
+        let active = ACTIVE_POLICY.load();
+        f(&active)
+    }
+
     /// Read the active policy (instance override if set, otherwise process-wide config).
     pub fn policy(&self) -> PqcShadowPolicy {
-        if let Some(p) = self.policy_override.read().as_ref() {
-            return p.clone();
-        }
-        current_policy()
+        self.with_policy(Clone::clone)
     }
 
     /// Record the exact enforcement shadow verdict at the gate where
@@ -764,7 +772,6 @@ impl HndlPostureTracker {
 
     /// Evaluate and record a single request's posture (grades, exposure, origin leg, cohorts).
     pub fn record(&self, input: &RequestPostureInput<'_>) -> RequestPostureVerdict {
-        let policy = self.policy();
         let kex_group = input.kex_group.map(str::trim).filter(|s| !s.is_empty());
         let ech = input.ech.map(str::trim).filter(|s| !s.is_empty());
         let ech_accepted = ech.is_some_and(|e| e.eq_ignore_ascii_case("accepted"));
@@ -802,27 +809,30 @@ impl HndlPostureTracker {
             input.client_tls && crate::pqc_policy::would_refuse(measured_pq.unwrap_or(false));
 
         // 2. Stricter candidate policy (informational; NOT enforced by `downgrade_action`).
-        let candidate_reason = if !policy.enabled {
-            None
-        } else if !input.client_tls {
-            Some(CandidateBlockReason::PlaintextEdge)
-        } else if measured_pq.is_none() {
-            Some(CandidateBlockReason::UnmeasuredKex)
-        } else if policy.require_pq_kem && measured_pq != Some(true) {
-            Some(CandidateBlockReason::MissingPqKem)
-        } else if policy.require_pq_kem
-            && nist_level.is_some_and(|lvl| lvl < policy.min_security_level)
-        {
-            Some(CandidateBlockReason::InsufficientSecurityLevel)
-        } else if policy.require_ech && !ech_accepted {
-            Some(CandidateBlockReason::MissingEch)
-        } else if policy.require_origin_tls
-            && origin_connected.is_some_and(|l| !l.is_quantum_safe())
-        {
-            Some(CandidateBlockReason::OriginGap)
-        } else {
-            None
-        };
+        let (policy_enabled, candidate_reason) = self.with_policy(|policy| {
+            let reason = if !policy.enabled {
+                None
+            } else if !input.client_tls {
+                Some(CandidateBlockReason::PlaintextEdge)
+            } else if measured_pq.is_none() {
+                Some(CandidateBlockReason::UnmeasuredKex)
+            } else if policy.require_pq_kem && measured_pq != Some(true) {
+                Some(CandidateBlockReason::MissingPqKem)
+            } else if policy.require_pq_kem
+                && nist_level.is_some_and(|lvl| lvl < policy.min_security_level)
+            {
+                Some(CandidateBlockReason::InsufficientSecurityLevel)
+            } else if policy.require_ech && !ech_accepted {
+                Some(CandidateBlockReason::MissingEch)
+            } else if policy.require_origin_tls
+                && origin_connected.is_some_and(|l| !l.is_quantum_safe())
+            {
+                Some(CandidateBlockReason::OriginGap)
+            } else {
+                None
+            };
+            (policy.enabled, reason)
+        });
         let candidate_would_block = candidate_reason.is_some();
 
         // Update both windowed counters and monotonic Prometheus atomics.
@@ -932,7 +942,7 @@ impl HndlPostureTracker {
             }
         }
 
-        if policy.enabled {
+        if policy_enabled {
             if let Some(reason) = candidate_reason {
                 self.window.cand_would_block.fetch_add(1, Ordering::Relaxed);
                 match reason {
