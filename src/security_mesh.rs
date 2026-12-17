@@ -1022,7 +1022,7 @@ fn build_mtls_quic_configs(
         .with_single_cert(certs.clone(), key.clone_key())
         .map_err(|e| anyhow::anyhow!("mesh server cert/key: {e}"))?;
     server_tls.alpn_protocols = vec![ALPN.to_vec()];
-    let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls)
+    let quic_server = crate::tls::quic_server_config(server_tls)
         .map_err(|e| anyhow::anyhow!("mesh QUIC server config: {e}"))?;
 
     let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -1032,7 +1032,7 @@ fn build_mtls_quic_configs(
         .with_client_auth_cert(certs, key)
         .map_err(|e| anyhow::anyhow!("mesh client cert/key: {e}"))?;
     client_tls.alpn_protocols = vec![ALPN.to_vec()];
-    let quic_client = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls)
+    let quic_client = crate::tls::quic_client_config(client_tls)
         .map_err(|e| anyhow::anyhow!("mesh QUIC client config: {e}"))?;
 
     Ok((
