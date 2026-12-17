@@ -57,6 +57,12 @@ pub const MAX_ENVELOPE_BYTES: usize = 48 * 1024;
 const MAX_SIG_BYTES: usize = 4096;
 const DEFAULT_TTL_SECS: u64 = 300;
 const SWEEP_GAP: Duration = Duration::from_secs(30);
+const MESH_STOP_RATE_LIMITED: u32 = 1;
+const MESH_STOP_STREAM_REJECTED: u32 = 2;
+const MESH_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const MESH_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const MESH_PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const MESH_PEER_QUEUE_DEPTH: usize = 32;
 
 static SHARED: LazyLock<SecurityMesh> = LazyLock::new(SecurityMesh::new);
 
@@ -749,31 +755,7 @@ impl SecurityMesh {
                         let sec = rx_sec.clone();
                         tokio::spawn(async move {
                             let Ok(conn) = connecting.await else { return };
-                            let peer_id_opt = {
-                                let peers = SHARED.peer_pubkeys.read();
-                                authenticated_peer_id(&conn, &peers)
-                            };
-                            let Some(peer_id) = peer_id_opt else {
-                                conn.close(0u32.into(), b"missing-peer-id");
-                                return;
-                            };
-                            while let Ok(mut recv) = conn.accept_uni().await {
-                                // Enforce rate budget on the authenticated peer BEFORE parsing.
-                                if !SHARED.check_authenticated_peer_rate(&peer_id) {
-                                    continue;
-                                }
-                                let Ok(buf) = recv.read_to_end(MAX_ENVELOPE_BYTES + 1).await else {
-                                    continue;
-                                };
-                                if let Ok(env) = parse_envelope(&buf) {
-                                    let _ = SHARED.verify_and_apply(
-                                        &env,
-                                        Some(&peer_id),
-                                        unix_now(),
-                                        &sec,
-                                    );
-                                }
-                            }
+                            serve_peer_connection(self, conn, sec).await;
                         });
                     }
                 }
@@ -783,7 +765,21 @@ impl SecurityMesh {
         let tx_endpoint = endpoint;
         let sync_interval = Duration::from_millis(cfg.sync_interval_ms.max(25));
         let server_name = cfg.server_name.clone();
-        let peer_conns: Arc<DashMap<SocketAddr, quinn::Connection>> = Arc::new(DashMap::new());
+        let peer_queues: Vec<tokio::sync::mpsc::Sender<bytes::Bytes>> = peer_addrs
+            .iter()
+            .map(|&peer| {
+                let (tx, rx) = tokio::sync::mpsc::channel(MESH_PEER_QUEUE_DEPTH);
+                tokio::spawn(run_peer_sender(
+                    peer,
+                    tx_endpoint.clone(),
+                    client_cfg.clone(),
+                    server_name.clone(),
+                    rx,
+                    shutdown.clone(),
+                ));
+                tx
+            })
+            .collect();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(sync_interval);
             loop {
@@ -803,39 +799,123 @@ impl SecurityMesh {
                 let Some(payload) = self.build_signed_wire_frame(batch, unix_now()) else {
                     continue;
                 };
-                for &peer in &peer_addrs {
-                    let conn_opt = peer_conns
-                        .get(&peer)
-                        .filter(|c| c.close_reason().is_none())
-                        .map(|c| c.clone());
-                    let conn = match conn_opt {
-                        Some(c) => c,
-                        None => {
-                            let Ok(connecting) =
-                                tx_endpoint.connect_with(client_cfg.clone(), peer, &server_name)
-                            else {
-                                continue;
-                            };
-                            let Ok(new_conn) = connecting.await else {
-                                continue;
-                            };
-                            peer_conns.insert(peer, new_conn.clone());
-                            new_conn
-                        }
-                    };
-                    if let Ok(mut send) = conn.open_uni().await {
-                        if send.write_all(&payload).await.is_ok() {
-                            let _ = send.finish();
-                        }
-                    } else {
-                        peer_conns.remove(&peer);
-                    }
+                let frame = bytes::Bytes::from(payload);
+                for tx in &peer_queues {
+                    let _ = tx.try_send(frame.clone());
                 }
                 self.metrics.envelopes_sent.fetch_add(1, Ordering::Relaxed);
             }
         });
 
         Ok(())
+    }
+}
+
+async fn serve_peer_connection(
+    mesh: &SecurityMesh,
+    conn: quinn::Connection,
+    security: Arc<SecurityState>,
+) {
+    let peer_id_opt = {
+        let peers = mesh.peer_pubkeys.read();
+        authenticated_peer_id(&conn, &peers)
+    };
+    let Some(peer_id) = peer_id_opt else {
+        conn.close(0u32.into(), b"missing-peer-id");
+        return;
+    };
+    while let Ok(mut recv) = conn.accept_uni().await {
+        // Enforce rate budget on the authenticated peer BEFORE reading/parsing and
+        // stop over-budget streams so flow-control stream credit returns at once.
+        if !mesh.check_authenticated_peer_rate(&peer_id) {
+            let _ = recv.stop(quinn::VarInt::from_u32(MESH_STOP_RATE_LIMITED));
+            continue;
+        }
+        let read_res = tokio::time::timeout(
+            MESH_STREAM_READ_TIMEOUT,
+            recv.read_to_end(MAX_ENVELOPE_BYTES + 1),
+        )
+        .await;
+        let Ok(Ok(buf)) = read_res else {
+            let _ = recv.stop(quinn::VarInt::from_u32(MESH_STOP_STREAM_REJECTED));
+            continue;
+        };
+        if let Ok(env) = parse_envelope(&buf) {
+            let _ = mesh.verify_and_apply(&env, Some(&peer_id), unix_now(), &security);
+        }
+    }
+}
+
+async fn send_frame_to_peer(
+    endpoint: &quinn::Endpoint,
+    client_cfg: &quinn::ClientConfig,
+    peer: SocketAddr,
+    server_name: &str,
+    cached_conn: &mut Option<quinn::Connection>,
+    payload: &[u8],
+) -> bool {
+    if cached_conn
+        .as_ref()
+        .is_some_and(|c| c.close_reason().is_some())
+    {
+        *cached_conn = None;
+    }
+    let conn = if let Some(c) = cached_conn.clone() {
+        c
+    } else {
+        let Ok(connecting) = endpoint.connect_with(client_cfg.clone(), peer, server_name) else {
+            return false;
+        };
+        let Ok(Ok(new_conn)) = tokio::time::timeout(MESH_PEER_CONNECT_TIMEOUT, connecting).await
+        else {
+            return false;
+        };
+        *cached_conn = Some(new_conn.clone());
+        new_conn
+    };
+    let wrote = tokio::time::timeout(MESH_PEER_WRITE_TIMEOUT, async {
+        let mut send = conn.open_uni().await?;
+        send.write_all(payload).await?;
+        send.finish()?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
+    match wrote {
+        Ok(Ok(())) => true,
+        _ => {
+            *cached_conn = None;
+            false
+        }
+    }
+}
+
+async fn run_peer_sender(
+    peer: SocketAddr,
+    endpoint: quinn::Endpoint,
+    client_cfg: quinn::ClientConfig,
+    server_name: String,
+    mut rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    mut shutdown: watch::Receiver<()>,
+) {
+    let mut cached_conn = None;
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            next = rx.recv() => match next {
+                Some(f) => f,
+                None => break,
+            }
+        };
+        let _ = send_frame_to_peer(
+            &endpoint,
+            &client_cfg,
+            peer,
+            &server_name,
+            &mut cached_conn,
+            &frame,
+        )
+        .await;
     }
 }
 
@@ -1205,5 +1285,260 @@ mod tests {
             &configured
         )
         .is_none());
+    }
+
+    struct MeshNodeMaterial {
+        ca_path: PathBuf,
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        signing_key_path: PathBuf,
+        pubkey_hex: String,
+    }
+
+    fn write_mesh_test_nodes(
+        dir: &std::path::Path,
+        node_ids: &[&str],
+    ) -> HashMap<String, MeshNodeMaterial> {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let ca_path = dir.join("mesh-ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+        let mut nodes = HashMap::new();
+        for &node_id in node_ids {
+            let leaf_key = rcgen::KeyPair::generate().unwrap();
+            let mut leaf_params = rcgen::CertificateParams::new(vec![
+                node_id.to_string(),
+                "mesh.pqcrypta.internal".to_string(),
+            ])
+            .unwrap();
+            leaf_params
+                .subject_alt_names
+                .push(rcgen::SanType::IpAddress(
+                    std::net::Ipv4Addr::LOCALHOST.into(),
+                ));
+            let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+            let cert_path = dir.join(format!("{node_id}.pem"));
+            let key_path = dir.join(format!("{node_id}.key"));
+            std::fs::write(&cert_path, leaf_cert.pem()).unwrap();
+            std::fs::write(&key_path, leaf_key.serialize_pem()).unwrap();
+
+            let kp = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+            let pkcs8 = kp.to_pkcs8v1().unwrap();
+            let signing_key_path = dir.join(format!("{node_id}.mldsa65"));
+            std::fs::write(&signing_key_path, pkcs8.as_ref()).unwrap();
+
+            let pubkey_hex = hex::encode(kp.public_key().as_ref());
+
+            nodes.insert(
+                node_id.to_string(),
+                MeshNodeMaterial {
+                    ca_path: ca_path.clone(),
+                    cert_path,
+                    key_path,
+                    signing_key_path,
+                    pubkey_hex,
+                },
+            );
+        }
+        nodes
+    }
+
+    #[tokio::test]
+    async fn over_budget_streams_return_flow_control_credit_and_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = write_mesh_test_nodes(dir.path(), &["pop-rx", "pop-tx"]);
+        let rx_mat = &nodes["pop-rx"];
+        let tx_mat = &nodes["pop-tx"];
+
+        let rx_mesh: &'static SecurityMesh = Box::leak(Box::new(SecurityMesh::new()));
+        let mut rx_peers = HashMap::new();
+        rx_peers.insert("pop-tx".to_string(), tx_mat.pubkey_hex.clone());
+        let rx_cfg = SecurityMeshConfig {
+            enabled: true,
+            node_id: "pop-rx".to_string(),
+            ca_cert_path: Some(rx_mat.ca_path.clone()),
+            cert_path: Some(rx_mat.cert_path.clone()),
+            key_path: Some(rx_mat.key_path.clone()),
+            signing_key_path: Some(rx_mat.signing_key_path.clone()),
+            peer_public_keys: rx_peers,
+            max_updates_per_peer_per_sec: 2,
+            max_clock_skew_secs: 60,
+            ..SecurityMeshConfig::default()
+        };
+        rx_mesh.configure(&rx_cfg);
+
+        let (mut server_cfg, _) = build_mtls_quic_configs(&rx_cfg).unwrap();
+        let mut transport = quinn::TransportConfig::default();
+        // Only 4 uni streams allowed in flight at once: without `recv.stop(..)`,
+        // over-budget streams would exhaust credit immediately and wedge `open_uni`.
+        transport.max_concurrent_uni_streams(4u32.into());
+        server_cfg.transport_config(Arc::new(transport));
+
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let sec = Arc::new(SecurityState::new(&ProxyConfig::default()));
+        let sec_rx = Arc::clone(&sec);
+        let srv_task = tokio::spawn(async move {
+            if let Some(connecting) = server_ep.accept().await {
+                if let Ok(conn) = connecting.await {
+                    serve_peer_connection(rx_mesh, conn, sec_rx).await;
+                }
+            }
+        });
+
+        let tx_cfg = SecurityMeshConfig {
+            enabled: true,
+            node_id: "pop-tx".to_string(),
+            ca_cert_path: Some(tx_mat.ca_path.clone()),
+            cert_path: Some(tx_mat.cert_path.clone()),
+            key_path: Some(tx_mat.key_path.clone()),
+            signing_key_path: Some(tx_mat.signing_key_path.clone()),
+            ..SecurityMeshConfig::default()
+        };
+        let tx_mesh = SecurityMesh::new();
+        tx_mesh.configure(&tx_cfg);
+        let (_, client_cfg) = build_mtls_quic_configs(&tx_cfg).unwrap();
+        let client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let conn = client_ep
+            .connect_with(client_cfg, server_addr, "mesh.pqcrypta.internal")
+            .unwrap()
+            .await
+            .unwrap();
+
+        // Burst 20 streams against a max_concurrent_uni_streams=4 endpoint (2/s budget):
+        // if over-budget streams leaked credit, stream #5..#20 would stall indefinitely.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for _ in 0..20 {
+                let mut send = conn.open_uni().await.unwrap();
+                let _ = send.write_all(b"burst").await;
+                let _ = send.finish();
+            }
+        })
+        .await
+        .expect("stream credits must be returned immediately via recv.stop");
+
+        // Wait for the 1s rate window to reset, then confirm valid delta still succeeds.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let test_ip: IpAddr = "203.0.113.88".parse().unwrap();
+        let frame = tx_mesh
+            .build_signed_wire_frame(
+                vec![MeshDelta::IpBlock {
+                    ip: test_ip,
+                    reason: "waf".into(),
+                    ttl_secs: 60,
+                    detail: None,
+                }],
+                unix_now(),
+            )
+            .unwrap();
+        let mut send = conn.open_uni().await.unwrap();
+        send.write_all(&frame).await.unwrap();
+        send.finish().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sec.is_blocked(&test_ip).is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "healthy stream after rate-limit recovery was not applied"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        conn.close(0u32.into(), b"done");
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unreachable_peer_does_not_delay_healthy_peer_propagation() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = write_mesh_test_nodes(dir.path(), &["pop-tx", "pop-healthy"]);
+        let tx_mat = &nodes["pop-tx"];
+        let rx_mat = &nodes["pop-healthy"];
+
+        // Reserve a UDP port for the healthy receiver, plus hold a silent blackhole
+        // UDP socket first in `peers` so the dead peer cannot fast-fail via ICMP.
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+        let probe_rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let healthy_addr = probe_rx.local_addr().unwrap();
+        drop(probe_rx);
+        let probe_tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender_addr = probe_tx.local_addr().unwrap();
+        drop(probe_tx);
+
+        let rx_mesh: &'static SecurityMesh = Box::leak(Box::new(SecurityMesh::new()));
+        let mut rx_peers = HashMap::new();
+        rx_peers.insert("pop-tx".to_string(), tx_mat.pubkey_hex.clone());
+        rx_mesh.configure(&SecurityMeshConfig {
+            enabled: true,
+            node_id: "pop-healthy".to_string(),
+            bind_addr: healthy_addr.to_string(),
+            ca_cert_path: Some(rx_mat.ca_path.clone()),
+            cert_path: Some(rx_mat.cert_path.clone()),
+            key_path: Some(rx_mat.key_path.clone()),
+            signing_key_path: Some(rx_mat.signing_key_path.clone()),
+            peer_public_keys: rx_peers,
+            max_clock_skew_secs: 60,
+            ..SecurityMeshConfig::default()
+        });
+        let (rx_stop_tx, rx_stop_rx) = watch::channel(());
+        let rx_sec = Arc::new(SecurityState::new(&ProxyConfig::default()));
+        rx_mesh.start(Arc::clone(&rx_sec), rx_stop_rx).unwrap();
+
+        let tx_mesh: &'static SecurityMesh = Box::leak(Box::new(SecurityMesh::new()));
+        let mut tx_peers = HashMap::new();
+        tx_peers.insert("pop-healthy".to_string(), rx_mat.pubkey_hex.clone());
+        tx_mesh.configure(&SecurityMeshConfig {
+            enabled: true,
+            node_id: "pop-tx".to_string(),
+            bind_addr: sender_addr.to_string(),
+            // Unreachable peer deliberately comes BEFORE the healthy peer.
+            peers: vec![blackhole_addr.to_string(), healthy_addr.to_string()],
+            ca_cert_path: Some(tx_mat.ca_path.clone()),
+            cert_path: Some(tx_mat.cert_path.clone()),
+            key_path: Some(tx_mat.key_path.clone()),
+            signing_key_path: Some(tx_mat.signing_key_path.clone()),
+            peer_public_keys: tx_peers,
+            sync_interval_ms: 25,
+            max_clock_skew_secs: 60,
+            ..SecurityMeshConfig::default()
+        });
+        let (tx_stop_tx, tx_stop_rx) = watch::channel(());
+        let tx_sec = Arc::new(SecurityState::new(&ProxyConfig::default()));
+        tx_mesh.start(tx_sec, tx_stop_rx).unwrap();
+
+        let blocked_ip: IpAddr = "198.51.100.201".parse().unwrap();
+        let started = Instant::now();
+        tx_mesh.queue_delta(MeshDelta::IpBlock {
+            ip: blocked_ip,
+            reason: "flood".into(),
+            ttl_secs: 30,
+            detail: None,
+        });
+
+        let deadline = started + Duration::from_millis(1200);
+        while rx_sec.is_blocked(&blocked_ip).is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "healthy peer delayed past 1.2s by preceding unreachable peer (connect timeout {:?})",
+                MESH_PEER_CONNECT_TIMEOUT
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(started.elapsed() < MESH_PEER_CONNECT_TIMEOUT);
+
+        let _ = tx_stop_tx.send(());
+        let _ = rx_stop_tx.send(());
+        drop(blackhole);
     }
 }
