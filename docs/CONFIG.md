@@ -1311,6 +1311,29 @@ one (`[logging] level` and `format`), which wins over the built-in default.
 
 ## See Also
 
+```toml
+[security_mesh]
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | bool | `false` | Enable the authenticated QUIC security gossip mesh (restart required on change) |
+| `node_id` | string | `"edge-1"` | Unique identifier for this node (`origin_node`) |
+| `bind_addr` | string | `"127.0.0.1:9443"` | Local UDP socket address for the mesh mTLS QUIC listener (restart required) |
+| `peers` | array[string] | `[]` | Explicit list of peer `ip:port` socket addresses (restart required) |
+| `ca_cert_path` | string | `null` | Dedicated mesh CA certificate path (separate from `[tls]`, restart required) |
+| `cert_path` | string | `null` | Dedicated mesh node certificate path (separate from `[tls]`, restart required) |
+| `key_path` | string | `null` | Dedicated mesh node private key path (separate from `[tls]`, restart required) |
+| `server_name` | string | `"mesh.pqcrypta.internal"` | Expected TLS server name when dialing peers over mTLS QUIC |
+| `signing_key_path` | string | `null` | Path to this node's PKCS#8 ML-DSA-65 envelope signing key (restart required) |
+| `peer_public_keys` | object | `{}` | Map of `node_id` to hex-encoded ML-DSA-65 public key for envelope verification |
+| `max_clock_skew_secs` | u64 | `10` | Maximum allowed clock skew in seconds for incoming envelopes |
+| `max_remote_ttl_secs` | u64 | `300` | Maximum lifetime in seconds for any remote IP block |
+| `max_updates_per_peer_per_sec` | u32 | `100` | Per-peer envelope rate budget per 1-second window |
+| `sync_interval_ms` | u64 | `250` | Batch flush interval in milliseconds |
+
+---
+
 - [example-config.toml](../config/example-config.toml) - Complete example with all options
 - [SECURITY.md](SECURITY.md) - Security hardening guide
 - [README.md](../README.md) - Quick start guide

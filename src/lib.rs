@@ -199,6 +199,7 @@ pub mod route_gate;
 pub mod secret_source;
 pub mod secure_random;
 pub mod security;
+pub mod security_mesh;
 pub mod service_notify;
 pub mod speedtest;
 pub mod speedtest_budget;

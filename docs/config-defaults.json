@@ -464,6 +464,22 @@
     },
     "zero_trust_mode": false
   },
+  "security_mesh": {
+    "bind_addr": "127.0.0.1:9443",
+    "ca_cert_path": null,
+    "cert_path": null,
+    "enabled": false,
+    "key_path": null,
+    "max_clock_skew_secs": 10,
+    "max_remote_ttl_secs": 300,
+    "max_updates_per_peer_per_sec": 100,
+    "node_id": "edge-1",
+    "peer_public_keys": {},
+    "peers": [],
+    "server_name": "mesh.pqcrypta.internal",
+    "signing_key_path": null,
+    "sync_interval_ms": 250
+  },
   "server": {
     "ack_eliciting_threshold": 1,
     "ack_piggyback": true,

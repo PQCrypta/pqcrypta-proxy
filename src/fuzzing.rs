@@ -159,3 +159,8 @@ pub fn moq_control(data: &[u8]) {
 pub fn moq_data(data: &[u8]) {
     crate::moq::check::data(data);
 }
+
+/// Signed security mesh envelope parser ([`crate::security_mesh::parse_envelope`]).
+pub fn mesh_envelope(data: &[u8]) {
+    let _ = crate::security_mesh::parse_envelope(data);
+}

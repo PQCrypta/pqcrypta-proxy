@@ -243,6 +243,9 @@ pub struct ProxyConfig {
     /// listener and at a WebTransport path
     #[serde(default)]
     pub moq: MoqConfig,
+    /// Authenticated QUIC security gossip mesh (`[security_mesh]`, off by default)
+    #[serde(default)]
+    pub security_mesh: crate::security_mesh::SecurityMeshConfig,
 }
 
 /// Current config schema version supported by this binary
@@ -942,6 +945,7 @@ impl Default for ProxyConfig {
             doh: DohConfig::default(),
             doq: DoqConfig::default(),
             moq: MoqConfig::default(),
+            security_mesh: crate::security_mesh::SecurityMeshConfig::default(),
         }
     }
 }
@@ -5556,6 +5560,61 @@ impl ProxyConfig {
                 "pqc.downgrade_action = \"{}\" is not one of \"allow\", \"log\", \"block\"",
                 self.pqc.downgrade_action
             ));
+        }
+
+        if self.security_mesh.enabled {
+            if self.security_mesh.node_id.trim().is_empty() {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.node_id must not be empty when security_mesh.enabled = true"
+                ));
+            }
+            if self
+                .security_mesh
+                .bind_addr
+                .parse::<std::net::SocketAddr>()
+                .is_err()
+            {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.bind_addr '{}' is not a valid socket address",
+                    self.security_mesh.bind_addr
+                ));
+            }
+            if self.security_mesh.peers.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.peers must list at least one peer when security_mesh.enabled = true"
+                ));
+            }
+            for peer in &self.security_mesh.peers {
+                if peer.parse::<std::net::SocketAddr>().is_err() {
+                    return Err(anyhow::anyhow!(
+                        "security_mesh.peers entry '{}' is not a valid socket address",
+                        peer
+                    ));
+                }
+            }
+            if self.security_mesh.ca_cert_path.is_none()
+                || self.security_mesh.cert_path.is_none()
+                || self.security_mesh.key_path.is_none()
+            {
+                return Err(anyhow::anyhow!(
+                    "security_mesh requires ca_cert_path, cert_path, and key_path for mutual TLS authentication"
+                ));
+            }
+            if self.security_mesh.signing_key_path.is_none() {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.signing_key_path must be configured when security_mesh.enabled = true"
+                ));
+            }
+            if self.security_mesh.max_remote_ttl_secs == 0 {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.max_remote_ttl_secs must be >= 1 (remote blocks are always time-limited)"
+                ));
+            }
+            if self.security_mesh.max_updates_per_peer_per_sec == 0 {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.max_updates_per_peer_per_sec must be >= 1"
+                ));
+            }
         }
 
         // [pqc] group settings that contradict each other or name nothing.

@@ -141,6 +141,7 @@ src/
 ├── secret_source.rs        # Secret settings named by systemd credential or file rather than written in the configuration
 ├── secure_random.rs        # Keys, nonces and tokens, from AWS-LC's DRBG
 ├── security.rs             # Security middleware module
+├── security_mesh.rs        # Authenticated QUIC mTLS security gossip mesh ([security_mesh])
 ├── service_notify.rs       # The service manager's notification protocol (sd_notify(3))
 ├── speedtest.rs            # Native speed test session handler for WebTransport connections on /speedtest
 ├── speedtest_budget.rs     # What one client may take of the speed test

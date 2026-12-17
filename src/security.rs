@@ -304,6 +304,19 @@ pub struct SecurityState {
     ceilings: Arc<Ceilings>,
     /// Blocked IPs with expiration time
     pub blocked_ips: Arc<DashMap<IpAddr, BlockedIpInfo>>,
+    /// Ephemeral IP blocks received from authenticated security mesh peers, keyed
+    /// separately per `(IpAddr, origin_node)` so remote blocks never shorten or
+    /// overwrite local durable blocks or each other's blocks, and can be drained
+    /// per `origin_node`.
+    pub remote_blocked_ips: Arc<DashMap<IpAddr, HashMap<String, BlockedIpInfo>>>,
+    /// Total cap across `remote_blocked_ips` entries.
+    remote_block_total_cap: Arc<crate::bounded::Ceiling>,
+    /// Per-origin cap across `remote_blocked_ips` entries.
+    remote_block_origin_caps: Arc<DashMap<String, crate::bounded::Ceiling>>,
+    /// O(1) tracked total number of entries in `remote_blocked_ips`.
+    remote_block_total_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// O(1) tracked per-origin entry counts in `remote_blocked_ips`.
+    remote_block_origin_counts: Arc<DashMap<String, usize>>,
     /// Request count per IP for adaptive blocking
     pub request_counts: Arc<DashMap<IpAddr, RequestCounter>>,
     /// New-connection timestamps per IP, for `rate_limiting.connection_rate_limit`.
@@ -1097,6 +1110,14 @@ impl SecurityState {
             challenger: Arc::new(crate::challenge::Challenger::new()),
             traffic: Arc::new(crate::traffic_shape::TrafficShape::new()),
             blocked_cidrs: Arc::new(RwLock::new(Vec::new())),
+            remote_blocked_ips: Arc::new(DashMap::new()),
+            remote_block_total_cap: Arc::new(crate::bounded::Ceiling::new(
+                65_536,
+                Duration::from_secs(30),
+            )),
+            remote_block_origin_caps: Arc::new(DashMap::new()),
+            remote_block_total_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            remote_block_origin_counts: Arc::new(DashMap::new()),
             synced_ja4: Arc::new(DashMap::new()),
             alt_svc_header: Arc::new(arc_swap::ArcSwap::from_pointee(refusal_alt_svc(config))),
         };
@@ -1637,6 +1658,39 @@ impl SecurityState {
             }
         }
 
+        // 3. Ephemeral remote mesh blocks (isolated from local durable blocks)
+        if let Some(mut origins) = self.remote_blocked_ips.get_mut(ip) {
+            let now = Instant::now();
+            let expired_origins: Vec<String> = origins
+                .iter()
+                .filter(|(_, info)| info.expires_at.is_some_and(|exp| now > exp))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for origin in &expired_origins {
+                origins.remove(origin);
+            }
+            let best = origins
+                .values()
+                .max_by(|a, b| match (a.expires_at, b.expires_at) {
+                    (None, None) => std::cmp::Ordering::Equal,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (Some(ea), Some(eb)) => ea.cmp(&eb),
+                })
+                .cloned();
+            let empty = origins.is_empty();
+            drop(origins);
+            for origin in expired_origins {
+                self.decrement_remote_block_count(&origin, 1);
+            }
+            if empty {
+                self.remote_blocked_ips.remove_if(ip, |_, m| m.is_empty());
+            }
+            if let Some(info) = best {
+                return Some(info);
+            }
+        }
+
         None
     }
 
@@ -1780,6 +1834,7 @@ impl SecurityState {
             });
         }
 
+        let reason_str = format!("{reason:?}");
         self.blocked_ips.insert(
             ip,
             BlockedIpInfo {
@@ -1789,6 +1844,182 @@ impl SecurityState {
                 block_count,
             },
         );
+        crate::security_mesh::notify_ip_block(ip, &reason_str, duration, detail);
+    }
+
+    fn increment_remote_block_count(&self, origin_node: &str) {
+        self.remote_block_total_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .remote_block_origin_counts
+            .entry(origin_node.to_string())
+            .or_insert(0) += 1;
+    }
+
+    fn decrement_remote_block_count(&self, origin_node: &str, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let _ = self.remote_block_total_count.try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |cur| Some(cur.saturating_sub(count)),
+        );
+        if let Some(mut entry) = self.remote_block_origin_counts.get_mut(origin_node) {
+            *entry = entry.saturating_sub(count);
+        }
+    }
+
+    fn decrement_remote_block_counts_for_map(&self, origins: HashMap<String, BlockedIpInfo>) {
+        for (origin, _) in origins {
+            self.decrement_remote_block_count(&origin, 1);
+        }
+    }
+
+    /// Sweep expired entries from `remote_blocked_ips` and return the number removed.
+    pub fn sweep_expired_remote_blocks(&self) -> usize {
+        let now = Instant::now();
+        let mut removed = 0usize;
+        let mut empty_ips = Vec::new();
+        let mut removed_origins = Vec::new();
+        for mut entry in self.remote_blocked_ips.iter_mut() {
+            let expired: Vec<String> = entry
+                .value()
+                .iter()
+                .filter(|(_, info)| info.expires_at.is_some_and(|exp| now > exp))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for origin in expired {
+                if entry.value_mut().remove(&origin).is_some() {
+                    removed += 1;
+                    removed_origins.push(origin);
+                }
+            }
+            if entry.value().is_empty() {
+                empty_ips.push(*entry.key());
+            }
+        }
+        for origin in removed_origins {
+            self.decrement_remote_block_count(&origin, 1);
+        }
+        for ip in empty_ips {
+            self.remote_blocked_ips
+                .remove_if(&ip, |_, origins| origins.is_empty());
+        }
+        removed
+    }
+
+    #[inline]
+    fn remote_block_counts(&self, origin_node: &str) -> (usize, usize) {
+        let total = self
+            .remote_block_total_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let for_origin = self
+            .remote_block_origin_counts
+            .get(origin_node)
+            .map_or(0, |c| *c);
+        (total, for_origin)
+    }
+
+    /// Apply an ephemeral block received from an authenticated peer in the
+    /// security mesh without touching local blocks or re-broadcasting.
+    ///
+    /// Bounded per origin and in total via [`crate::bounded::Ceiling`] with
+    /// expired-entry sweeping; separate peers blocking the same IP keep their
+    /// own entries (and never shorten another peer's block).
+    pub fn block_ip_from_mesh(
+        &self,
+        ip: IpAddr,
+        origin_node: &str,
+        reason: BlockReason,
+        duration: Duration,
+    ) -> bool {
+        if self.is_limit_exempt(&ip) {
+            return false;
+        }
+        let now = Instant::now();
+        let new_expiry = now + duration;
+
+        // If this origin already holds an entry for `ip`, update only if the new
+        // expiry is later (never shorten), without consuming new capacity.
+        if let Some(mut origins) = self.remote_blocked_ips.get_mut(&ip) {
+            if let Some(existing) = origins.get_mut(origin_node) {
+                if existing.expires_at.is_none_or(|exp| new_expiry > exp) {
+                    existing.expires_at = Some(new_expiry);
+                    existing.reason = reason;
+                }
+                existing.block_count = existing.block_count.saturating_add(1);
+                return true;
+            }
+        }
+
+        // Enforce per-origin and total Ceiling caps, sweeping expired entries first.
+        let (total_len, origin_len) = self.remote_block_counts(origin_node);
+        let origin_cap = self
+            .remote_block_origin_caps
+            .entry(origin_node.to_string())
+            .or_insert_with(|| crate::bounded::Ceiling::new(8_192, Duration::from_secs(30)));
+        if !self.remote_block_total_cap.admits(total_len, || {
+            self.sweep_expired_remote_blocks();
+            self.remote_block_counts(origin_node).0
+        }) || !origin_cap.admits(origin_len, || {
+            self.sweep_expired_remote_blocks();
+            self.remote_block_counts(origin_node).1
+        }) {
+            return false;
+        }
+        drop(origin_cap);
+
+        let mut origins = self.remote_blocked_ips.entry(ip).or_default();
+        let inserted = origins
+            .insert(
+                origin_node.to_string(),
+                BlockedIpInfo {
+                    blocked_at: now,
+                    expires_at: Some(new_expiry),
+                    reason,
+                    block_count: 1,
+                },
+            )
+            .is_none();
+        drop(origins);
+        if inserted {
+            self.increment_remote_block_count(origin_node);
+        }
+        true
+    }
+
+    /// Remove an IP applied by `origin_node` without touching local blocks or other peers.
+    pub fn unblock_ip_from_mesh(&self, ip: &IpAddr, origin_node: &str) -> usize {
+        let Some(mut origins) = self.remote_blocked_ips.get_mut(ip) else {
+            return 0;
+        };
+        let removed = usize::from(origins.remove(origin_node).is_some());
+        let empty = origins.is_empty();
+        drop(origins);
+        if removed > 0 {
+            self.decrement_remote_block_count(origin_node, removed);
+        }
+        if empty {
+            self.remote_blocked_ips
+                .remove_if(ip, |_, map| map.is_empty());
+        }
+        removed
+    }
+
+    /// Drain every active remote block originating from `origin_node`.
+    pub fn drop_peer_blocks_from_mesh(&self, origin_node: &str) -> usize {
+        let ips: Vec<IpAddr> = self
+            .remote_blocked_ips
+            .iter()
+            .filter(|e| e.value().contains_key(origin_node))
+            .map(|e| *e.key())
+            .collect();
+        let mut removed = 0usize;
+        for ip in ips {
+            removed += self.unblock_ip_from_mesh(&ip, origin_node);
+        }
+        removed
     }
 
     /// Remove an IP from the in-memory blocklist, including any CIDR entry that
@@ -1803,12 +2034,17 @@ impl SecurityState {
         if self.blocked_ips.remove(&ip).is_some() {
             removed += 1;
         }
+        if let Some((_, origins)) = self.remote_blocked_ips.remove(&ip) {
+            self.decrement_remote_block_counts_for_map(origins);
+            removed += 1;
+        }
         let mut cidrs = self.blocked_cidrs.write();
         let before = cidrs.len();
         cidrs.retain(|(net, _)| !cidr_contains_ip(net, &ip));
         removed += before - cidrs.len();
         if removed > 0 {
             info!("Unblocked IP {} ({} entry/entries removed)", ip, removed);
+            crate::security_mesh::notify_ip_unblock(ip);
         }
         removed
     }
@@ -2038,15 +2274,30 @@ impl SecurityState {
         // place until it expired or the proxy restarted. Only DatabaseSync
         // entries are touched: blocks the proxy raised itself (rate limits,
         // WAF, config `Manual`) are not managed by the lists and must survive.
+        // Reconcile remote mesh blocks with durable store sync: the durable store wins.
+        // Any IP present in the store supersedes ephemeral remote entries, and any
+        // DatabaseSync IP dropped during reconcile is also evicted from remote_blocked_ips.
+        for ip in &present_ips {
+            if let Some((_, origins)) = self.remote_blocked_ips.remove(ip) {
+                self.decrement_remote_block_counts_for_map(origins);
+            }
+        }
         let mut dropped = 0;
+        let mut evicted_ips = Vec::new();
         self.blocked_ips.retain(|ip, info| {
             let stale =
                 matches!(info.reason, BlockReason::DatabaseSync) && !present_ips.contains(ip);
             if stale {
                 dropped += 1;
+                evicted_ips.push(*ip);
             }
             !stale
         });
+        for ip in evicted_ips {
+            if let Some((_, origins)) = self.remote_blocked_ips.remove(&ip) {
+                self.decrement_remote_block_counts_for_map(origins);
+            }
+        }
         {
             let mut cidrs = self.blocked_cidrs.write();
             cidrs.retain(|(net, info)| {

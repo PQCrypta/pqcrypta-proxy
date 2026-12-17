@@ -316,6 +316,11 @@ impl AdminServer {
             .route("/security/geoip/{ip}", get(security_geoip_handler))
             .route("/security/fingerprints", get(security_fingerprints_handler))
             .route("/security/threats", get(security_threats_handler))
+            .route("/security/mesh", get(security_mesh_handler))
+            .route(
+                "/security/mesh/peers/{node_id}/drop",
+                post(security_mesh_drop_peer_handler),
+            )
             .route("/waf/explain", post(waf_explain_handler))
             .route("/health/quic", get(health_quic_handler))
             .route("/health/webtransport", get(health_webtransport_handler))
@@ -2440,6 +2445,26 @@ async fn security_fingerprints_handler(
     Ok(Json(
         serde_json::json!({ "total": total, "fingerprints": records }),
     ))
+}
+
+/// `GET /security/mesh` — authenticated QUIC security mesh status and counters.
+async fn security_mesh_handler(
+    State(_state): State<Arc<AdminState>>,
+) -> Json<crate::security_mesh::SecurityMeshSnapshot> {
+    Json(crate::security_mesh::shared().snapshot())
+}
+
+/// `POST /security/mesh/peers/{node_id}/drop` — drop and drain all blocks from a peer.
+async fn security_mesh_drop_peer_handler(
+    State(state): State<Arc<AdminState>>,
+    axum::extract::Path(node_id): axum::extract::Path<String>,
+) -> AdminJson {
+    let sec = security_state(&state)?;
+    let dropped = crate::security_mesh::shared().drop_peer_blocks(&node_id, &sec);
+    Ok(Json(serde_json::json!({
+        "origin_node": node_id,
+        "dropped": dropped
+    })))
 }
 
 /// `GET /security/threats` — what is being refused and why.
