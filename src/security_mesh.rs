@@ -1519,7 +1519,7 @@ mod tests {
 
         let blocked_ip: IpAddr = "198.51.100.201".parse().unwrap();
         let started = Instant::now();
-        tx_mesh.queue_delta(MeshDelta::IpBlock {
+        tx_mesh.enqueue(MeshDelta::IpBlock {
             ip: blocked_ip,
             reason: "flood".into(),
             ttl_secs: 30,
