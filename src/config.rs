@@ -562,6 +562,13 @@ pub struct WafConfig {
     pub custom_patterns: Vec<String>,
     /// Block known scanner/reconnaissance probe paths (default true)
     pub scanner_probe: bool,
+    /// Answer a refused secrets probe (`/.env`, `/.git/config`,
+    /// `/.aws/credentials`, ...) with a decoy file carrying a canary token,
+    /// in place of the 403: an AI agent that reads it and follows its
+    /// instruction, or anyone who uses its credential, shows itself
+    /// (ai_signals.rs). Default false.
+    #[serde(default)]
+    pub decoys: bool,
     /// Block known malicious scanner/bot user-agents (sqlmap, nikto, masscan, etc.)
     #[serde(default = "default_true")]
     pub block_scanner_uas: bool,
@@ -746,6 +753,7 @@ impl Default for WafConfig {
             max_body_scan_bytes: 0,
             custom_patterns: Vec::new(),
             scanner_probe: true,
+            decoys: false,
             block_scanner_uas: true,
             scanner_ua_exempt_paths: default_scanner_ua_exempt_paths(),
             programmatic_client_paths: Vec::new(),

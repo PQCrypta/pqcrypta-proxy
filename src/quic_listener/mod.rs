@@ -264,7 +264,11 @@ pub(crate) fn log_quic_end(remote_addr: SocketAddr, msg: &str) {
             remote_addr, msg
         );
     } else if msg.contains("no server certificate chain resolved") {
-        warn!(
+        // The client asked for a name this server holds no certificate for:
+        // a scanner trying names, or a stale DNS record elsewhere. The
+        // peer's choice, said at info as the peer's protocol faults are; a
+        // name of ours missing its certificate shows in the startup banner
+        info!(
             "QUIC handshake from {}: no certificate for the requested server name ({})",
             remote_addr, msg
         );

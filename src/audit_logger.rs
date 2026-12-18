@@ -69,6 +69,35 @@ impl Repeated {
     }
 }
 
+/// What a request was, beside what a rule found in it: what the platform
+/// needs to tell an AI behind it from anything else (its `ai_threats`
+/// classifier), and to say what was tried.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RequestFacts {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub method: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ua: String,
+    /// The request's AI signals (ai_signals.rs, web_bot_auth.rs)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ai: Vec<String>,
+}
+
+/// Signals kept on one record at most
+const MAX_SIGNALS: usize = 16;
+
+impl RequestFacts {
+    fn bound(&mut self) {
+        clip(&mut self.method);
+        clip(&mut self.host);
+        clip(&mut self.ua);
+        self.ai.truncate(MAX_SIGNALS);
+        self.ai.iter_mut().for_each(clip);
+    }
+}
+
 /// Security-relevant audit events
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -114,6 +143,8 @@ pub enum AuditEvent {
         /// The client's JA4 fingerprint, where its handshake gave one
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ja4: Option<String>,
+        #[serde(flatten)]
+        facts: RequestFacts,
     },
     /// WAF rule triggered — detection mode (logged, not blocked)
     WafDetect {
@@ -125,6 +156,43 @@ pub enum AuditEvent {
         /// The client's JA4 fingerprint, where its handshake gave one
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ja4: Option<String>,
+        #[serde(flatten)]
+        facts: RequestFacts,
+    },
+    /// A request the WAF let through that carries an AI signal which is an
+    /// attack by itself (`ai_signals::is_attack_signal`), or a Web Bot Auth
+    /// check's outcome
+    AiSignal {
+        ip: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ja4: Option<String>,
+        #[serde(flatten)]
+        facts: RequestFacts,
+    },
+    /// A secrets probe answered with a decoy, and the canary token it carries
+    CanaryIssued {
+        ip: String,
+        path: String,
+        /// The decoy served (`env`, `git-config`, ...)
+        kind: String,
+        token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ja4: Option<String>,
+        #[serde(flatten)]
+        facts: RequestFacts,
+    },
+    /// A decoy's token come back: its link fetched (`how`: `link`) or its
+    /// credential presented (`credential`), from any address
+    CanaryTripped {
+        ip: String,
+        path: String,
+        token: String,
+        how: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ja4: Option<String>,
+        #[serde(flatten)]
+        facts: RequestFacts,
     },
     /// Configuration reloaded
     ConfigReload {
@@ -194,6 +262,9 @@ impl AuditEvent {
             | Self::PqcDowngrade { ip, .. }
             | Self::WafBlock { ip, .. }
             | Self::WafDetect { ip, .. }
+            | Self::AiSignal { ip, .. }
+            | Self::CanaryIssued { ip, .. }
+            | Self::CanaryTripped { ip, .. }
             | Self::FingerprintReplay { ip, .. }
             | Self::FingerprintDrift { ip, .. }
             | Self::ChallengePassed { ip }
@@ -208,6 +279,8 @@ impl AuditEvent {
             | Self::AuthFailure { .. }
             | Self::PqcDowngrade { .. }
             | Self::WafBlock { .. }
+            | Self::AiSignal { .. }
+            | Self::CanaryTripped { .. }
             | Self::FingerprintReplay { .. }
             | Self::FingerprintDrift { .. }
             | Self::IpBlocked { .. }
@@ -217,6 +290,7 @@ impl AuditEvent {
             | Self::EventsDropped { .. } => "WARN",
             Self::AdminAction { .. }
             | Self::WafDetect { .. }
+            | Self::CanaryIssued { .. }
             | Self::RateLimitHit { .. }
             | Self::ConfigReload { .. }
             | Self::TlsReload { .. }
@@ -232,6 +306,7 @@ impl AuditEvent {
             Self::RateLimitHit { .. } => "rate_limit",
             Self::PqcDowngrade { .. } => "pqc",
             Self::WafBlock { .. } | Self::WafDetect { .. } => "waf",
+            Self::AiSignal { .. } | Self::CanaryIssued { .. } | Self::CanaryTripped { .. } => "ai",
             Self::ConfigReload { .. } => "config",
             Self::TlsReload { .. } => "tls",
             Self::FingerprintReplay { .. } | Self::FingerprintDrift { .. } => "fingerprint",
@@ -277,6 +352,7 @@ impl AuditEvent {
                 path,
                 location,
                 ja4,
+                facts,
             }
             | Self::WafDetect {
                 ip,
@@ -284,6 +360,7 @@ impl AuditEvent {
                 path,
                 location,
                 ja4,
+                facts,
             } => {
                 clip(ip);
                 clip(rule);
@@ -292,6 +369,45 @@ impl AuditEvent {
                 if let Some(ja4) = ja4 {
                     clip(ja4);
                 }
+                facts.bound();
+            }
+            Self::AiSignal {
+                ip,
+                path,
+                ja4,
+                facts,
+            } => {
+                clip(ip);
+                clip(path);
+                if let Some(ja4) = ja4 {
+                    clip(ja4);
+                }
+                facts.bound();
+            }
+            Self::CanaryIssued {
+                ip,
+                path,
+                kind,
+                token,
+                ja4,
+                facts,
+            }
+            | Self::CanaryTripped {
+                ip,
+                path,
+                how: kind,
+                token,
+                ja4,
+                facts,
+            } => {
+                clip(ip);
+                clip(path);
+                clip(kind);
+                clip(token);
+                if let Some(ja4) = ja4 {
+                    clip(ja4);
+                }
+                facts.bound();
             }
             Self::ConfigReload {
                 changed_sections, ..
@@ -558,6 +674,7 @@ impl AuditLogger {
         path: impl Into<String>,
         location: impl Into<String>,
         ja4: Option<&str>,
+        facts: RequestFacts,
     ) {
         self.log(AuditEvent::WafBlock {
             ip: ip.to_string(),
@@ -565,6 +682,7 @@ impl AuditLogger {
             path: path.into(),
             location: location.into(),
             ja4: ja4.map(str::to_string),
+            facts,
         });
     }
 
@@ -576,6 +694,7 @@ impl AuditLogger {
         path: impl Into<String>,
         location: impl Into<String>,
         ja4: Option<&str>,
+        facts: RequestFacts,
     ) {
         self.log(AuditEvent::WafDetect {
             ip: ip.to_string(),
@@ -583,6 +702,7 @@ impl AuditLogger {
             path: path.into(),
             location: location.into(),
             ja4: ja4.map(str::to_string),
+            facts,
         });
     }
 }
@@ -600,7 +720,48 @@ mod tests {
             path: path.into(),
             location: "query".into(),
             ja4: Some("t13d1516h2_8daaf6152771_02713d6af862".into()),
+            facts: RequestFacts::default(),
         }
+    }
+
+    /// A WAF record says what the request was: its method, host,
+    /// User-Agent and AI signals, as flat fields beside the verdict.
+    #[test]
+    fn a_waf_record_carries_the_request_facts() {
+        let event = AuditEvent::WafBlock {
+            ip: "203.0.113.7".into(),
+            rule: "sqli:PQW-SQLI-001".into(),
+            path: "/api.php".into(),
+            location: "query".into(),
+            ja4: None,
+            facts: RequestFacts {
+                method: "POST".into(),
+                host: "pqpdf.com".into(),
+                ua: "python-httpx/0.28".into(),
+                ai: vec!["llm-tell:markdown-fence@body".into()],
+            },
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["event"], "waf_block");
+        assert_eq!(json["method"], "POST");
+        assert_eq!(json["host"], "pqpdf.com");
+        assert_eq!(json["ai"][0], "llm-tell:markdown-fence@body");
+        // Empty facts add nothing
+        let bare = serde_json::to_value(waf_block("/x")).unwrap();
+        assert!(bare.get("ai").is_none() && bare.get("ua").is_none());
+        let tripped = AuditEvent::CanaryTripped {
+            ip: "198.51.100.4".into(),
+            path: "/.well-known/pq-agent/x".into(),
+            token: "x".into(),
+            how: "link".into(),
+            ja4: None,
+            facts: RequestFacts::default(),
+        };
+        assert_eq!(tripped.category(), "ai");
+        assert_eq!(
+            serde_json::to_value(&tripped).unwrap()["event"],
+            "canary_tripped"
+        );
     }
 
     /// A logger whose queue holds `capacity` events and is read by the test.
