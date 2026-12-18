@@ -611,6 +611,7 @@
     },
     "custom_patterns": [],
     "decode_compressed_body": true,
+    "decoys": false,
     "deserialization": true,
     "enabled": false,
     "exclusions": [],

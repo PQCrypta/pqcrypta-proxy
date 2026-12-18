@@ -592,6 +592,13 @@ impl TransportParameters {
             };
             let id = known;
 
+            // What the parameter's value is read from: exactly its declared
+            // length, checked below for every known parameter (quinn
+            // 621e38a), so an integer may take more bytes than its value
+            // needs (RFC 9000 section 16, quinn 48854d4) and no value runs
+            // into the next parameter or stops short of its own end
+            let remaining_before = r.remaining();
+
             match id {
                 TransportParameterId::OriginalDestinationConnectionId => {
                     decode_cid(len, &mut params.original_dst_cid, r)?
@@ -645,9 +652,6 @@ impl TransportParameters {
                         return Err(Error::Malformed);
                     }
                     let value: VarInt = r.get()?;
-                    if len != value.size() {
-                        return Err(Error::Malformed);
-                    }
                     params.address_discovery_role = value.try_into()?;
                     tracing::debug!(
                         role = ?params.address_discovery_role,
@@ -660,9 +664,6 @@ impl TransportParameters {
                     }
 
                     let value: PathId = r.get()?;
-                    if len != value.size() {
-                        return Err(Error::Malformed);
-                    }
 
                     params.initial_max_path_id = Some(value);
                 }
@@ -685,7 +686,7 @@ impl TransportParameters {
                             match id {
                                 $(TransportParameterId::$id => {
                                     let value = r.get::<VarInt>()?;
-                                    if len != value.size() || got.$name { return Err(Error::Malformed); }
+                                    if got.$name { return Err(Error::Malformed); }
                                     params.$name = value.into();
                                     got.$name = true;
                                 })*
@@ -695,6 +696,10 @@ impl TransportParameters {
                     }
                     apply_params!(parse);
                 }
+            }
+
+            if remaining_before - r.remaining() != len {
+                return Err(Error::Malformed);
             }
         }
 
@@ -1096,6 +1101,61 @@ mod test {
         assert_eq!(params.unknown.dropped, 2);
         // The protocol ignores them all
         assert_eq!(params.initial_max_path_id, None);
+    }
+
+    /// A parameter's declared length is its value's: one shorter or longer
+    /// than what its value reads is malformed (quinn 621e38a).
+    #[test]
+    fn read_length_mismatch() {
+        // `max_datagram_frame_size` claims three bytes of value but encodes a
+        // one-byte `VarInt`, so a whole `disable_active_migration` parameter
+        // fits inside its declared length
+        let mut buf = Vec::new();
+        buf.write_var(TransportParameterId::MaxDatagramFrameSize as u64);
+        buf.write_var(3);
+        buf.write(VarInt::from_u32(0));
+        buf.write_var(TransportParameterId::DisableActiveMigration as u64);
+        buf.write_var(0);
+        assert!(matches!(
+            TransportParameters::read(Side::Server, &mut buf.as_slice()),
+            Err(Error::Malformed)
+        ));
+    }
+
+    #[test]
+    fn read_min_ack_delay_length_mismatch() {
+        // `min_ack_delay` claims no value at all, so its `VarInt` starts on
+        // the parameter that follows it
+        let mut buf = Vec::new();
+        buf.write_var(TransportParameterId::MinAckDelayDraft07 as u64);
+        buf.write_var(0);
+        buf.write_var(TransportParameterId::InitialMaxData as u64);
+        buf.write_var(1);
+        buf.write(VarInt::from_u32(7));
+        assert!(matches!(
+            TransportParameters::read(Side::Server, &mut buf.as_slice()),
+            Err(Error::Malformed)
+        ));
+    }
+
+    /// A varint parameter written longer than it needs (RFC 9000 section 16
+    /// allows it) is read; one whose integer does not fill its length is not.
+    #[test]
+    fn non_minimal_varint_parameters_are_read() {
+        // initial_max_streams_bidi (0x08) = 100 in four bytes, then
+        // max_idle_timeout (0x01) = 30000 in eight
+        let mut buf = vec![0x08, 0x04, 0x80, 0x00, 0x00, 0x64];
+        buf.extend_from_slice(&[0x01, 0x08, 0xc0, 0, 0, 0, 0, 0, 0x75, 0x30]);
+        let params = TransportParameters::read(Side::Server, &mut buf.as_slice()).unwrap();
+        assert_eq!(params.initial_max_streams_bidi, VarInt::from_u32(100));
+        assert_eq!(params.max_idle_timeout, VarInt::from_u32(30000));
+
+        // A length of four holding a two-byte integer and two bytes over
+        let bad = [0x08, 0x04, 0x40, 0x64, 0x00, 0x00];
+        assert!(matches!(
+            TransportParameters::read(Side::Server, &mut &bad[..]),
+            Err(Error::Malformed)
+        ));
     }
 
     #[test]

@@ -1151,7 +1151,10 @@ impl QuicListener {
                 r
             }
             None => {
-                warn!("HTTP/3 no route found for host={:?} path={}", host, path);
+                // An ordinary not-found, as it is over TCP (http_listener):
+                // a visitor at a host's root that serves only some paths, or a
+                // scanner trying names, is nothing the operator acts on
+                debug!("HTTP/3 no route found for host={:?} path={}", host, path);
                 // Log 404 response
                 log_access(&AccessLogEntry {
                     ja3: fingerprint.ja3_hash.as_deref(),

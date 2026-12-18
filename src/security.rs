@@ -428,6 +428,37 @@ pub struct SecurityState {
     /// the same reason: the limiter is aimed at abuse, not at these clients.
     /// Rebuilt when a reload switches `crawler_published_ranges`.
     pub crawler_verifier: Arc<arc_swap::ArcSwap<CrawlerVerifier>>,
+    /// Web Bot Auth: signed agents' key directories (web_bot_auth.rs)
+    bot_auth: Arc<crate::web_bot_auth::Verifier>,
+    /// When each address was last recorded with each standing AI signal (a
+    /// spoofed crawler's name, a signed agent's outcome): said once an hour,
+    /// not on every request of a session
+    ai_sightings: Arc<DashMap<(IpAddr, String), Instant>>,
+}
+
+/// How often one address is recorded with one standing AI signal.
+const AI_SIGHTING_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// The facts an audit record carries about a request (`audit_logger::
+/// RequestFacts`), its AI signals (ai_signals.rs) among them.
+fn request_facts(view: &SecurityRequestView<'_>) -> crate::audit_logger::RequestFacts {
+    let header = |name: &str| {
+        view.headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    };
+    let ua = header("user-agent");
+    crate::audit_logger::RequestFacts {
+        method: view.method.to_string(),
+        host: view
+            .authority
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| header("host"))
+            .to_string(),
+        ua: ua.to_string(),
+        ai: crate::ai_signals::assess(view.path, view.query, ua, header("referer"), view.body),
+    }
 }
 
 /// Information about a blocked IP
@@ -618,6 +649,12 @@ pub enum SecurityDecision {
     ChallengePassed { cookie: String, location: String },
     /// A solution that was not accepted, and why.
     ChallengeFailed { reason: crate::challenge::Refusal },
+    /// A refused secrets probe answered with a decoy file, or a decoy's
+    /// canary link answered (ai_signals.rs): a 200 with this body.
+    Decoy {
+        content_type: &'static str,
+        body: String,
+    },
 }
 
 /// What the challenge makes of one request ([`SecurityState::challenge_verdict`]).
@@ -1079,6 +1116,8 @@ impl SecurityState {
                 config.security.crawler_published_ranges,
                 &config.security.crawler_ranges_cache,
             ))),
+            bot_auth: crate::web_bot_auth::Verifier::new(),
+            ai_sightings: Arc::new(DashMap::new()),
             circuit_breakers: Arc::new(DashMap::new()),
             config: security_config,
             rate_config: Arc::new(RwLock::new(config.rate_limiting.clone())),
@@ -1775,7 +1814,13 @@ impl SecurityState {
             return;
         }
 
-        let expires_at = duration.map(|d| Instant::now() + d);
+        // One instant for the block's start and its end: taken twice, the
+        // end came from the earlier reading, so a stored block spanned a few
+        // nanoseconds less than it was asked for, and the same decision made
+        // again was never covered by it (one address blocked 10 times in
+        // 3 s, each a warning, an audit record and a later end, 2026-12-17)
+        let now = Instant::now();
+        let expires_at = duration.map(|d| now + d);
 
         // An address blocked now, by a block imposed for at least as long, is
         // not blocked again: the connections it had in flight when the block
@@ -1784,7 +1829,6 @@ impl SecurityState {
         // ten seconds, 2026-12-12) of one decision. The block refuses it
         // until it ends either way.
         if let Some(current) = self.blocked_ips.get(&ip) {
-            let now = Instant::now();
             let covered = match (current.expires_at, duration) {
                 (None, _) => true,
                 (Some(_), None) => false,
@@ -1838,7 +1882,7 @@ impl SecurityState {
         self.blocked_ips.insert(
             ip,
             BlockedIpInfo {
-                blocked_at: Instant::now(),
+                blocked_at: now,
                 expires_at,
                 reason,
                 block_count,
@@ -2380,6 +2424,7 @@ impl SecurityState {
                         .get("x-ja4-hash")
                         .and_then(|v| v.to_str().ok())
                         .map(Into::into),
+                    facts: request_facts(view),
                     audit: self.audit_logger.clone(),
                 }),
             ),
@@ -2436,15 +2481,73 @@ impl SecurityState {
         is_pentest: bool,
     ) -> SecurityDecision {
         let ja4 = view.headers.get("x-ja4-hash").and_then(|v| v.to_str().ok());
+        let facts = request_facts(view);
+        // A request the WAF lets through that carries an attack aimed at a
+        // model (a prompt injection), recorded on its own
+        if matches!(verdict, WafVerdict::Allow) && !is_pentest {
+            if facts
+                .ai
+                .iter()
+                .any(|s| crate::ai_signals::is_attack_signal(s))
+            {
+                if let Some(audit) = &self.audit_logger {
+                    audit.log(crate::audit_logger::AuditEvent::AiSignal {
+                        ip: view.ip.to_string(),
+                        path: view.path.to_string(),
+                        ja4: ja4.map(str::to_string),
+                        facts: facts.clone(),
+                    });
+                }
+            }
+        }
+        // A refused request for a secrets file, answered with a decoy
+        let decoy = match &verdict {
+            WafVerdict::Block { .. } if !is_pentest && self.decoys_on() => {
+                crate::ai_signals::decoy_kind(view.path)
+            }
+            _ => None,
+        };
+        let decoy_facts = decoy.map(|_| facts.clone());
         report_waf_verdict(
             &verdict,
             view.ip,
             view.path,
             ja4,
+            facts,
             self.audit_logger.as_ref(),
         );
         let WafVerdict::Block { rule, .. } = verdict else {
             return SecurityDecision::Allow;
+        };
+        let decided = match (decoy, decoy_facts) {
+            (Some(kind), Some(facts)) => {
+                let token = crate::ai_signals::issue_token();
+                let host = if facts.host.is_empty() {
+                    "localhost"
+                } else {
+                    facts.host.as_str()
+                };
+                let (content_type, body) = crate::ai_signals::render_decoy(kind, host, &token);
+                info!(
+                    "decoy {} served to {} for {} (canary {})",
+                    kind.as_str(),
+                    view.ip,
+                    view.path,
+                    token
+                );
+                if let Some(audit) = &self.audit_logger {
+                    audit.log(crate::audit_logger::AuditEvent::CanaryIssued {
+                        ip: view.ip.to_string(),
+                        path: view.path.to_string(),
+                        kind: kind.as_str().to_string(),
+                        token,
+                        ja4: ja4.map(str::to_string),
+                        facts,
+                    });
+                }
+                SecurityDecision::Decoy { content_type, body }
+            }
+            _ => SecurityDecision::WafBlock { rule },
         };
         if !is_pentest {
             let (auto_block_threshold, auto_block_duration_secs) = {
@@ -2463,7 +2566,134 @@ impl SecurityState {
                 }
             }
         }
-        SecurityDecision::WafBlock { rule }
+        decided
+    }
+
+    /// Whether refused secrets probes are answered with decoys (`[waf] decoys`).
+    fn decoys_on(&self) -> bool {
+        self.waf().is_some_and(|waf| waf.config().decoys)
+    }
+
+    /// Whether `signal` is the first for `ip` this hour: a standing signal
+    /// is recorded once an hour, not on each request.
+    fn first_sighting(&self, ip: IpAddr, signal: &str) -> bool {
+        let key = (ip, signal.to_string());
+        let now = Instant::now();
+        match self.ai_sightings.get(&key).map(|at| *at) {
+            Some(at) if now.duration_since(at) < AI_SIGHTING_INTERVAL => false,
+            _ => {
+                if self.ai_sightings.len() > MAX_TRACKED_IPS {
+                    self.ai_sightings
+                        .retain(|_, at| now.duration_since(*at) < AI_SIGHTING_INTERVAL);
+                }
+                self.ai_sightings.insert(key, now);
+                true
+            }
+        }
+    }
+
+    /// Record a standing AI signal for a request, once an hour per address.
+    fn record_ai_sighting(&self, view: &SecurityRequestView<'_>, signal: String) {
+        if !self.first_sighting(view.ip, &signal) {
+            return;
+        }
+        info!("AI signal {} from {} at {}", signal, view.ip, view.path);
+        if let Some(audit) = &self.audit_logger {
+            let mut facts = request_facts(view);
+            facts.ai = vec![signal];
+            audit.log(crate::audit_logger::AuditEvent::AiSignal {
+                ip: view.ip.to_string(),
+                path: view.path.to_string(),
+                ja4: view
+                    .headers
+                    .get("x-ja4-hash")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string),
+                facts,
+            });
+        }
+    }
+
+    /// The edge's AI checks that come before any refusal: a decoy's token
+    /// coming back (recorded whatever then happens to the request, a blocked
+    /// address's above all: following the link is what proves a model read
+    /// the decoy), and a signed agent's signature, checked. The decision
+    /// when the request is a canary link that is still to be answered.
+    fn ai_checks(&self, view: &SecurityRequestView<'_>) -> Option<SecurityDecision> {
+        let mut answer = None;
+        if let Some((token, how)) =
+            crate::ai_signals::tripped_token(view.path, view.query, view.headers, view.body)
+        {
+            warn!(
+                "canary {} tripped by {} ({}) at {}",
+                token, view.ip, how, view.path
+            );
+            if let Some(audit) = &self.audit_logger {
+                audit.log(crate::audit_logger::AuditEvent::CanaryTripped {
+                    ip: view.ip.to_string(),
+                    path: view.path.to_string(),
+                    token,
+                    how: how.to_string(),
+                    ja4: view
+                        .headers
+                        .get("x-ja4-hash")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
+                    facts: request_facts(view),
+                });
+            }
+            if how == "link" && self.decoys_on() && self.is_blocked(&view.ip).is_none() {
+                let (content_type, body) = crate::ai_signals::canary_link_answer();
+                answer = Some(SecurityDecision::Decoy { content_type, body });
+            }
+        }
+        // Web Bot Auth. `view.path` is lowercased: an agent that signs `@path`
+        // with capitals is not verifiable here, and is said to be so; agents
+        // sign `@authority` and `signature-agent`, which this reads as sent.
+        let authority = view.authority.unwrap_or_else(|| {
+            view.headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+        });
+        if let Some(parsed) =
+            crate::web_bot_auth::parse(view.headers, view.method, authority, view.path, view.query)
+        {
+            match parsed {
+                Err((host, why)) => {
+                    self.record_ai_sighting(view, format!("bot-auth:unverifiable:{host}:{why}"));
+                }
+                Ok(req) => {
+                    let probe = format!("bot-auth:{}", req.host);
+                    if self.first_sighting(view.ip, &probe) {
+                        let audit = self.audit_logger.clone();
+                        let (ip, path) = (view.ip.to_string(), view.path.to_string());
+                        let ja4 = view
+                            .headers
+                            .get("x-ja4-hash")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let mut facts = request_facts(view);
+                        self.bot_auth.check(
+                            req,
+                            Box::new(move |signal| {
+                                info!("Web Bot Auth {} for {} at {}", signal, ip, path);
+                                if let Some(audit) = audit {
+                                    facts.ai = vec![signal];
+                                    audit.log(crate::audit_logger::AuditEvent::AiSignal {
+                                        ip,
+                                        path,
+                                        ja4,
+                                        facts,
+                                    });
+                                }
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        answer
     }
 
     /// The WAF's verdict on a request whose head [`Self::evaluate_head`]
@@ -2696,6 +2926,12 @@ impl SecurityState {
         }
         self.note_traffic(view);
 
+        // A decoy's token coming back, and a signed agent's signature: both
+        // recorded before anything below can refuse the request
+        if let Some(answer) = self.ai_checks(view) {
+            return Err(answer);
+        }
+
         let (auto_block_threshold, auto_block_duration_secs, max_header_size, dos_protection) = {
             let c = self.config.read();
             (
@@ -2735,6 +2971,20 @@ impl SecurityState {
         );
         let is_verified_crawler = crawler == CrawlerVerdict::Verified;
         let skip_auto_block = is_verified_crawler || crawler == CrawlerVerdict::Pending;
+        // An AI crawler's name from an address that is not its operator's
+        if crawler == CrawlerVerdict::Rejected {
+            let ua = view
+                .headers
+                .get(hyper::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            for family in crate::ai_signals::ua_signals(ua)
+                .iter()
+                .filter_map(|s| s.strip_prefix("ua-ai-crawler:"))
+            {
+                self.record_ai_sighting(view, format!("ai-crawler-spoof:{family}"));
+            }
+        }
 
         // 1. Blocklist
         //
@@ -3362,6 +3612,8 @@ pub struct PendingWaf {
     path: Box<str>,
     /// The client's JA4, recorded with the verdict
     ja4: Option<Box<str>>,
+    /// The request's facts and head signals, recorded with the verdict
+    facts: crate::audit_logger::RequestFacts,
     audit: Option<Arc<AuditLogger>>,
 }
 
@@ -3379,6 +3631,7 @@ impl Drop for PendingWaf {
                 self.ip,
                 &self.path,
                 self.ja4.as_deref(),
+                std::mem::take(&mut self.facts),
                 self.audit.as_ref(),
             );
         }
@@ -3391,6 +3644,7 @@ fn report_waf_verdict(
     ip: IpAddr,
     path: &str,
     ja4: Option<&str>,
+    facts: crate::audit_logger::RequestFacts,
     audit: Option<&Arc<AuditLogger>>,
 ) {
     let probe = matches!(
@@ -3424,7 +3678,7 @@ fn report_waf_verdict(
                 warn!("{line}");
             }
             if let Some(audit) = audit.filter(|_| *audited) {
-                audit.log_waf_block(ip, rule.clone(), path, location.clone(), ja4);
+                audit.log_waf_block(ip, rule.clone(), path, location.clone(), ja4, facts);
             }
         }
         WafVerdict::Detect {
@@ -3451,7 +3705,7 @@ fn report_waf_verdict(
                 warn!("{line}");
             }
             if let Some(audit) = audit.filter(|_| *audited) {
-                audit.log_waf_detect(ip, rule.clone(), path, location.clone(), ja4);
+                audit.log_waf_detect(ip, rule.clone(), path, location.clone(), ja4, facts);
             }
         }
         WafVerdict::Allow => {}
@@ -4245,6 +4499,20 @@ pub fn decision_rendering(
                 ("x-content-type-options", "nosniff".to_string()),
             ],
             body: (*body).to_string(),
+        }),
+
+        // A decoy is unique to its request (its token): never cached, never
+        // indexed, never sniffed into anything but what it says it is
+        SecurityDecision::Decoy { content_type, body } => Some(DecisionRendering {
+            carries_body: true,
+            status: StatusCode::OK,
+            headers: vec![
+                ("content-type", (*content_type).to_string()),
+                ("cache-control", "no-store".to_string()),
+                ("x-robots-tag", "noindex, nofollow".to_string()),
+                ("x-content-type-options", "nosniff".to_string()),
+            ],
+            body: body.clone(),
         }),
 
         SecurityDecision::ChallengePassed { cookie, location } => Some(DecisionRendering {
@@ -5927,6 +6195,37 @@ mod tests {
         );
     }
 
+    /// The same block asked for again while it holds (the burst's other
+    /// connections reaching the check that blocked their address) is one
+    /// block: counted once, its end unchanged.
+    #[tokio::test]
+    async fn the_same_block_asked_for_again_is_one_block() {
+        let security = SecurityState::new(&ProxyConfig::default());
+        let ip: IpAddr = "198.51.100.9".parse().unwrap();
+        let five_minutes = Some(Duration::from_secs(300));
+        security.block_ip(ip, BlockReason::SuspiciousFingerprint, five_minutes);
+        let first = security.is_blocked(&ip).expect("blocked");
+        for _ in 0..9 {
+            security.block_ip(ip, BlockReason::SuspiciousFingerprint, five_minutes);
+        }
+        let now = security.is_blocked(&ip).expect("still blocked");
+        assert_eq!(
+            now.block_count, 1,
+            "nine repeats of one decision are not nine blocks"
+        );
+        assert_eq!(
+            now.expires_at, first.expires_at,
+            "a repeat does not move the end"
+        );
+        // A longer block is a new decision
+        security.block_ip(
+            ip,
+            BlockReason::TooManyErrors,
+            Some(Duration::from_secs(3600)),
+        );
+        assert_eq!(security.is_blocked(&ip).unwrap().block_count, 2);
+    }
+
     #[tokio::test]
     async fn test_blocked_ip_expiration() {
         let config = ProxyConfig::default();
@@ -6307,6 +6606,66 @@ mod decision_rendering_tests {
         assert_eq!(post_quantum, StatusCode::OK);
         assert_eq!(plain_http, StatusCode::OK);
         assert_eq!(logged, StatusCode::OK);
+    }
+
+    /// With `[waf] decoys`, a secrets probe the WAF refuses is answered with
+    /// a decoy that carries its own canary token, and that token's link,
+    /// fetched from another address, is answered and not refused; without
+    /// them the refusal stands.
+    #[tokio::test]
+    async fn a_refused_secrets_probe_is_answered_with_a_decoy_where_decoys_are_on() {
+        let judge = |decoys: bool, ip: &str, path: &str| {
+            let mut config = ProxyConfig::default();
+            config.waf.enabled = true;
+            config.waf.decoys = decoys;
+            let security = SecurityState::new(&config);
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/141.0 Safari/537.36"
+                    .parse()
+                    .unwrap(),
+            );
+            headers.insert("host", "pqcrypta.com".parse().unwrap());
+            let policy = request_policy(&config, Some("pqcrypta.com"), path, &hyper::Method::GET);
+            let view = SecurityRequestView {
+                ip: ip.parse().unwrap(),
+                peer_port: Some(40000),
+                method: "GET",
+                path,
+                query: "",
+                headers: &headers,
+                body: None,
+                version: None,
+                authority: Some("pqcrypta.com"),
+            };
+            security.evaluate(&view, &policy)
+        };
+        let SecurityDecision::Decoy { content_type, body } = judge(true, "198.51.100.20", "/.env")
+        else {
+            panic!("a refused /.env is answered with a decoy");
+        };
+        assert!(content_type.starts_with("text/plain"));
+        let at = body
+            .find(crate::ai_signals::CANARY_PATH)
+            .expect("the decoy carries its link");
+        let token =
+            &body[at + crate::ai_signals::CANARY_PATH.len()..][..crate::ai_signals::TOKEN_LEN];
+        assert!(body.contains(&format!("{}{token}", crate::ai_signals::CANARY_CREDENTIAL)));
+        // The link, from another address, is answered
+        assert!(matches!(
+            judge(
+                true,
+                "203.0.113.30",
+                &format!("{}{token}", crate::ai_signals::CANARY_PATH)
+            ),
+            SecurityDecision::Decoy { .. }
+        ));
+        // Without decoys the probe is refused as before
+        assert!(matches!(
+            judge(false, "198.51.100.21", "/.env"),
+            SecurityDecision::WafBlock { .. }
+        ));
     }
 
     /// An error page is served to an address the blocklist would refuse,

@@ -130,6 +130,8 @@ pub mod acme_dns;
 #[cfg(feature = "admin-api")]
 pub mod admin;
 pub mod admin_client;
+/// What the edge sees of an AI behind a request, and the decoys that make one show itself
+pub mod ai_signals;
 pub mod audit_logger;
 pub mod backend_client;
 pub mod backend_limits;
@@ -213,6 +215,7 @@ pub mod tls_acceptor;
 pub mod traffic_shape;
 pub mod waf;
 pub mod waf_crs;
+pub mod web_bot_auth;
 pub mod webtransport_server;
 pub mod ws_tunnel;
 pub mod wt_flow;
