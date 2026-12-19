@@ -300,6 +300,39 @@ static CRAWLERS: &[CrawlerSpec] = &[
         }),
     },
     CrawlerSpec {
+        // Amazon's crawler, its search agent and the fetches an Amazon
+        // customer asks for: each with its own published list
+        family: "amazonbot",
+        ua_tokens: &["amazonbot"],
+        feeds: &["https://amzndevresources.com/amazonbot/amazonbot-ip-addresses.json"],
+        dns_suffixes: &[],
+        sail: None,
+    },
+    CrawlerSpec {
+        family: "amazon-searchbot",
+        ua_tokens: &["amzn-searchbot"],
+        feeds: &["https://amzndevresources.com/amazonbot/searchbot-ip-addresses.json"],
+        dns_suffixes: &[],
+        sail: None,
+    },
+    CrawlerSpec {
+        family: "amazon-user",
+        ua_tokens: &["amzn-user"],
+        feeds: &["https://amzndevresources.com/amazonbot/amznuser-ip-addresses.json"],
+        dns_suffixes: &[],
+        sail: None,
+    },
+    CrawlerSpec {
+        // You.com's crawler: its addresses reverse-resolve under
+        // search.you.com and forward-confirm (it signs with Web Bot Auth as
+        // well, which web_bot_auth verifies on its own)
+        family: "you-youbot",
+        ua_tokens: &["youbot"],
+        feeds: &[],
+        dns_suffixes: &[".search.you.com"],
+        sail: None,
+    },
+    CrawlerSpec {
         family: "yandex",
         ua_tokens: &["yandexbot", "yandeximages", "yandexaccessibilitybot"],
         feeds: &[],
@@ -708,8 +741,9 @@ impl CrawlerVerifier {
 }
 
 /// The prefixes of one published feed: `{"prefixes": [{"ipv4Prefix": "a/n"},
-/// {"ipv6Prefix": "b/m"}]}`, the shape every operator here uses. Unparseable
-/// entries are skipped; an unparseable document is None.
+/// {"ipv6Prefix": "b/m"}]}`, the shape every operator here uses; a bare
+/// address (Amazon's lists name hosts, not networks) is its host's network.
+/// Unparseable entries are skipped; an unparseable document is None.
 pub(crate) fn parse_feed(body: &[u8]) -> Option<Vec<IpNet>> {
     let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
     let prefixes = doc.get("prefixes")?.as_array()?;
@@ -720,7 +754,12 @@ pub(crate) fn parse_feed(body: &[u8]) -> Option<Vec<IpNet>> {
                 p.get("ipv4Prefix")
                     .or_else(|| p.get("ipv6Prefix"))
                     .and_then(serde_json::Value::as_str)
-                    .and_then(|s| s.trim().parse::<IpNet>().ok())
+                    .and_then(|s| {
+                        let s = s.trim();
+                        s.parse::<IpNet>()
+                            .ok()
+                            .or_else(|| s.parse::<IpAddr>().ok().map(IpNet::from))
+                    })
             })
             .map(|net| net.trunc())
             .collect(),
@@ -1683,6 +1722,44 @@ prefix_sets = ["agentic-browser-use"]
         assert_eq!(
             other.classify(home, Some("ClaudeBot/1.0 (claude-code/2.1.287)")),
             CrawlerVerdict::Rejected
+        );
+    }
+
+    #[test]
+    fn amazons_lists_name_hosts_and_are_read_as_their_networks() {
+        // Amazon's lists give bare addresses under "ipv4Prefix": each is its
+        // host's network, not an entry to skip (all skipped, every Amazonbot
+        // request would be off an empty list)
+        let body = br#"{"creationTime":"2026-12-16T19:00:32+00:00","prefixes":[
+            {"ipv4Prefix":"100.24.149.244"},{"ipv4Prefix":"52.70.240.0/24"},
+            {"ipv6Prefix":"2600:1f18::1"},{"ipv4Prefix":"not an address"}]}"#;
+        let nets = parse_feed(body).unwrap();
+        assert_eq!(nets.len(), 3);
+        let host: IpAddr = "100.24.149.244".parse().unwrap();
+        let beside: IpAddr = "100.24.149.245".parse().unwrap();
+        assert!(nets[0].contains(&host) && !nets[0].contains(&beside));
+        assert!(nets[2].contains(&"2600:1f18::1".parse::<IpAddr>().unwrap()));
+
+        let ua = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Amazonbot/0.1) Chrome/119.0 Safari/537.36";
+        let verifier = CrawlerVerifier::new_inline();
+        verifier.set_ranges("amazonbot", &["100.24.149.244/32"]);
+        assert_eq!(verifier.classify(host, Some(ua)), CrawlerVerdict::Verified);
+        let fresh = CrawlerVerifier::new_inline();
+        fresh.set_ranges("amazonbot", &["100.24.149.244/32"]);
+        assert_eq!(fresh.classify(beside, Some(ua)), CrawlerVerdict::Rejected);
+        assert_eq!(
+            CrawlerVerifier::claimed_family("Amzn-SearchBot/0.1"),
+            Some("amazon-searchbot")
+        );
+        assert_eq!(
+            CrawlerVerifier::claimed_family("Amzn-User/0.1"),
+            Some("amazon-user")
+        );
+        assert_eq!(
+            CrawlerVerifier::claimed_family(
+                "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; YouBot/1.0; +https://docs.you.com/youbot; env:prod)"
+            ),
+            Some("you-youbot")
         );
     }
 

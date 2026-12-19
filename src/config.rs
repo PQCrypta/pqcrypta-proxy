@@ -3326,10 +3326,10 @@ pub struct SecurityConfig {
     #[serde(default = "default_tor_exit_refresh_secs")]
     pub tor_exit_refresh_secs: u64,
     /// Verify crawlers against the address ranges their operators publish
-    /// (Google, Bing, DuckDuckGo, Apple, OpenAI, Perplexity, Common Crawl,
-    /// Ahrefs), fetched every six hours and cached in `crawler_ranges_cache`.
-    /// Off, crawlers are
-    /// verified by reverse DNS alone, which cannot verify DuckDuckBot.
+    /// (Google, Bing, DuckDuckGo, Apple, OpenAI, Perplexity, Anthropic,
+    /// Mistral AI, Amazon, Common Crawl, Ahrefs), fetched every six hours
+    /// and cached in `crawler_ranges_cache`. Off, crawlers are verified by
+    /// reverse DNS alone, which cannot verify DuckDuckBot.
     #[serde(default = "default_true")]
     pub crawler_published_ranges: bool,
     /// Refuse a request whose AI crawler name its operator's own published

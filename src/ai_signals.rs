@@ -79,6 +79,8 @@ const UA_TOKENS: &[(&str, &str)] = &[
     ("meta-externalagent", "ua-ai-crawler:meta-externalagent"),
     ("meta-externalfetcher", "ua-ai-crawler:meta-externalfetcher"),
     ("amazonbot", "ua-ai-crawler:amazonbot"),
+    ("amzn-searchbot", "ua-ai-crawler:amazon-searchbot"),
+    ("amzn-user", "ua-ai-crawler:amazon-user"),
     ("cohere-ai", "ua-ai-crawler:cohere-ai"),
     (
         "cohere-training-data-crawler",
