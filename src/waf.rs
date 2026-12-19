@@ -1763,10 +1763,7 @@ fn crs_layer(config: &WafConfig, previous: Option<&Arc<CrsLayer>>) -> Option<Arc
 /// A request's head as CRS reads it.
 /// A query split around the arguments `lifted` names: the rest of the query
 /// as sent, and each named argument's (decoded name, value as sent).
-fn split_query<'q>(
-    query: &'q str,
-    lifted: impl Fn(&str) -> bool,
-) -> (String, Vec<(String, &'q str)>) {
+fn split_query(query: &str, lifted: impl Fn(&str) -> bool) -> (String, Vec<(String, &str)>) {
     let mut kept: Vec<&str> = Vec::new();
     let mut out: Vec<(String, &str)> = Vec::new();
     for part in query.split('&').filter(|p| !p.is_empty()) {
