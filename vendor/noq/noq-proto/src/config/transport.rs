@@ -39,6 +39,7 @@ pub struct TransportConfig {
     pub(crate) send_unknown_frame_type: Option<u64>,
     pub(crate) send_invalid_transport_param: Option<(u64, u64)>,
     pub(crate) send_path_challenge: bool,
+    pub(crate) send_fairness: bool,
 
     pub(crate) packet_threshold: u32,
     pub(crate) time_threshold: f32,
@@ -164,11 +165,22 @@ impl TransportConfig {
         self
     }
 
-    /// Has no effect. Equal-priority send streams are always scheduled round-robin.
-    #[deprecated(
-        note = "Send fairness is now always enabled. Neither enabling nor disabling it has no effect."
-    )]
-    pub fn send_fairness(&mut self, _value: bool) -> &mut Self {
+    /// Sets the default incremental flag for send streams.
+    ///
+    /// With the default incremental value of `true`, streams take turns in round-robin order.
+    /// Passing `false` is equivalent to setting `incremental = false` on every stream while leaving
+    /// all streams in the same priority group. The scheduler favors lower stream IDs in that case.
+    ///
+    /// [`SendStream::set_priority`] assigns a stream to a priority group. Streams have priority 0
+    /// by default. Higher-priority streams are scheduled first. [`SendStream::set_incremental`]
+    /// overrides the default for one stream. Within a group, non-incremental streams are scheduled
+    /// before incremental streams, and incremental streams take turns.
+    ///
+    /// [`SendStream::set_priority`]: crate::SendStream::set_priority
+    /// [`SendStream::set_incremental`]: crate::SendStream::set_incremental
+    #[deprecated(note = "use SendStream::set_incremental and SendStream::set_priority instead")]
+    pub fn send_fairness(&mut self, default_incremental: bool) -> &mut Self {
+        self.send_fairness = default_incremental;
         self
     }
 
@@ -750,6 +762,7 @@ impl Default for TransportConfig {
             send_unknown_frame_type: None,
             send_invalid_transport_param: None,
             send_path_challenge: false,
+            send_fairness: true,
 
             packet_threshold: 3,
             time_threshold: 9.0 / 8.0,
@@ -811,6 +824,7 @@ impl fmt::Debug for TransportConfig {
             send_unknown_frame_type,
             send_invalid_transport_param,
             send_path_challenge,
+            send_fairness,
             packet_threshold,
             time_threshold,
             initial_rtt,
@@ -856,6 +870,7 @@ impl fmt::Debug for TransportConfig {
             .field("send_unknown_frame_type", send_unknown_frame_type)
             .field("send_invalid_transport_param", send_invalid_transport_param)
             .field("send_path_challenge", send_path_challenge)
+            .field("send_fairness", send_fairness)
             .field("packet_threshold", packet_threshold)
             .field("time_threshold", time_threshold)
             .field("initial_rtt", initial_rtt)

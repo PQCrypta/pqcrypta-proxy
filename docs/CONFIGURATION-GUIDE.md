@@ -290,6 +290,7 @@ proto_pollution = true  # __proto__, constructor.prototype
 graphql = false         # Schema introspection — off, legitimate for public schemas
 request_anomaly = true  # Request smuggling, header injection, diagnostic methods
 scanner_probe = true    # Reconnaissance probe paths (.git, .env, wp-login, …)
+decoys = false          # Answer a refused secrets probe with a canary decoy (ai_signals.rs)
 block_scanner_uas = true
 
 # Inspection surface

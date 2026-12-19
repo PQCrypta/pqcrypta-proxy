@@ -686,6 +686,19 @@ pub struct HandshakeFacts {
     pub(crate) prepared: std::sync::OnceLock<[Option<http::HeaderValue>; 7]>,
 }
 
+/// Whether a TLS key-exchange group name is post-quantum: an ML-KEM group, or
+/// one of the providers' experimental KEM groups (`pqc.experimental_groups`).
+pub fn is_post_quantum_group(group: &str) -> bool {
+    if crate::pqc_tls::PqcKemAlgorithm::from_str(group).is_some() {
+        return true;
+    }
+    #[cfg(feature = "pqc")]
+    if crate::provider_kx::is_kem_named(group) {
+        return true;
+    }
+    false
+}
+
 impl HandshakeFacts {
     /// Whether the negotiated group carries ML-KEM.
     ///
@@ -699,17 +712,7 @@ impl HandshakeFacts {
     /// log and the metrics, `x-pqc-enabled: false`, and refused under
     /// `downgrade_action = "block"`.
     pub fn is_post_quantum(&self) -> bool {
-        let Some(group) = self.kex_group.as_deref() else {
-            return false;
-        };
-        if crate::pqc_tls::PqcKemAlgorithm::from_str(group).is_some() {
-            return true;
-        }
-        #[cfg(feature = "pqc")]
-        if crate::provider_kx::is_kem_named(group) {
-            return true;
-        }
-        false
+        self.kex_group.as_deref().is_some_and(is_post_quantum_group)
     }
 
     /// The headers [`inject_headers`](Self::inject_headers) owns.

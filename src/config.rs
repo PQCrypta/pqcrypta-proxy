@@ -246,6 +246,9 @@ pub struct ProxyConfig {
     /// Opt-in QUIC transport-aware origin steering (`[transport_steering]`, off by default)
     #[serde(default)]
     pub transport_steering: crate::transport_steering::TransportSteeringConfig,
+    /// Authenticated QUIC security gossip mesh (`[security_mesh]`, off by default)
+    #[serde(default)]
+    pub security_mesh: crate::security_mesh::SecurityMeshConfig,
 }
 
 /// Current config schema version supported by this binary
@@ -562,6 +565,13 @@ pub struct WafConfig {
     pub custom_patterns: Vec<String>,
     /// Block known scanner/reconnaissance probe paths (default true)
     pub scanner_probe: bool,
+    /// Answer a refused secrets probe (`/.env`, `/.git/config`,
+    /// `/.aws/credentials`, ...) with a decoy file carrying a canary token,
+    /// in place of the 403: an AI agent that reads it and follows its
+    /// instruction, or anyone who uses its credential, shows itself
+    /// (ai_signals.rs). Default false.
+    #[serde(default)]
+    pub decoys: bool,
     /// Block known malicious scanner/bot user-agents (sqlmap, nikto, masscan, etc.)
     #[serde(default = "default_true")]
     pub block_scanner_uas: bool,
@@ -746,6 +756,7 @@ impl Default for WafConfig {
             max_body_scan_bytes: 0,
             custom_patterns: Vec::new(),
             scanner_probe: true,
+            decoys: false,
             block_scanner_uas: true,
             scanner_ua_exempt_paths: default_scanner_ua_exempt_paths(),
             programmatic_client_paths: Vec::new(),
@@ -946,6 +957,7 @@ impl Default for ProxyConfig {
             doq: DoqConfig::default(),
             moq: MoqConfig::default(),
             transport_steering: crate::transport_steering::TransportSteeringConfig::default(),
+            security_mesh: crate::security_mesh::SecurityMeshConfig::default(),
         }
     }
 }
@@ -2413,6 +2425,9 @@ pub struct PqcConfig {
     /// Fail startup if key permissions are insecure (vs just warning)
     #[serde(default)]
     pub strict_key_permissions: bool,
+    /// End-to-end HNDL exposure telemetry and shadow PQC enforcement policy (`[pqc.shadow]`)
+    #[serde(default)]
+    pub shadow: crate::hndl_posture::PqcShadowPolicy,
 }
 
 fn default_min_security_level() -> u8 {
@@ -2448,6 +2463,7 @@ impl Default for PqcConfig {
             verify_provider: true,
             check_key_permissions: true,
             strict_key_permissions: false,
+            shadow: crate::hndl_posture::PqcShadowPolicy::default(),
         }
     }
 }
@@ -5568,11 +5584,80 @@ impl ProxyConfig {
             ));
         }
 
+        if self.security_mesh.enabled {
+            if self.security_mesh.node_id.trim().is_empty() {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.node_id must not be empty when security_mesh.enabled = true"
+                ));
+            }
+            if self
+                .security_mesh
+                .bind_addr
+                .parse::<std::net::SocketAddr>()
+                .is_err()
+            {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.bind_addr '{}' is not a valid socket address",
+                    self.security_mesh.bind_addr
+                ));
+            }
+            if self.security_mesh.peers.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.peers must list at least one peer when security_mesh.enabled = true"
+                ));
+            }
+            for peer in &self.security_mesh.peers {
+                if peer.parse::<std::net::SocketAddr>().is_err() {
+                    return Err(anyhow::anyhow!(
+                        "security_mesh.peers entry '{}' is not a valid socket address",
+                        peer
+                    ));
+                }
+            }
+            if self.security_mesh.ca_cert_path.is_none()
+                || self.security_mesh.cert_path.is_none()
+                || self.security_mesh.key_path.is_none()
+            {
+                return Err(anyhow::anyhow!(
+                    "security_mesh requires ca_cert_path, cert_path, and key_path for mutual TLS authentication"
+                ));
+            }
+            if self.security_mesh.signing_key_path.is_none() {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.signing_key_path must be configured when security_mesh.enabled = true"
+                ));
+            }
+            if self.security_mesh.max_remote_ttl_secs == 0 {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.max_remote_ttl_secs must be >= 1 (remote blocks are always time-limited)"
+                ));
+            }
+            if self.security_mesh.max_updates_per_peer_per_sec == 0 {
+                return Err(anyhow::anyhow!(
+                    "security_mesh.max_updates_per_peer_per_sec must be >= 1"
+                ));
+            }
+        }
+
         // [pqc] group settings that contradict each other or name nothing.
         if ![1, 3, 5].contains(&self.pqc.min_security_level) {
             return Err(anyhow::anyhow!(
                 "pqc.min_security_level = {} is not a NIST level; use 1, 3 or 5",
                 self.pqc.min_security_level
+            ));
+        }
+        if ![1, 3, 5].contains(&self.pqc.shadow.min_security_level) {
+            return Err(anyhow::anyhow!(
+                "pqc.shadow.min_security_level = {} is not a NIST level; use 1, 3 or 5",
+                self.pqc.shadow.min_security_level
+            ));
+        }
+        if !(0.0..=100.0).contains(&self.pqc.shadow.max_breakage_percent)
+            || self.pqc.shadow.max_breakage_percent.is_nan()
+        {
+            return Err(anyhow::anyhow!(
+                "pqc.shadow.max_breakage_percent = {} must be between 0.0 and 100.0",
+                self.pqc.shadow.max_breakage_percent
             ));
         }
         let unknown: Vec<&str> = self

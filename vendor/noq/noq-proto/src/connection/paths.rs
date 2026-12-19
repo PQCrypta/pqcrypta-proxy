@@ -826,7 +826,7 @@ impl RttEstimator {
         self.smoothed.unwrap_or(self.latest)
     }
 
-    /// Whether an RTT has been measured, or [`Self::get`] is still the initial RTT
+    /// Whether an RTT has been measured, or [`Self::get`] is still the initial RTT.
     pub(crate) fn has_sample(&self) -> bool {
         self.smoothed.is_some()
     }
@@ -1020,15 +1020,18 @@ pub(super) struct PathStatusState {
 
 impl PathStatusState {
     /// To be called on received PATH_STATUS_AVAILABLE/PATH_STATUS_BACKUP frames
-    pub(super) fn remote_update(&mut self, status: PathStatus, seq: VarInt) {
+    /// Returns whether the update was newer than what the peer last said.
+    pub(super) fn remote_update(&mut self, status: PathStatus, seq: VarInt) -> bool {
         if self.remote_status.is_some_and(|(curr, _)| curr >= seq) {
-            return trace!(%seq, "ignoring path status update");
+            trace!(%seq, "ignoring path status update");
+            return false;
         }
 
         let prev = self.remote_status.replace((seq, status)).map(|(_, s)| s);
         if prev != Some(status) {
             debug!(?status, ?seq, "remote changed path status");
         }
+        true
     }
 
     /// Updates the local status

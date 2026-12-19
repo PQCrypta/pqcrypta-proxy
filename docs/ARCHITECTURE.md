@@ -77,6 +77,7 @@ src/
 ├── acme_dns.rs             # DNS-based ACME challenges
 ├── admin.rs                # Admin HTTP API for health, metrics, config reload, and graceful shutdown
 ├── admin_client.rs         # `--admin METHOD PATH`: a request to this node's admin API with its token, signed where hmac_secret is set
+├── ai_signals.rs           # What the edge sees of an AI behind a request (User-Agent, prompt injection, a model's output), and the canary decoys
 ├── audit_logger.rs         # Structured audit logging for security-relevant events
 ├── backend_client.rs       # Connections to backends
 ├── backend_limits.rs       # How many requests each backend has in flight at once, for the whole process
@@ -109,6 +110,7 @@ src/
 ├── fuzz_support.rs         # Mutation fuzzing for the parsers that read raw client bytes
 ├── fuzzing.rs              # Entry points for the coverage-guided fuzz targets in fuzz/ (built under cfg(fuzzing))
 ├── health.rs               # Backend health probes on each backend's interval; what the admin API reports
+├── hndl_posture.rs         # End-to-end HNDL cryptographic posture tracker and shadow PQC enforcement simulator
 ├── host_names.rs           # Host names in security.pentest_bypass_ips and the [masque] client lists
 ├── http3_features.rs       # HTTP/3 Advanced Features Module
 ├── http_listener/          # HTTP/1.1 and HTTP/2 reverse proxy with TLS termination, re-encryption, and passthrough
@@ -140,6 +142,7 @@ src/
 ├── secret_source.rs        # Secret settings named by systemd credential or file rather than written in the configuration
 ├── secure_random.rs        # Keys, nonces and tokens, from AWS-LC's DRBG
 ├── security.rs             # Security middleware module
+├── security_mesh.rs        # Authenticated QUIC mTLS security gossip mesh ([security_mesh])
 ├── service_notify.rs       # The service manager's notification protocol (sd_notify(3))
 ├── speedtest.rs            # Native speed test session handler for WebTransport connections on /speedtest
 ├── speedtest_budget.rs     # What one client may take of the speed test
@@ -154,6 +157,7 @@ src/
 ├── transport_steering.rs   # Opt-in QUIC transport-aware origin steering with weighted/canary guardrails ([transport_steering])
 ├── waf.rs                  # Web Application Firewall (WAF) module
 ├── waf_crs.rs              # The OWASP Core Rule Set beside the native WAF rules ([waf.crs])
+├── web_bot_auth.rs         # Web Bot Auth: a signed agent's RFC 9421 signature checked against its published Ed25519 keys
 ├── webtransport_server.rs  # WebTransport sessions on every QUIC port: their admission (Origin, per-client and per-origin caps) and serving
 ├── ws_tunnel.rs            # WebSocket tunnels to a backend, for every transport a client may use
 ├── wt_flow.rs              # A WebTransport session's flow control and its CONNECT stream's capsules (draft 17)

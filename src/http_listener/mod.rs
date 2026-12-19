@@ -544,6 +544,7 @@ where
 
     fn call(&mut self, mut req: Request<B>) -> Self::Future {
         self.conn.apply_headers(req.headers_mut(), self.is_http1);
+        req.extensions_mut().insert(Arc::clone(&self.conn));
         self.inner.call(req)
     }
 }
@@ -3568,6 +3569,10 @@ async fn proxy_handler(
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = req.headers().clone();
+    let conn_info = req
+        .extensions()
+        .get::<Arc<crate::tls_acceptor::FingerprintedConnection>>()
+        .cloned();
     // `server.request_id_header`: resolved once, sent to the backend and echoed
     // on the response. `None` when the setting is empty.
     let request_id =
@@ -4046,6 +4051,35 @@ async fn proxy_handler(
                         )),
                     });
                 }
+                let (client_tls, kex_group, post_quantum, ech, ja4) = match conn_info.as_ref() {
+                    Some(ci) => (
+                        true,
+                        ci.handshake.kex_group.as_deref(),
+                        ci.handshake
+                            .kex_group
+                            .as_ref()
+                            .map(|_| ci.handshake.is_post_quantum()),
+                        (!ci.handshake.ech.is_empty()).then_some(ci.handshake.ech),
+                        ci.ja4_hash.as_deref(),
+                    ),
+                    None => (false, None, None, None, None),
+                };
+                state.metrics.tls.hndl_posture().record(
+                    &crate::hndl_posture::RequestPostureInput {
+                        client_tls,
+                        kex_group,
+                        post_quantum,
+                        ech,
+                        ja4,
+                        configured_host: route.host.as_deref(),
+                        configured_route: Some(
+                            route.name.as_deref().unwrap_or(route.backend.as_str()),
+                        ),
+                        origin_configured_tls_mode: None,
+                        origin_connected_leg: None,
+                        enforced_refused: false,
+                    },
+                );
                 return finish_cached_response(
                     &state,
                     route,
@@ -4404,6 +4438,44 @@ async fn proxy_handler(
             Err((crate::backend_client::SendError::TimedOut(_), _)) => Err(()),
             Err((crate::backend_client::SendError::Failed(e), _)) => Ok(Err(e)),
         };
+
+        {
+            let (client_tls, kex_group, post_quantum, ech, ja4) = match conn_info.as_ref() {
+                Some(ci) => (
+                    true,
+                    ci.handshake.kex_group.as_deref(),
+                    ci.handshake
+                        .kex_group
+                        .as_ref()
+                        .map(|_| ci.handshake.is_post_quantum()),
+                    (!ci.handshake.ech.is_empty()).then_some(ci.handshake.ech),
+                    ci.ja4_hash.as_deref(),
+                ),
+                None => (false, None, None, None, None),
+            };
+            let origin_connected_leg = result
+                .as_ref()
+                .ok()
+                .and_then(|r| r.as_ref().ok())
+                .and_then(|(_, lease)| lease.connection_facts())
+                .map(|facts| crate::hndl_posture::OriginLegSecurity::from_upstream_facts(&facts));
+            state
+                .metrics
+                .tls
+                .hndl_posture()
+                .record(&crate::hndl_posture::RequestPostureInput {
+                    client_tls,
+                    kex_group,
+                    post_quantum,
+                    ech,
+                    ja4,
+                    configured_host: route.host.as_deref(),
+                    configured_route: Some(route.name.as_deref().unwrap_or(route.backend.as_str())),
+                    origin_configured_tls_mode: Some(backend_cfg.tls_mode.clone()),
+                    origin_connected_leg,
+                    enforced_refused: false,
+                });
+        }
 
         match result {
             Err(_) => {

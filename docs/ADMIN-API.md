@@ -41,6 +41,8 @@ the client certificate; with `hmac_secret`, a signed request; `GET` of the three
 | `/security/geoip/{ip}` | GET | What the GeoIP and ASN databases say about an address, and whether a location rule blocks it |
 | `/security/fingerprints` | GET | Observed fingerprints, one per JA4, most recently seen first (`?limit=N`) |
 | `/security/threats` | GET | What is being refused, and why |
+| `/security/mesh` | GET | Authenticated QUIC security mesh status, mTLS peer count, and replay/rate counters |
+| `/security/mesh/peers/{node_id}/drop` | POST | Drop and drain every active remote block and JA4 ban originating from a peer |
 | `/waf/explain` | POST | Every WAF rule a request matches and what enforcement would do, without counting it |
 | `/health/quic` | GET | QUIC listener health — port, migration status, active connections |
 | `/health/webtransport` | GET | WebTransport health — active sessions, allowed origins, limits |
@@ -58,6 +60,8 @@ the client certificate; with `hmac_secret`, a signed request; `GET` of the three
 | `/moq/tracks` | GET | Tracks the relay holds: Largest Object, publishers, subscribers, cached bytes |
 | `/moq/namespaces` | GET | Namespaces publishers advertise (serialized form, draft-ietf-moq-transport section 8.8) |
 | `/transport/steering` | GET | Opt-in QUIC transport-aware steering status, guardrail skips, and RFC 5861 stale counters |
+| `/pqc/posture` | GET | End-to-end HNDL exposure posture, configured vs connected origin telemetry, and shadow PQC enforcement report |
+| `/pqc/shadow/reset` | POST | Restart the `/pqc/posture` report window (`since_unix`) while leaving `/metrics` counters monotonic |
 
 ### Example
 

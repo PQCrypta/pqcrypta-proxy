@@ -238,7 +238,10 @@ impl Wire {
 
 /// The one connection an HTTP/2 or HTTP/3 origin's requests share
 enum Multiplexed<B> {
-    H2(http2::SendRequest<B>),
+    H2 {
+        send: http2::SendRequest<B>,
+        facts: UpstreamConnectionFacts,
+    },
     H3 {
         send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
         connection: quinn::Connection,
@@ -246,6 +249,7 @@ enum Multiplexed<B> {
         /// or the connection closing
         driving: Arc<std::sync::atomic::AtomicBool>,
         _endpoint: quinn::Endpoint,
+        facts: UpstreamConnectionFacts,
     },
 }
 
@@ -281,6 +285,17 @@ pub fn idle_by_backend() -> Vec<(String, u64)> {
             )
         })
         .collect()
+}
+
+/// Measured transport and TLS facts observed on an established upstream connection.
+#[derive(Debug, Clone)]
+pub struct UpstreamConnectionFacts {
+    pub is_tls: bool,
+    pub is_unix: bool,
+    pub peer_addr: Option<std::net::SocketAddr>,
+    pub tls_version: Option<String>,
+    pub kex_group: Option<String>,
+    pub post_quantum: Option<bool>,
 }
 
 /// One backend: where it is, how to reach it, and its connections.
@@ -354,6 +369,7 @@ impl TlsSource {
 
 struct Idle<B> {
     tx: http1::SendRequest<B>,
+    facts: UpstreamConnectionFacts,
     /// When it stops being reused: the pool's idle timeout, or sooner, where
     /// the backend said it closes idle connections sooner
     until: Instant,
@@ -452,12 +468,21 @@ impl RetryPolicy {
 pub struct Lease<B> {
     tx: Option<http1::SendRequest<B>>,
     origin: Arc<Origin<B>>,
+    /// Measured transport and TLS facts from the connection carrying this exchange.
+    facts: Option<UpstreamConnectionFacts>,
     /// How long the backend said it keeps the connection idle
     /// ([`backend_keep_alive`])
     keep_alive: Option<Duration>,
     /// The request's place under its backend's limit (`backend_limits`),
     /// given back with the connection
     _place: crate::backend_limits::Place,
+}
+
+impl<B> Lease<B> {
+    /// Measured transport and TLS facts from the established upstream connection.
+    pub fn connection_facts(&self) -> Option<UpstreamConnectionFacts> {
+        self.facts.clone()
+    }
 }
 
 impl<B> std::fmt::Debug for Lease<B> {
@@ -472,8 +497,8 @@ impl<B> std::fmt::Debug for Lease<B> {
 impl<B> Lease<B> {
     /// The exchange is complete: the connection can carry another request.
     pub fn release(mut self) {
-        if let Some(tx) = self.tx.take() {
-            self.origin.put(tx, self.keep_alive);
+        if let (Some(tx), Some(facts)) = (self.tx.take(), self.facts.take()) {
+            self.origin.put(tx, facts, self.keep_alive);
         }
     }
 }
@@ -589,7 +614,12 @@ impl<B> Origin<B> {
 
     /// Return a connection, pruning any that have sat idle too long. One the
     /// backend keeps for no longer than [`KEEP_ALIVE_MARGIN`] is not kept.
-    fn put(&self, tx: http1::SendRequest<B>, keep_alive: Option<Duration>) {
+    fn put(
+        &self,
+        tx: http1::SendRequest<B>,
+        facts: UpstreamConnectionFacts,
+        keep_alive: Option<Duration>,
+    ) {
         if !self.pooling || tx.is_closed() {
             return;
         }
@@ -613,6 +643,7 @@ impl<B> Origin<B> {
         if idle.len() < self.max_idle {
             idle.push_back(Idle {
                 tx,
+                facts,
                 until: now + reuse_for,
             });
         }
@@ -620,14 +651,14 @@ impl<B> Origin<B> {
     }
 
     /// The most recently returned connection that is still usable.
-    fn take(&self) -> Option<http1::SendRequest<B>> {
+    fn take(&self) -> Option<(http1::SendRequest<B>, UpstreamConnectionFacts)> {
         let now = Instant::now();
         let mut idle = self.idle.lock();
         let before = idle.len();
         let mut usable = None;
         while let Some(c) = idle.pop_back() {
             if !c.tx.is_closed() && now < c.until {
-                usable = Some(c.tx);
+                usable = Some((c.tx, c.facts));
                 break;
             }
         }
@@ -893,7 +924,7 @@ where
 
         // Reused connections first. A request hyper could not put on one comes
         // back unsent and goes to the next.
-        while let Some(mut tx) = origin.take() {
+        while let Some((mut tx, facts)) = origin.take() {
             match tokio::time::timeout(self.connect_timeout, tx.ready()).await {
                 Ok(Ok(())) => {}
                 _ => continue,
@@ -907,6 +938,7 @@ where
                         Lease {
                             tx: Some(tx),
                             origin,
+                            facts: Some(facts),
                             keep_alive,
                             _place: place,
                         },
@@ -949,8 +981,8 @@ where
         // connect, TLS handshake, HTTP/1.1 handshake — is most of this
         // function's size. Inline, every request's state machine carried room
         // for it and was copied with it on every spawn.
-        let mut tx = match Box::pin(self.connect(&origin)).await {
-            Ok(tx) => tx,
+        let (mut tx, facts) = match Box::pin(self.connect(&origin)).await {
+            Ok(conn) => conn,
             Err(error) => {
                 return Err(Failed {
                     error,
@@ -966,6 +998,7 @@ where
                     Lease {
                         tx: Some(tx),
                         origin,
+                        facts: Some(facts),
                         keep_alive,
                         _place: place,
                     },
@@ -1049,20 +1082,31 @@ where
         Ok(origin)
     }
 
-    async fn connect(&self, origin: &Origin<B>) -> anyhow::Result<http1::SendRequest<B>> {
+    async fn connect(
+        &self,
+        origin: &Origin<B>,
+    ) -> anyhow::Result<(http1::SendRequest<B>, UpstreamConnectionFacts)> {
         #[cfg(unix)]
         if let Some(path) = &origin.unix {
             let socket =
                 tokio::time::timeout(self.connect_timeout, tokio::net::UnixStream::connect(path))
                     .await
                     .map_err(|_| anyhow::anyhow!("connect to {} timed out", path.display()))??;
+            let facts = UpstreamConnectionFacts {
+                is_tls: false,
+                is_unix: true,
+                peer_addr: None,
+                tls_version: None,
+                kex_group: None,
+                post_quantum: None,
+            };
             let (tx, conn) = http1::handshake(TokioIo::new(socket)).await?;
             tokio::spawn(async move {
                 if let Err(e) = conn.await {
                     debug!("backend connection ended: {e}");
                 }
             });
-            return Ok(tx);
+            return Ok((tx, facts));
         }
         #[cfg(not(unix))]
         if origin.unix.is_some() {
@@ -1082,22 +1126,46 @@ where
                 )
                 .await
                 .map_err(|_| anyhow::anyhow!("TLS to {} timed out", origin.address))??;
+                let (io, conn) = tls.get_ref();
+                let tls_version = conn.protocol_version().map(|v| format!("{v:?}"));
+                let kex_group = conn
+                    .negotiated_key_exchange_group()
+                    .map(|g| crate::tls::group_name(g.name()));
+                let post_quantum = kex_group
+                    .as_deref()
+                    .map(crate::tls_acceptor::is_post_quantum_group);
+                let facts = UpstreamConnectionFacts {
+                    is_tls: true,
+                    is_unix: false,
+                    peer_addr: io.peer_addr().ok(),
+                    tls_version,
+                    kex_group,
+                    post_quantum,
+                };
                 let (tx, conn) = http1::handshake(TokioIo::new(tls)).await?;
                 tokio::spawn(async move {
                     if let Err(e) = conn.await {
                         debug!("backend connection ended: {e}");
                     }
                 });
-                Ok(tx)
+                Ok((tx, facts))
             }
             None => {
+                let facts = UpstreamConnectionFacts {
+                    is_tls: false,
+                    is_unix: false,
+                    peer_addr: tcp.peer_addr().ok(),
+                    tls_version: None,
+                    kex_group: None,
+                    post_quantum: None,
+                };
                 let (tx, conn) = http1::handshake(TokioIo::new(tcp)).await?;
                 tokio::spawn(async move {
                     if let Err(e) = conn.await {
                         debug!("backend connection ended: {e}");
                     }
                 });
-                Ok(tx)
+                Ok((tx, facts))
             }
         }
     }
@@ -1118,8 +1186,8 @@ where
         place: crate::backend_limits::Place,
     ) -> Result<(http::Response<BackendBody>, Lease<B>), Failed<B>> {
         let req = multiplexed_form(req, origin.tls.is_some(), http::Version::HTTP_2);
-        let mut tx = match self.h2_sender(&origin).await {
-            Ok(tx) => tx,
+        let (mut tx, facts) = match self.h2_sender(&origin).await {
+            Ok(conn) => conn,
             Err(error) => {
                 return Err(Failed {
                     error,
@@ -1139,6 +1207,7 @@ where
                 Lease {
                     tx: None,
                     origin,
+                    facts: Some(facts),
                     keep_alive: None,
                     _place: place,
                 },
@@ -1153,19 +1222,28 @@ where
         }
     }
 
-    async fn h2_sender(&self, origin: &Origin<B>) -> anyhow::Result<http2::SendRequest<B>> {
+    async fn h2_sender(
+        &self,
+        origin: &Origin<B>,
+    ) -> anyhow::Result<(http2::SendRequest<B>, UpstreamConnectionFacts)> {
         let mut shared = origin.multiplexed.lock().await;
-        if let Some(Multiplexed::H2(tx)) = shared.as_ref() {
-            if !tx.is_closed() {
-                return Ok(tx.clone());
+        if let Some(Multiplexed::H2 { send, facts }) = shared.as_ref() {
+            if !send.is_closed() {
+                return Ok((send.clone(), facts.clone()));
             }
         }
-        let tx = Box::pin(self.connect_h2(origin)).await?;
-        *shared = Some(Multiplexed::H2(tx.clone()));
-        Ok(tx)
+        let (tx, facts) = Box::pin(self.connect_h2(origin)).await?;
+        *shared = Some(Multiplexed::H2 {
+            send: tx.clone(),
+            facts: facts.clone(),
+        });
+        Ok((tx, facts))
     }
 
-    async fn connect_h2(&self, origin: &Origin<B>) -> anyhow::Result<http2::SendRequest<B>> {
+    async fn connect_h2(
+        &self,
+        origin: &Origin<B>,
+    ) -> anyhow::Result<(http2::SendRequest<B>, UpstreamConnectionFacts)> {
         let tcp = tokio::time::timeout(self.connect_timeout, TcpStream::connect(&origin.address))
             .await
             .map_err(|_| anyhow::anyhow!("connect to {} timed out", origin.address))??;
@@ -1185,23 +1263,47 @@ where
                         origin.address
                     ));
                 }
+                let (io, conn) = tls.get_ref();
+                let tls_version = conn.protocol_version().map(|v| format!("{v:?}"));
+                let kex_group = conn
+                    .negotiated_key_exchange_group()
+                    .map(|g| crate::tls::group_name(g.name()));
+                let post_quantum = kex_group
+                    .as_deref()
+                    .map(crate::tls_acceptor::is_post_quantum_group);
+                let facts = UpstreamConnectionFacts {
+                    is_tls: true,
+                    is_unix: false,
+                    peer_addr: io.peer_addr().ok(),
+                    tls_version,
+                    kex_group,
+                    post_quantum,
+                };
                 let (tx, conn) = http2::handshake(exec, TokioIo::new(tls)).await?;
                 tokio::spawn(async move {
                     if let Err(e) = conn.await {
                         debug!("backend HTTP/2 connection ended: {e}");
                     }
                 });
-                Ok(tx)
+                Ok((tx, facts))
             }
             // Cleartext: HTTP/2 with prior knowledge (RFC 9113 section 3.3)
             None => {
+                let facts = UpstreamConnectionFacts {
+                    is_tls: false,
+                    is_unix: false,
+                    peer_addr: tcp.peer_addr().ok(),
+                    tls_version: None,
+                    kex_group: None,
+                    post_quantum: None,
+                };
                 let (tx, conn) = http2::handshake(exec, TokioIo::new(tcp)).await?;
                 tokio::spawn(async move {
                     if let Err(e) = conn.await {
                         debug!("backend HTTP/2 connection ended: {e}");
                     }
                 });
-                Ok(tx)
+                Ok((tx, facts))
             }
         }
     }
@@ -1216,7 +1318,7 @@ where
         place: crate::backend_limits::Place,
     ) -> Result<(http::Response<BackendBody>, Lease<B>), Failed<B>> {
         let req = multiplexed_form(req, true, http::Version::HTTP_3);
-        let (mut send, connection_id) = match self.h3_sender(&origin).await {
+        let (mut send, connection_id, facts) = match self.h3_sender(&origin).await {
             Ok(send) => send,
             Err(error) => {
                 return Err(Failed {
@@ -1301,6 +1403,7 @@ where
                 Lease {
                     tx: None,
                     origin,
+                    facts: Some(facts),
                     keep_alive: None,
                     _place: place,
                 },
@@ -1323,30 +1426,37 @@ where
     async fn h3_sender(
         &self,
         origin: &Origin<B>,
-    ) -> anyhow::Result<(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>, usize)> {
+    ) -> anyhow::Result<(
+        h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+        usize,
+        UpstreamConnectionFacts,
+    )> {
         let mut shared = origin.multiplexed.lock().await;
         if let Some(Multiplexed::H3 {
             send,
             connection,
             driving,
+            facts,
             ..
         }) = shared.as_ref()
         {
             if connection.close_reason().is_none()
                 && driving.load(std::sync::atomic::Ordering::Acquire)
             {
-                return Ok((send.clone(), connection.stable_id()));
+                return Ok((send.clone(), connection.stable_id(), facts.clone()));
             }
         }
-        let (send, connection, driving, endpoint) = Box::pin(self.connect_h3(origin)).await?;
+        let (send, connection, driving, endpoint, facts) =
+            Box::pin(self.connect_h3(origin)).await?;
         let id = connection.stable_id();
         *shared = Some(Multiplexed::H3 {
             send: send.clone(),
             connection,
             driving,
             _endpoint: endpoint,
+            facts: facts.clone(),
         });
-        Ok((send, id))
+        Ok((send, id, facts))
     }
 
     /// The origin's HTTP/3 connection `id` takes no more requests: the next
@@ -1367,6 +1477,7 @@ where
         quinn::Connection,
         Arc<std::sync::atomic::AtomicBool>,
         quinn::Endpoint,
+        UpstreamConnectionFacts,
     )> {
         let (config, server_name) = origin
             .quic
@@ -1388,6 +1499,22 @@ where
         )
         .await
         .map_err(|_| anyhow::anyhow!("QUIC to {} timed out", origin.address))??;
+        let kex_group = connection
+            .handshake_data()
+            .and_then(|h| h.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .and_then(|h| h.negotiated_key_exchange_group)
+            .map(crate::tls::group_name);
+        let post_quantum = kex_group
+            .as_deref()
+            .map(crate::tls_acceptor::is_post_quantum_group);
+        let facts = UpstreamConnectionFacts {
+            is_tls: true,
+            is_unix: false,
+            peer_addr: Some(target),
+            tls_version: Some("TLSv1_3".to_string()),
+            kex_group,
+            post_quantum,
+        };
         let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
             .await
             .map_err(|e| anyhow::anyhow!("HTTP/3 to {}: {e}", origin.address))?;
@@ -1398,7 +1525,7 @@ where
             ended.store(false, std::sync::atomic::Ordering::Release);
             debug!("backend HTTP/3 connection ended: {e}");
         });
-        Ok((send, connection, driving, endpoint))
+        Ok((send, connection, driving, endpoint, facts))
     }
 }
 

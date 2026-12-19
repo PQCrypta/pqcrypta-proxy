@@ -264,6 +264,13 @@ impl TransportSteering {
         self.config.load_full()
     }
 
+    /// Borrow the active `[transport_steering]` configuration without bumping the
+    /// `Arc` reference count.
+    pub fn with_config<R>(&self, f: impl FnOnce(&TransportSteeringConfig) -> R) -> R {
+        let cfg = self.config.load();
+        f(&cfg)
+    }
+
     /// Classify path telemetry and record steering eligibility.
     pub fn evaluate_path(
         &self,
@@ -273,11 +280,36 @@ impl TransportSteering {
         has_affinity: bool,
         has_custom_weights: bool,
     ) -> (LinkClass, bool) {
-        let cfg = self.config.load();
+        self.with_config(|cfg| {
+            self.evaluate_path_with_config(
+                cfg,
+                telemetry,
+                strategy,
+                has_canary,
+                has_affinity,
+                has_custom_weights,
+            )
+        })
+    }
+
+    /// Classify path telemetry against an already-borrowed config snapshot.
+    ///
+    /// Prefer obtaining `cfg` via [`Self::with_config`] and reading
+    /// [`PathTelemetry::from_quinn_connection`] only when `cfg.enabled` is true
+    /// so disabled requests pay no QUIC path-stat lookup on the hot path.
+    pub fn evaluate_path_with_config(
+        &self,
+        cfg: &TransportSteeringConfig,
+        telemetry: &PathTelemetry,
+        strategy: &str,
+        has_canary: bool,
+        has_affinity: bool,
+        has_custom_weights: bool,
+    ) -> (LinkClass, bool) {
         if !cfg.enabled {
             return (LinkClass::Unknown, false);
         }
-        let class = telemetry.classify(&cfg);
+        let class = telemetry.classify(cfg);
         match class {
             LinkClass::Constrained => {
                 self.constrained_requests.fetch_add(1, Ordering::Relaxed);
@@ -294,14 +326,18 @@ impl TransportSteering {
         (class, class == LinkClass::Constrained)
     }
 
-    /// Return the cache single-flight wait window when coalescing is active on
-    /// a constrained connection, or `None` otherwise.
-    pub fn coalescing_wait(&self, link: LinkClass) -> Option<Duration> {
-        let cfg = self.config.load();
+    /// Return the cache single-flight wait window under an already-borrowed config.
+    pub fn coalescing_wait_for(cfg: &TransportSteeringConfig, link: LinkClass) -> Option<Duration> {
         if !cfg.enabled || !cfg.coalescing_enabled || link != LinkClass::Constrained {
             return None;
         }
         Some(Duration::from_millis(cfg.coalesce_window_ms.max(1)))
+    }
+
+    /// Return the cache single-flight wait window when coalescing is active on
+    /// a constrained connection, or `None` otherwise.
+    pub fn coalescing_wait(&self, link: LinkClass) -> Option<Duration> {
+        self.with_config(|cfg| Self::coalescing_wait_for(cfg, link))
     }
 
     /// Record a request that joined an in-flight cache `Leading` fetch.
@@ -577,5 +613,72 @@ mod tests {
         assert_eq!(steering.coalescing_wait(u_link), None);
         steering.record_coalesced_request();
         assert_eq!(steering.snapshot().coalesced_requests, 1);
+    }
+
+    #[test]
+    fn with_config_gates_evaluation_and_coalescing_wait() {
+        let steering = TransportSteering::new();
+        let constrained = PathTelemetry {
+            rtt_ms: Some(250),
+            packet_loss_bps: Some(0),
+            cwnd_bytes: Some(65_536),
+        };
+
+        let disabled = steering.with_config(|cfg| {
+            let (link, pool_active) = steering.evaluate_path_with_config(
+                cfg,
+                &constrained,
+                "round_robin",
+                false,
+                false,
+                false,
+            );
+            (
+                cfg.enabled,
+                link,
+                pool_active,
+                TransportSteering::coalescing_wait_for(cfg, link),
+            )
+        });
+        assert_eq!(disabled, (false, LinkClass::Unknown, false, None));
+        assert_eq!(steering.snapshot().constrained_requests, 0);
+
+        steering.configure(&TransportSteeringConfig {
+            enabled: true,
+            coalescing_enabled: false,
+            ..TransportSteeringConfig::default()
+        });
+        let no_coalesce = steering.with_config(|cfg| {
+            let (link, pool_active) = steering.evaluate_path_with_config(
+                cfg,
+                &constrained,
+                "round_robin",
+                false,
+                false,
+                false,
+            );
+            (
+                link,
+                pool_active,
+                TransportSteering::coalescing_wait_for(cfg, link),
+            )
+        });
+        assert_eq!(no_coalesce, (LinkClass::Constrained, true, None));
+        assert_eq!(steering.snapshot().constrained_requests, 1);
+
+        steering.configure(&TransportSteeringConfig {
+            enabled: true,
+            coalescing_enabled: true,
+            coalesce_window_ms: 0,
+            ..TransportSteeringConfig::default()
+        });
+        let clamped = steering.with_config(|cfg| {
+            (
+                TransportSteering::coalescing_wait_for(cfg, LinkClass::Constrained),
+                TransportSteering::coalescing_wait_for(cfg, LinkClass::Unconstrained),
+                TransportSteering::coalescing_wait_for(cfg, LinkClass::Unknown),
+            )
+        });
+        assert_eq!(clamped, (Some(Duration::from_millis(1)), None, None));
     }
 }

@@ -508,7 +508,31 @@ impl QuicListener {
 
         // A connection whose key exchange was classical, where the server
         // refuses those (pqc.downgrade_action = "block"; see pqc_policy.rs).
-        if crate::pqc_policy::refuses(conn_headers.pqc_enabled == "true") {
+        let post_quantum = conn_headers.pqc_enabled == "true";
+        let pqc_refused = crate::pqc_policy::refuses(post_quantum);
+        metrics
+            .tls
+            .hndl_posture()
+            .record_shadow_gate(post_quantum, pqc_refused);
+        if pqc_refused {
+            let kex_group = handshake.kex_group.as_deref();
+            let post_quantum = kex_group.map(|_| handshake.is_post_quantum());
+            let ech = (!handshake.ech.is_empty()).then_some(handshake.ech);
+            metrics
+                .tls
+                .hndl_posture()
+                .record(&crate::hndl_posture::RequestPostureInput {
+                    client_tls: true,
+                    kex_group,
+                    post_quantum,
+                    ech,
+                    ja4: fingerprint.ja4_hash.as_deref(),
+                    configured_host: None,
+                    configured_route: None,
+                    origin_configured_tls_mode: None,
+                    origin_connected_leg: None,
+                    enforced_refused: true,
+                });
             metrics
                 .requests
                 .request_end_full(421, start_time.elapsed(), 0, 0, Some(&path));
@@ -1127,7 +1151,10 @@ impl QuicListener {
                 r
             }
             None => {
-                warn!("HTTP/3 no route found for host={:?} path={}", host, path);
+                // An ordinary not-found, as it is over TCP (http_listener):
+                // a visitor at a host's root that serves only some paths, or a
+                // scanner trying names, is nothing the operator acts on
+                debug!("HTTP/3 no route found for host={:?} path={}", host, path);
                 // Log 404 response
                 log_access(&AccessLogEntry {
                     ja3: fingerprint.ja3_hash.as_deref(),
@@ -1804,11 +1831,16 @@ impl QuicListener {
             host.as_deref(),
         );
 
-        // Evaluate transport steering before cache lookup so constrained links can
-        // coalesce through the shared cache's canonical single-flight (`Leading`).
-        let path_telemetry = crate::transport_steering::PathTelemetry::from_quinn_connection(&quic);
-        let (steered_link, pool_steering_active) =
+        // Evaluate transport steering only when enabled so cache hits with
+        // steering off avoid querying `quic.path_stats` on the hot path.
+        let steering = crate::transport_steering::shared();
+        let (pool_steering_active, steering_wait) = steering.with_config(|ts_cfg| {
+            if !ts_cfg.enabled {
+                return (false, None);
+            }
             if let Some(pool_cfg) = config.backend_pools.get(&route.backend) {
+                let path_telemetry =
+                    crate::transport_steering::PathTelemetry::from_quinn_connection(&quic);
                 let has_canary = pool_cfg.canary.as_ref().is_some_and(|c| c.enabled)
                     || pool_cfg.servers.iter().any(|s| s.canary);
                 let has_affinity = pool_cfg.affinity != crate::config::AffinityMode::None;
@@ -1816,22 +1848,30 @@ impl QuicListener {
                     .servers
                     .iter()
                     .any(|s| s.weight != 100 && s.weight != 1);
-                crate::transport_steering::shared().evaluate_path(
+                let (link, pool_active) = steering.evaluate_path_with_config(
+                    ts_cfg,
                     &path_telemetry,
                     &pool_cfg.algorithm,
                     has_canary,
                     has_affinity,
                     has_custom_weights,
-                )
-            } else if crate::transport_steering::shared().config().enabled {
+                );
                 (
-                    path_telemetry.classify(&crate::transport_steering::shared().config()),
+                    pool_active,
+                    crate::transport_steering::TransportSteering::coalescing_wait_for(ts_cfg, link),
+                )
+            } else if ts_cfg.coalescing_enabled {
+                let path_telemetry =
+                    crate::transport_steering::PathTelemetry::from_quinn_connection(&quic);
+                let link = path_telemetry.classify(ts_cfg);
+                (
                     false,
+                    crate::transport_steering::TransportSteering::coalescing_wait_for(ts_cfg, link),
                 )
             } else {
-                (crate::transport_steering::LinkClass::Unknown, false)
-            };
-        let steering_wait = crate::transport_steering::shared().coalescing_wait(steered_link);
+                (false, None)
+            }
+        });
 
         // Shared response cache lookup (GET / HEAD), using the same lookup and
         // compression pipeline as the TCP listener.
@@ -1958,6 +1998,26 @@ impl QuicListener {
                     host: host.as_deref(),
                     response_time_ms: latency.as_millis().try_into().unwrap_or(u64::MAX),
                 });
+                let kex_group = handshake.kex_group.as_deref();
+                let post_quantum = kex_group.map(|_| handshake.is_post_quantum());
+                let ech = (!handshake.ech.is_empty()).then_some(handshake.ech);
+                metrics
+                    .tls
+                    .hndl_posture()
+                    .record(&crate::hndl_posture::RequestPostureInput {
+                        client_tls: true,
+                        kex_group,
+                        post_quantum,
+                        ech,
+                        ja4: fingerprint.ja4_hash.as_deref(),
+                        configured_host: route.host.as_deref(),
+                        configured_route: Some(
+                            route.name.as_deref().unwrap_or(route.backend.as_str()),
+                        ),
+                        origin_configured_tls_mode: None,
+                        origin_connected_leg: None,
+                        enforced_refused: false,
+                    });
                 return Ok(());
             }
             leading
@@ -2319,6 +2379,31 @@ impl QuicListener {
         }
         // The outcome goes to the pool and the circuit breaker, as it does on TCP.
         let backend_ok = proxied.is_ok();
+        {
+            let kex_group = handshake.kex_group.as_deref();
+            let post_quantum = kex_group.map(|_| handshake.is_post_quantum());
+            let ech = (!handshake.ech.is_empty()).then_some(handshake.ech);
+            let origin_connected_leg = proxied
+                .as_ref()
+                .ok()
+                .and_then(|(_, _, _, lease)| lease.connection_facts())
+                .map(|facts| crate::hndl_posture::OriginLegSecurity::from_upstream_facts(&facts));
+            metrics
+                .tls
+                .hndl_posture()
+                .record(&crate::hndl_posture::RequestPostureInput {
+                    client_tls: true,
+                    kex_group,
+                    post_quantum,
+                    ech,
+                    ja4: fingerprint.ja4_hash.as_deref(),
+                    configured_host: route.host.as_deref(),
+                    configured_route: Some(route.name.as_deref().unwrap_or(route.backend.as_str())),
+                    origin_configured_tls_mode: Some(backend.tls_mode.clone()),
+                    origin_connected_leg,
+                    enforced_refused: false,
+                });
+        }
         if let Some(server) = &pool_server {
             match &proxied {
                 Ok((status, ..)) => load_balancer.record_response(

@@ -1771,6 +1771,56 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Whether a Content-Type names a binary media type: one whose body is
+/// bytes, not text, and which no text rule can read. Only types that are
+/// binary by definition: an unknown or absent type is scanned as text.
+fn is_binary_media_type(content_type: &str) -> bool {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let Some((top, sub)) = essence.split_once('/') else {
+        return false;
+    };
+    match top {
+        "image" | "audio" | "video" | "font" => true,
+        "application" => {
+            matches!(
+                sub,
+                "octet-stream"
+                    | "dns-message"
+                    | "pdf"
+                    | "zip"
+                    | "gzip"
+                    | "x-gzip"
+                    | "zstd"
+                    | "x-tar"
+                    | "x-bzip2"
+                    | "x-xz"
+                    | "x-7z-compressed"
+                    | "wasm"
+                    | "cbor"
+                    | "msgpack"
+                    | "x-msgpack"
+                    | "protobuf"
+                    | "x-protobuf"
+                    | "vnd.google.protobuf"
+                    | "ocsp-request"
+                    | "timestamp-query"
+                    | "pkcs10"
+                    | "pkix-cert"
+                    | "pkcs7-mime"
+                    | "ogg"
+            ) || sub.starts_with("grpc")
+                || sub.starts_with("vnd.openxmlformats-officedocument.")
+                || sub.starts_with("vnd.oasis.opendocument.")
+        }
+        _ => false,
+    }
+}
+
 /// Pull the boundary token out of a `multipart/*` Content-Type value.
 fn multipart_boundary(content_type: &str) -> Option<String> {
     let ct = content_type.trim();
@@ -2726,6 +2776,21 @@ impl WafEngine {
                 );
             }
         }
+        // A body whose declared type is binary (a DNS message over HTTPS, an
+        // octet stream, an image, a protocol buffer) is not text: its NULs and
+        // control bytes are data, and the text rules read them as attacks
+        // (PQW-TRAV-005 is a bare NUL, so every binary POST was "path
+        // traversal"). The byte signatures above have run on it; CRS keeps
+        // its own content-type allowlist (920420), so a route that does not
+        // take the type still refuses it.
+        if content_type.is_some_and(is_binary_media_type) && decompressed.is_none() {
+            debug!(
+                "WAF: binary body ({}), text rules not run",
+                content_type.unwrap_or("")
+            );
+            return;
+        }
+
         // A multipart body is not one text document: the file parts are opaque
         // binary. Narrow the text scan to the parts that actually carry text.
         let multipart_view = content_type
@@ -5070,6 +5135,72 @@ mod tests {
             "a binary file part must not be regex-scanned, got {}",
             rule_of(&v)
         );
+    }
+
+    /// A DNS message over HTTPS is bytes: its NULs (label ends, zero counts)
+    /// are not path traversal, nor is any other binary body's data.
+    #[test]
+    fn binary_media_bodies_are_not_text_scanned() {
+        // A query for example.com A, as RFC 8484 clients POST it
+        let dns: &[u8] = &[
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e',
+            b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00,
+            0x01,
+        ];
+        for ct in [
+            "application/dns-message",
+            "application/octet-stream",
+            "image/png",
+            "application/grpc+proto",
+            "Application/Octet-Stream; charset=binary",
+        ] {
+            let mut headers = browser_headers();
+            headers.insert("content-type", ct.parse().unwrap());
+            let v = engine().inspect(&WafRequest {
+                method: "POST",
+                path: "/upload",
+                query: "",
+                headers: &headers,
+                body: Some(dns),
+                skip_bot_ua_check: false,
+                generic_client_allowed: false,
+                mode_override: None,
+                version: None,
+                authority: None,
+            });
+            assert!(
+                !blocked(&v),
+                "{ct}: a binary body is not text, got {}",
+                rule_of(&v)
+            );
+        }
+    }
+
+    /// A text type keeps every text rule: a NUL in a form body is still one.
+    #[test]
+    fn a_nul_in_a_text_body_is_still_refused() {
+        let mut headers = browser_headers();
+        headers.insert(
+            "content-type",
+            "application/x-www-form-urlencoded".parse().unwrap(),
+        );
+        let v = engine().inspect(&WafRequest {
+            method: "POST",
+            path: "/upload",
+            query: "",
+            headers: &headers,
+            body: Some(b"file=../../etc/passwd\x00.png"),
+            skip_bot_ua_check: false,
+            generic_client_allowed: false,
+            mode_override: None,
+            version: None,
+            authority: None,
+        });
+        assert!(blocked(&v), "a NUL in a text body is still an attack");
+        assert!(!is_binary_media_type("application/json"));
+        assert!(!is_binary_media_type("text/plain"));
+        assert!(!is_binary_media_type(""));
+        assert!(is_binary_media_type("video/mp4"));
     }
 
     /// Narrowing the scan must not blind the WAF to ordinary form fields.

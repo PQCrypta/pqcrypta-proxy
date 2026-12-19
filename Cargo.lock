@@ -2220,7 +2220,7 @@ checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
 
 [[package]]
 name = "noq"
-version = "1.5.0"
+version = "1.7.0"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "noq-proto"
-version = "1.5.0"
+version = "1.7.0"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -2259,7 +2259,6 @@ dependencies = [
  "rustls-pki-types",
  "rustls-platform-verifier",
  "slab",
- "sorted-index-buffer",
  "thiserror",
  "tinyvec",
  "tracing",
@@ -2268,7 +2267,7 @@ dependencies = [
 
 [[package]]
 name = "noq-udp"
-version = "1.5.0"
+version = "1.7.0"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -2705,7 +2704,7 @@ dependencies = [
 
 [[package]]
 name = "pqcrypta-proxy"
-version = "0.36.5"
+version = "0.36.6"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3690,12 +3689,6 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "sorted-index-buffer"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea06cc588e43c632923a55450401b8f25e628131571d4e1baea1bdfdb2b5ed06"
 
 [[package]]
 name = "spinning_top"

@@ -8,7 +8,7 @@ use alloc::{
 use core::{any::Any, str};
 use std::io;
 
-use aes_gcm::{KeyInit, aead::AeadInOut};
+use aes_gcm::{Aes128Gcm, KeyInit, aead::AeadInOut};
 use bytes::BytesMut;
 pub use rustls::Error;
 use rustls::{
@@ -26,6 +26,11 @@ use crate::{
     },
     transport_parameters::TransportParameters,
 };
+
+#[cfg(feature = "ring-ml-kem")]
+mod x25519mlkem768;
+#[cfg(feature = "ring-ml-kem")]
+pub use x25519mlkem768::X25519MLKEM768;
 
 impl From<Side> for rustls::Side {
     fn from(s: Side) -> Self {
@@ -215,10 +220,8 @@ impl crypto::Session for TlsSession {
         };
 
         // This implements https://www.rfc-editor.org/rfc/rfc9001#name-retry-packet-integrity
-        // An empty in-out buffer: the Retry tag authenticates the pseudo-packet
-        // as associated data and encrypts nothing
-        aes_gcm::Aes128Gcm::new(key.into())
-            .decrypt_inout_detached(nonce.into(), aad, (&mut [0u8; 0][..]).into(), tag.into())
+        Aes128Gcm::new(key.into())
+            .decrypt_inout_detached(nonce.into(), aad, [].as_mut().into(), tag.into())
             .is_ok()
     }
 
@@ -648,8 +651,8 @@ impl crypto::ServerConfig for QuicServerConfig {
         pseudo_packet.extend_from_slice(&orig_dst_cid);
         pseudo_packet.extend_from_slice(packet);
 
-        let tag = aes_gcm::Aes128Gcm::new(key.into())
-            .encrypt_inout_detached(nonce.into(), &pseudo_packet, (&mut [0u8; 0][..]).into())
+        let tag = Aes128Gcm::new(key.into())
+            .encrypt_inout_detached(nonce.into(), &pseudo_packet, [].as_mut().into())
             .unwrap();
         tag.into()
     }

@@ -611,10 +611,13 @@ async fn run() -> anyhow::Result<()> {
         config.security.geoip_db_path.clone(),
         config.security.geoip_asn_db_path.clone(),
     );
+    let metrics_registry = Arc::new(metrics::MetricsRegistry::new());
+
     // The connection-rate limit waits STARTUP_GRACE before it counts: what
     // queued while this process started arrives at once (crate::inherited)
     let security_state = pqcrypta_proxy::security::SecurityState::new(&config)
         .with_audit_logger(audit_logger.clone())
+        .with_metrics(metrics_registry.clone())
         .with_startup_grace(pqcrypta_proxy::security::STARTUP_GRACE);
 
     // The connection limits every listener applies (see conn_limits.rs).
@@ -650,6 +653,7 @@ async fn run() -> anyhow::Result<()> {
     // What a classical key exchange means on every listener (pqc_policy.rs).
     pqcrypta_proxy::pqc_policy::configure(&config.pqc);
     pqcrypta_proxy::transport_steering::configure(&config.transport_steering);
+    pqcrypta_proxy::security_mesh::configure(&config.security_mesh);
     pqcrypta_proxy::pqc_policy::set_audit_logger(audit_logger.clone());
 
     // One advanced rate limiter for the process: every TCP listener, every QUIC
@@ -1070,6 +1074,7 @@ async fn run() -> anyhow::Result<()> {
                     pqcrypta_proxy::host_names::watch("masque", new_config.masque.client_names());
                     pqcrypta_proxy::pqc_policy::configure(&new_config.pqc);
                     pqcrypta_proxy::transport_steering::configure(&new_config.transport_steering);
+                    pqcrypta_proxy::security_mesh::configure(&new_config.security_mesh);
                     pqcrypta_proxy::http_listener::passthrough::configure(&new_config);
                     pqcrypta_proxy::backend_limits::configure(&new_config);
                     pqcrypta_proxy::cache::shared(&new_config.cache)
@@ -1187,10 +1192,8 @@ async fn run() -> anyhow::Result<()> {
             None
         };
 
-    // Create shared metrics registry
-    let metrics_registry = Arc::new(metrics::MetricsRegistry::new());
-
-    // Initialize TLS metrics
+    // Initialize TLS metrics (metrics_registry was created above so SecurityState
+    // can record gate-level PQC refusals from startup).
     metrics_registry
         .tls
         .set_pqc_status(tls_provider.is_pqc_enabled(), &config.pqc.preferred_kem);
@@ -1406,6 +1409,11 @@ async fn run() -> anyhow::Result<()> {
         passthrough_shutdown_rx,
     );
     redirect_shutdown_senders.push(passthrough_shutdown_tx);
+
+    let (mesh_shutdown_tx, mesh_shutdown_rx) = tokio::sync::watch::channel(());
+    pqcrypta_proxy::security_mesh::shared()
+        .start(Arc::new(security_state.clone()), mesh_shutdown_rx)?;
+    redirect_shutdown_senders.push(mesh_shutdown_tx);
 
     // Start HTTPS reverse proxy listeners (TCP) on all ports
     // Priority: PQC+fingerprinting > fingerprinting-only > PQC-only > standard rustls

@@ -226,13 +226,19 @@ fn multipath_cid_rotation() {
 
     // For the first batch the PathId::ZERO CIDs have already been sent.
     let initial_batch: u64 = (MAX_PATHS - 1) as u64 * CidQueue::LEN as u64;
-    // Each round expires all CIDs, so they all get re-issued.
+    // Each round expires all CIDs: one new CID per path goes out with expires_before, and the
+    // client's retirements bring the others.
     let each_round: u64 = MAX_PATHS as u64 * CidQueue::LEN as u64;
-    // The final round only pushes one set of CIDs with expires_before, the round is not run
-    // to completion to wait for the expiry messages from the client.
-    let final_round: u64 = MAX_PATHS as u64;
-    let path_new_cids = initial_batch + (round - 2) * each_round + final_round;
-    debug_assert_eq!(path_new_cids, 73);
+    let rounds = round - 1;
+    // Whether the last round's retirements arrive before the test stops depends on the packets
+    // in flight then.
+    let retired = stats.frame_rx.path_retire_connection_id;
+    let retired_rounds = retired / each_round;
+    assert_eq!(retired, retired_rounds * each_round);
+    assert!(retired_rounds == rounds || retired_rounds == rounds - 1);
+    let path_new_cids = initial_batch
+        + rounds * MAX_PATHS as u64
+        + retired_rounds * (each_round - MAX_PATHS as u64);
     assert_eq!(stats.frame_tx.path_new_connection_id, path_new_cids);
 
     // We don't retire any CIDs before multipath is negotiated.
@@ -250,11 +256,6 @@ fn multipath_cid_rotation() {
         MAX_PATHS as u64 * CidQueue::LEN as u64
     );
     assert_eq!(stats.frame_rx.retire_connection_id, 0);
-
-    // Test stops before last batch of retirements is sent.
-    let path_retire_cids = MAX_PATHS as u64 * CidQueue::LEN as u64 * (round - 2);
-    debug_assert_eq!(path_retire_cids, 60);
-    assert_eq!(stats.frame_rx.path_retire_connection_id, path_retire_cids);
 }
 
 #[test]
@@ -412,6 +413,50 @@ fn open_path_key_update() -> TestResult {
     Ok(())
 }
 
+/// Packet numbers are per path, so an old-key packet still in flight on one path can carry a
+/// higher number than the first new-key packet on another. It must be decrypted with the previous
+/// keys, not taken for a further key update and dropped.
+#[test]
+fn key_update_keeps_late_old_key_packets_on_another_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    // Number path 0's packets well past where the new path starts.
+    for _ in 0..20 {
+        pair.ping_path(Client, PathId::ZERO)?;
+        pair.drive();
+    }
+    let server_addr = pair.routes.public_server_addr();
+    let path_id = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == path_id
+    );
+
+    // An old-key packet on path 0, held back behind a new-key packet on the new path.
+    pair.ping_path(Client, PathId::ZERO)?;
+    let now = pair.time;
+    pair.client.drive(now);
+    pair.client.delay_outbound();
+    pair.force_key_update(Client);
+    pair.ping_path(Client, path_id)?;
+    pair.client.drive(now);
+    pair.client.finish_delay();
+    pair.drive();
+
+    assert_eq!(
+        pair.path_stats(Client, PathId::ZERO).unwrap().lost_packets,
+        0
+    );
+    assert_eq!(pair.path_stats(Client, path_id).unwrap().lost_packets, 0);
+    Ok(())
+}
+
 /// Client starts opening a path but the server fails to validate the path
 ///
 /// The client should receive an event closing the path.
@@ -436,16 +481,13 @@ fn path_validation_fails_server_side(key_update: bool) -> TestResult {
     let _guard = subscribe();
     let client_addr_two = "[::1:2]:1".parse()?;
     let server_addr_two = "[::2:2]:1".parse()?;
-    let mut builder = ConnPair::builder()
-        .enable_multipath()
-        .disable_mtud_discovery()
-        .with_routes(
-            // server_addr_two can send to client_addr_two, but the reverse is broken.
-            ManyToManyRouting::from_routes(
-                [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
-                [(Pair::SERVER_ADDR, 0), (server_addr_two, 0)],
-            ),
-        );
+    let mut builder = ConnPair::builder().enable_multipath().with_routes(
+        // server_addr_two can send to client_addr_two, but the reverse is broken.
+        ManyToManyRouting::from_routes(
+            [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+            [(Pair::SERVER_ADDR, 0), (server_addr_two, 0)],
+        ),
+    );
     builder
         .server_transport_cfg
         .default_path_max_idle_timeout(Some(PATH_IDLE));
@@ -505,16 +547,13 @@ fn open_path_validation_fails_client_side() -> TestResult {
     let _guard = subscribe();
     let client_addr_two = "[::1:2]:1".parse()?;
     let server_addr_two = "[::2:2]:1".parse()?;
-    let mut builder = ConnPair::builder()
-        .enable_multipath()
-        .disable_mtud_discovery()
-        .with_routes(
-            // client_addr_two can send to server_addr_two, but the reverse is broken.
-            ManyToManyRouting::from_routes(
-                [(Pair::CLIENT_ADDR, 0), (client_addr_two, 0)],
-                [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
-            ),
-        );
+    let mut builder = ConnPair::builder().enable_multipath().with_routes(
+        // client_addr_two can send to server_addr_two, but the reverse is broken.
+        ManyToManyRouting::from_routes(
+            [(Pair::CLIENT_ADDR, 0), (client_addr_two, 0)],
+            [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
+        ),
+    );
     builder
         .server_transport_cfg
         .default_path_max_idle_timeout(Some(Duration::from_secs(30)));
@@ -853,6 +892,7 @@ fn mtud_on_two_paths() -> TestResult {
     let _guard = subscribe();
 
     let mut builder = ConnPair::builder()
+        .enable_mtud()
         .with_mtu(1200) // Start with a small MTU
         .enable_multipath();
     builder.server_transport_cfg.max_idle_timeout = None;
@@ -1512,6 +1552,63 @@ fn stream_affinity_block_and_resume() -> TestResult {
 }
 
 #[test]
+fn stream_affinity_persists_across_packets() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    let available = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let backup = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == backup
+    );
+
+    // Too large for one packet, so the stream is requeued after each packet it fills.
+    // The backup path cannot send unpinned data, so a requeue that drops the affinity would
+    // move the remaining data to the available path.
+    let pinned = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, pinned)
+        .set_affinity(StreamAffinity::Sticky(backup))?;
+
+    let available_before = pair.path_stats(Client, available).unwrap().frame_tx.stream;
+    let backup_before = pair.path_stats(Client, backup).unwrap().frame_tx.stream;
+
+    const MSG: &[u8] = &[42u8; 10_000];
+    assert_eq!(pair.send_stream(Client, pinned).write(MSG)?, MSG.len());
+    pair.send_stream(Client, pinned).finish()?;
+    pair.drive();
+
+    assert_eq!(
+        pair.path_stats(Client, available).unwrap().frame_tx.stream,
+        available_before,
+        "stream {pinned} should not use path {available}"
+    );
+    assert!(
+        pair.path_stats(Client, backup).unwrap().frame_tx.stream > backup_before + 1,
+        "stream {pinned} should need more than one packet on path {backup}"
+    );
+
+    // sanity check that the data transferred
+    assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(pinned));
+    let mut recv = pair.recv_stream(Server, pinned);
+    let mut chunks = recv.read(true)?;
+    let mut received = Vec::new();
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        received.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    assert_eq!(received, MSG);
+
+    Ok(())
+}
+
+#[test]
 fn stream_affinity_moves_buffered_data() -> TestResult {
     let _guard = subscribe();
     let mut pair = ConnPair::builder().enable_multipath().connect();
@@ -2153,6 +2250,34 @@ fn path_recovers_after_silent_gap_via_keepalive() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn late_ack_does_not_extend_path_idle_timeout() {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder()
+        .with_latency(Duration::from_millis(1))
+        .enable_multipath();
+    builder
+        .server_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(25)));
+    let mut pair = builder.connect();
+
+    pair.routes.set_latency(Duration::from_secs(10));
+    pair.ping(Server);
+    pair.drive();
+    let rtt = pair.conn(Server).rtt(PathId::ZERO).unwrap();
+    assert!(rtt > Duration::from_secs(2), "the smoothed RTT is {rtt:?}");
+
+    let idle = pair
+        .conn(Server)
+        .timer_pending(Timer::PerPath(PathId::ZERO, PathTimer::PathIdle))
+        .unwrap();
+    assert!(
+        idle - pair.time <= Duration::from_secs(60),
+        "path idle timer in {:?}",
+        idle - pair.time
+    );
+}
+
 /// Tests NAT traversal manages to open a 2nd path.
 #[test]
 fn test_simple_nat_traveral_opens_path() -> TestResult {
@@ -2359,7 +2484,6 @@ fn test_peer_may_probe() -> TestResult {
     let builder = ConnPair::builder()
         .enable_multipath()
         .enable_nat_traversal()
-        .disable_mtud_discovery()
         .with_routes(SimpleFirewallRouting::new());
     let server_cfg = ServerConfig {
         transport: Arc::new(builder.server_transport_cfg.clone()),
@@ -2399,10 +2523,7 @@ fn test_peer_may_probe() -> TestResult {
 #[test]
 fn path_open_challenge_lost() -> TestResult {
     let _guard = subscribe();
-    let mut pair = ConnPair::builder()
-        .enable_multipath()
-        .disable_mtud_discovery()
-        .connect();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
 
     info!("opening path");
     let server_addr = pair.routes.public_server_addr();
@@ -2514,7 +2635,8 @@ fn paths_blocked_retransmission() -> TestResult {
     assert_eq!(pair.stats(Client).frame_tx.paths_blocked, 1);
     pair.server.inbound.clear(); // We drop the PATHS_BLOCKED frame
     pair.drive();
-    assert_eq!(pair.stats(Client).frame_tx.paths_blocked, 2);
+    // The lost frame is retransmitted on PTO, where both probe packets may carry it.
+    assert!(pair.stats(Client).frame_tx.paths_blocked >= 2);
     Ok(())
 }
 
@@ -2648,4 +2770,192 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
     assert_ne!(discarded_stats.current_mtu, 0);
 
     Ok(())
+}
+
+// RFC 10069's requirements on what a peer may send. Each test writes the frame on the wire as a
+// peer with another implementation would, since this one does not send them.
+
+/// Encodes a frame from its varints
+fn raw_frame(fields: &[u64]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    for field in fields {
+        crate::coding::BufMutExt::write_var(&mut frame, *field);
+    }
+    frame
+}
+
+/// Has the client send a frame as it is and returns what the server closed the connection with
+fn server_verdict(pair: &mut ConnPair, fields: &[u64]) -> Option<TransportErrorCode> {
+    pair.drive();
+    pair.conn_mut(Client)
+        .raw_frames
+        .push_back(raw_frame(fields));
+    pair.ping(Client);
+    pair.drive();
+    while let Some(event) = pair.poll(Server) {
+        if let Event::ConnectionLost { reason } = event {
+            match reason {
+                crate::ConnectionError::TransportError(error) => return Some(error.code),
+                other => panic!("the server lost the connection otherwise: {other:?}"),
+            }
+        }
+    }
+    None
+}
+
+/// Section 4: a path ID above the announced limit is a PROTOCOL_VIOLATION in every frame, one
+/// above 2^32-1 included
+#[test]
+fn path_id_above_limit_is_refused_in_every_frame() {
+    let _guard = subscribe();
+    for id in [100, u64::from(u32::MAX), 1 << 32, (1 << 62) - 1] {
+        let mut new_cid = vec![0x3e78, id, 0, 0];
+        new_cid.push(8); // the length, then 8 + 16 one-byte varints
+        new_cid.extend([7; 24]);
+        for frame in [
+            vec![0x3e, id, 0, 0, 0, 0],
+            vec![0x3f, id, 0, 0, 0, 0, 0, 0, 0],
+            vec![0x3e75, id, 0],
+            vec![0x3e76, id, 1],
+            vec![0x3e77, id, 1],
+            new_cid,
+            vec![0x3e79, id, 0],
+            vec![0x3e7b, id],
+            vec![0x3e7c, id, 0],
+        ] {
+            let mut pair = ConnPair::builder().enable_multipath().connect();
+            assert_eq!(
+                server_verdict(&mut pair, &frame),
+                Some(TransportErrorCode::PROTOCOL_VIOLATION),
+                "frame {:#x} with path ID {id}",
+                frame[0]
+            );
+        }
+    }
+}
+
+/// Section 4.6: a MAX_PATH_ID below initial_max_path_id or above 2^32-1 is invalid
+#[test]
+fn invalid_max_path_id_is_refused() {
+    let _guard = subscribe();
+    let initial = u64::from(MAX_PATHS - 1);
+    for (value, verdict) in [
+        (initial - 1, Some(TransportErrorCode::PROTOCOL_VIOLATION)),
+        (1 << 32, Some(TransportErrorCode::PROTOCOL_VIOLATION)),
+        (initial, None),
+        (u64::from(u32::MAX), None),
+    ] {
+        let mut pair = ConnPair::builder().enable_multipath().connect();
+        // The last one would have the server issue connection IDs for 2^32 paths, were the
+        // limit not the lower of both sides'
+        assert_eq!(
+            server_verdict(&mut pair, &[0x3e7a, value]),
+            verdict,
+            "{value}"
+        );
+    }
+}
+
+/// Section 2: no frame of the extension is valid where it was not negotiated
+#[test]
+fn multipath_frames_need_the_extension() {
+    let _guard = subscribe();
+    for frame in [
+        vec![0x3e, 0, 0, 0, 0, 0],
+        vec![0x3e75, 0, 0],
+        vec![0x3e76, 0, 1],
+        vec![0x3e77, 0, 1],
+        vec![0x3e79, 0, 0],
+        vec![0x3e7a, 4],
+        vec![0x3e7b, 0],
+        vec![0x3e7c, 0, 0],
+    ] {
+        let mut pair = ConnPair::builder().connect();
+        assert_eq!(
+            server_verdict(&mut pair, &frame),
+            Some(TransportErrorCode::PROTOCOL_VIOLATION),
+            "frame {:#x}",
+            frame[0]
+        );
+    }
+}
+
+/// Section 3.4: a path given up before it was used is answered with a PATH_ABANDON and its ID is
+/// never used; the peer keeps as many paths as it had
+#[test]
+fn abandon_of_unused_path_is_answered() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let given_up = u64::from(MAX_PATHS - 1);
+
+    assert_eq!(server_verdict(&mut pair, &[0x3e75, given_up, 0]), None);
+    assert_eq!(pair.stats(Server).frame_tx.path_abandon, 1);
+    assert!(pair.stats(Server).frame_tx.max_path_id >= 1);
+
+    // Path 1 is still the smallest unused ID; after it comes the one after the hole
+    let remote = FourTuple::from_remote(pair.routes.public_server_addr());
+    let first = pair.open_path(Client, remote, PathStatus::Available)?;
+    pair.drive();
+    let second = pair.open_path(Client, remote, PathStatus::Available)?;
+    pair.drive();
+    assert_eq!(first, PathId::from(1u32));
+    assert_eq!(second, PathId::from(MAX_PATHS));
+    assert!(pair.paths(Server).contains(&first));
+    assert!(pair.paths(Server).contains(&second));
+    assert!(!pair.is_closed(Client) && !pair.is_closed(Server));
+
+    // Saying it again changes nothing
+    assert_eq!(server_verdict(&mut pair, &[0x3e75, given_up, 0]), None);
+    assert_eq!(pair.stats(Server).frame_tx.path_abandon, 1);
+    Ok(())
+}
+
+/// Section 4.3: a path's status may arrive before the path is in use, and the highest sequence
+/// number wins whatever the order
+#[test]
+fn path_status_before_the_path_is_kept() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    assert_eq!(server_verdict(&mut pair, &[0x3e76, 1, 5]), None);
+    assert_eq!(server_verdict(&mut pair, &[0x3e77, 1, 4]), None);
+
+    let remote = FourTuple::from_remote(pair.routes.public_server_addr());
+    let path = pair.open_path(Client, remote, PathStatus::Available)?;
+    pair.drive();
+    assert_eq!(path, PathId::from(1u32));
+    assert_eq!(
+        pair.remote_path_status(Server, path),
+        Some(PathStatus::Backup)
+    );
+    Ok(())
+}
+
+/// Section 2.2: no new path to the handshake address of a peer that disabled active migration
+#[test]
+fn no_path_where_active_migration_is_disabled() {
+    let _guard = subscribe();
+    let mut server = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            max_concurrent_multipath_paths: NonZeroU32::new(MAX_PATHS),
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    server.migration(false);
+    let mut pair = ConnPair::builder()
+        .with_server_cfg(server)
+        .enable_multipath()
+        .connect();
+    pair.drive();
+    assert!(pair.is_multipath_negotiated(Client));
+    let remote = FourTuple::from_remote(pair.routes.public_server_addr());
+    assert!(
+        pair.open_path(Client, remote, PathStatus::Available)
+            .is_err()
+    );
+    // A change of network keeps the path it has
+    pair.handle_network_change(Client, None);
+    pair.drive();
+    assert_eq!(pair.paths(Client), vec![PathId::ZERO]);
+    assert!(!pair.is_closed(Client) && !pair.is_closed(Server));
 }

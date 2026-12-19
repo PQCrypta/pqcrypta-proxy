@@ -511,6 +511,19 @@ All responses automatically include these security headers. The `Server` header 
 | `check_key_permissions` | bool | `true` | Check TLS key file permissions |
 | `strict_key_permissions` | bool | `false` | Fail if key permissions are too permissive |
 
+```toml
+[pqc.shadow]
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | bool | `true` | Enable end-to-end HNDL posture telemetry and shadow PQC enforcement simulation |
+| `require_pq_kem` | bool | `true` | Require a post-quantum (hybrid or pure ML-KEM) key exchange in shadow simulation |
+| `require_ech` | bool | `false` | Require Encrypted Client Hello (`accepted`) in shadow simulation |
+| `min_security_level` | u8 | `3` | Minimum NIST PQC security level (`1`, `3`, or `5`) required in shadow simulation |
+| `require_origin_tls` | bool | `false` | Require TLS re-encryption/passthrough or trusted loopback origin transport |
+| `max_breakage_percent` | f64 | `5.0` | Maximum projected breakage percentage considered safe to promote to `downgrade_action = "block"` |
+
 ### PQC KEM Algorithms
 
 | Algorithm | Security Level | Type | Description |
@@ -1296,7 +1309,7 @@ one (`[logging] level` and `format`), which wins over the built-in default.
 
 ---
 
-## See Also
+## Transport Steering
 
 ```toml
 [transport_steering]
@@ -1313,6 +1326,35 @@ one (`[logging] level` and `format`), which wins over the built-in default.
 | `cwnd_threshold_bytes` | u64 | `16384` | Congestion window threshold (bytes) at or below which a path is constrained |
 | `coalesce_window_ms` | u64 | `15` | Coalescing join window (ms) for identical safe requests |
 | `max_pacing_bps` | u64 | `0` | Optional bytes/sec pacing ceiling for constrained links (`0` = unlimited) |
+
+---
+
+## Security Mesh
+
+```toml
+[security_mesh]
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | bool | `false` | Enable the authenticated QUIC security gossip mesh (restart required on change) |
+| `node_id` | string | `"edge-1"` | Unique identifier for this node (`origin_node`) |
+| `bind_addr` | string | `"127.0.0.1:9443"` | Local UDP socket address for the mesh mTLS QUIC listener (restart required) |
+| `peers` | array[string] | `[]` | Explicit list of peer `ip:port` socket addresses (restart required) |
+| `ca_cert_path` | string | `null` | Dedicated mesh CA certificate path (separate from `[tls]`, restart required) |
+| `cert_path` | string | `null` | Dedicated mesh node certificate path (separate from `[tls]`, restart required) |
+| `key_path` | string | `null` | Dedicated mesh node private key path (separate from `[tls]`, restart required) |
+| `server_name` | string | `"mesh.pqcrypta.internal"` | Expected TLS server name when dialing peers over mTLS QUIC |
+| `signing_key_path` | string | `null` | Path to this node's PKCS#8 ML-DSA-65 envelope signing key (restart required) |
+| `peer_public_keys` | object | `{}` | Map of `node_id` to hex-encoded ML-DSA-65 public key for envelope verification |
+| `max_clock_skew_secs` | u64 | `10` | Maximum allowed clock skew in seconds for incoming envelopes |
+| `max_remote_ttl_secs` | u64 | `300` | Maximum lifetime in seconds for any remote IP block |
+| `max_updates_per_peer_per_sec` | u32 | `100` | Per-peer envelope rate budget per 1-second window |
+| `sync_interval_ms` | u64 | `250` | Batch flush interval in milliseconds |
+
+---
+
+## See Also
 
 ---
 

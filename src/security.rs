@@ -304,6 +304,19 @@ pub struct SecurityState {
     ceilings: Arc<Ceilings>,
     /// Blocked IPs with expiration time
     pub blocked_ips: Arc<DashMap<IpAddr, BlockedIpInfo>>,
+    /// Ephemeral IP blocks received from authenticated security mesh peers, keyed
+    /// separately per `(IpAddr, origin_node)` so remote blocks never shorten or
+    /// overwrite local durable blocks or each other's blocks, and can be drained
+    /// per `origin_node`.
+    pub remote_blocked_ips: Arc<DashMap<IpAddr, HashMap<String, BlockedIpInfo>>>,
+    /// Total cap across `remote_blocked_ips` entries.
+    remote_block_total_cap: Arc<crate::bounded::Ceiling>,
+    /// Per-origin cap across `remote_blocked_ips` entries.
+    remote_block_origin_caps: Arc<DashMap<String, crate::bounded::Ceiling>>,
+    /// O(1) tracked total number of entries in `remote_blocked_ips`.
+    remote_block_total_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// O(1) tracked per-origin entry counts in `remote_blocked_ips`.
+    remote_block_origin_counts: Arc<DashMap<String, usize>>,
     /// Request count per IP for adaptive blocking
     pub request_counts: Arc<DashMap<IpAddr, RequestCounter>>,
     /// New-connection timestamps per IP, for `rate_limiting.connection_rate_limit`.
@@ -323,6 +336,8 @@ pub struct SecurityState {
     pub circuit_breakers: Arc<DashMap<String, CircuitBreakerState>>,
     /// Configuration
     pub config: Arc<RwLock<SecurityConfig>>,
+    /// Shared metrics registry (for recording gate-level PQC posture refusals)
+    pub metrics: Option<Arc<crate::metrics::MetricsRegistry>>,
     /// Rate limit configuration
     pub rate_config: Arc<RwLock<RateLimitConfig>>,
     /// Snapshot of the routing table, used only to resolve a request's route
@@ -413,6 +428,37 @@ pub struct SecurityState {
     /// the same reason: the limiter is aimed at abuse, not at these clients.
     /// Rebuilt when a reload switches `crawler_published_ranges`.
     pub crawler_verifier: Arc<arc_swap::ArcSwap<CrawlerVerifier>>,
+    /// Web Bot Auth: signed agents' key directories (web_bot_auth.rs)
+    bot_auth: Arc<crate::web_bot_auth::Verifier>,
+    /// When each address was last recorded with each standing AI signal (a
+    /// spoofed crawler's name, a signed agent's outcome): said once an hour,
+    /// not on every request of a session
+    ai_sightings: Arc<DashMap<(IpAddr, String), Instant>>,
+}
+
+/// How often one address is recorded with one standing AI signal.
+const AI_SIGHTING_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// The facts an audit record carries about a request (`audit_logger::
+/// RequestFacts`), its AI signals (ai_signals.rs) among them.
+fn request_facts(view: &SecurityRequestView<'_>) -> crate::audit_logger::RequestFacts {
+    let header = |name: &str| {
+        view.headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    };
+    let ua = header("user-agent");
+    crate::audit_logger::RequestFacts {
+        method: view.method.to_string(),
+        host: view
+            .authority
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| header("host"))
+            .to_string(),
+        ua: ua.to_string(),
+        ai: crate::ai_signals::assess(view.path, view.query, ua, header("referer"), view.body),
+    }
 }
 
 /// Information about a blocked IP
@@ -603,6 +649,12 @@ pub enum SecurityDecision {
     ChallengePassed { cookie: String, location: String },
     /// A solution that was not accepted, and why.
     ChallengeFailed { reason: crate::challenge::Refusal },
+    /// A refused secrets probe answered with a decoy file, or a decoy's
+    /// canary link answered (ai_signals.rs): a 200 with this body.
+    Decoy {
+        content_type: &'static str,
+        body: String,
+    },
 }
 
 /// What the challenge makes of one request ([`SecurityState::challenge_verdict`]).
@@ -1064,6 +1116,8 @@ impl SecurityState {
                 config.security.crawler_published_ranges,
                 &config.security.crawler_ranges_cache,
             ))),
+            bot_auth: crate::web_bot_auth::Verifier::new(),
+            ai_sightings: Arc::new(DashMap::new()),
             circuit_breakers: Arc::new(DashMap::new()),
             config: security_config,
             rate_config: Arc::new(RwLock::new(config.rate_limiting.clone())),
@@ -1091,9 +1145,18 @@ impl SecurityState {
                 &config.waf.programmatic_client_paths,
             ))),
             audit_logger: None,
+            metrics: None,
             challenger: Arc::new(crate::challenge::Challenger::new()),
             traffic: Arc::new(crate::traffic_shape::TrafficShape::new()),
             blocked_cidrs: Arc::new(RwLock::new(Vec::new())),
+            remote_blocked_ips: Arc::new(DashMap::new()),
+            remote_block_total_cap: Arc::new(crate::bounded::Ceiling::new(
+                65_536,
+                Duration::from_secs(30),
+            )),
+            remote_block_origin_caps: Arc::new(DashMap::new()),
+            remote_block_total_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            remote_block_origin_counts: Arc::new(DashMap::new()),
             synced_ja4: Arc::new(DashMap::new()),
             alt_svc_header: Arc::new(arc_swap::ArcSwap::from_pointee(refusal_alt_svc(config))),
         };
@@ -1634,6 +1697,39 @@ impl SecurityState {
             }
         }
 
+        // 3. Ephemeral remote mesh blocks (isolated from local durable blocks)
+        if let Some(mut origins) = self.remote_blocked_ips.get_mut(ip) {
+            let now = Instant::now();
+            let expired_origins: Vec<String> = origins
+                .iter()
+                .filter(|(_, info)| info.expires_at.is_some_and(|exp| now > exp))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for origin in &expired_origins {
+                origins.remove(origin);
+            }
+            let best = origins
+                .values()
+                .max_by(|a, b| match (a.expires_at, b.expires_at) {
+                    (None, None) => std::cmp::Ordering::Equal,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (Some(ea), Some(eb)) => ea.cmp(&eb),
+                })
+                .cloned();
+            let empty = origins.is_empty();
+            drop(origins);
+            for origin in expired_origins {
+                self.decrement_remote_block_count(&origin, 1);
+            }
+            if empty {
+                self.remote_blocked_ips.remove_if(ip, |_, m| m.is_empty());
+            }
+            if let Some(info) = best {
+                return Some(info);
+            }
+        }
+
         None
     }
 
@@ -1718,7 +1814,13 @@ impl SecurityState {
             return;
         }
 
-        let expires_at = duration.map(|d| Instant::now() + d);
+        // One instant for the block's start and its end: taken twice, the
+        // end came from the earlier reading, so a stored block spanned a few
+        // nanoseconds less than it was asked for, and the same decision made
+        // again was never covered by it (one address blocked 10 times in
+        // 3 s, each a warning, an audit record and a later end, 2026-12-17)
+        let now = Instant::now();
+        let expires_at = duration.map(|d| now + d);
 
         // An address blocked now, by a block imposed for at least as long, is
         // not blocked again: the connections it had in flight when the block
@@ -1727,7 +1829,6 @@ impl SecurityState {
         // ten seconds, 2026-12-12) of one decision. The block refuses it
         // until it ends either way.
         if let Some(current) = self.blocked_ips.get(&ip) {
-            let now = Instant::now();
             let covered = match (current.expires_at, duration) {
                 (None, _) => true,
                 (Some(_), None) => false,
@@ -1777,15 +1878,192 @@ impl SecurityState {
             });
         }
 
+        let reason_str = format!("{reason:?}");
         self.blocked_ips.insert(
             ip,
             BlockedIpInfo {
-                blocked_at: Instant::now(),
+                blocked_at: now,
                 expires_at,
                 reason,
                 block_count,
             },
         );
+        crate::security_mesh::notify_ip_block(ip, &reason_str, duration, detail);
+    }
+
+    fn increment_remote_block_count(&self, origin_node: &str) {
+        self.remote_block_total_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .remote_block_origin_counts
+            .entry(origin_node.to_string())
+            .or_insert(0) += 1;
+    }
+
+    fn decrement_remote_block_count(&self, origin_node: &str, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let _ = self.remote_block_total_count.try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |cur| Some(cur.saturating_sub(count)),
+        );
+        if let Some(mut entry) = self.remote_block_origin_counts.get_mut(origin_node) {
+            *entry = entry.saturating_sub(count);
+        }
+    }
+
+    fn decrement_remote_block_counts_for_map(&self, origins: HashMap<String, BlockedIpInfo>) {
+        for (origin, _) in origins {
+            self.decrement_remote_block_count(&origin, 1);
+        }
+    }
+
+    /// Sweep expired entries from `remote_blocked_ips` and return the number removed.
+    pub fn sweep_expired_remote_blocks(&self) -> usize {
+        let now = Instant::now();
+        let mut removed = 0usize;
+        let mut empty_ips = Vec::new();
+        let mut removed_origins = Vec::new();
+        for mut entry in self.remote_blocked_ips.iter_mut() {
+            let expired: Vec<String> = entry
+                .value()
+                .iter()
+                .filter(|(_, info)| info.expires_at.is_some_and(|exp| now > exp))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for origin in expired {
+                if entry.value_mut().remove(&origin).is_some() {
+                    removed += 1;
+                    removed_origins.push(origin);
+                }
+            }
+            if entry.value().is_empty() {
+                empty_ips.push(*entry.key());
+            }
+        }
+        for origin in removed_origins {
+            self.decrement_remote_block_count(&origin, 1);
+        }
+        for ip in empty_ips {
+            self.remote_blocked_ips
+                .remove_if(&ip, |_, origins| origins.is_empty());
+        }
+        removed
+    }
+
+    #[inline]
+    fn remote_block_counts(&self, origin_node: &str) -> (usize, usize) {
+        let total = self
+            .remote_block_total_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let for_origin = self
+            .remote_block_origin_counts
+            .get(origin_node)
+            .map_or(0, |c| *c);
+        (total, for_origin)
+    }
+
+    /// Apply an ephemeral block received from an authenticated peer in the
+    /// security mesh without touching local blocks or re-broadcasting.
+    ///
+    /// Bounded per origin and in total via [`crate::bounded::Ceiling`] with
+    /// expired-entry sweeping; separate peers blocking the same IP keep their
+    /// own entries (and never shorten another peer's block).
+    pub fn block_ip_from_mesh(
+        &self,
+        ip: IpAddr,
+        origin_node: &str,
+        reason: BlockReason,
+        duration: Duration,
+    ) -> bool {
+        if self.is_limit_exempt(&ip) {
+            return false;
+        }
+        let now = Instant::now();
+        let new_expiry = now + duration;
+
+        // If this origin already holds an entry for `ip`, update only if the new
+        // expiry is later (never shorten), without consuming new capacity.
+        if let Some(mut origins) = self.remote_blocked_ips.get_mut(&ip) {
+            if let Some(existing) = origins.get_mut(origin_node) {
+                if existing.expires_at.is_none_or(|exp| new_expiry > exp) {
+                    existing.expires_at = Some(new_expiry);
+                    existing.reason = reason;
+                }
+                existing.block_count = existing.block_count.saturating_add(1);
+                return true;
+            }
+        }
+
+        // Enforce per-origin and total Ceiling caps, sweeping expired entries first.
+        let (total_len, origin_len) = self.remote_block_counts(origin_node);
+        let origin_cap = self
+            .remote_block_origin_caps
+            .entry(origin_node.to_string())
+            .or_insert_with(|| crate::bounded::Ceiling::new(8_192, Duration::from_secs(30)));
+        if !self.remote_block_total_cap.admits(total_len, || {
+            self.sweep_expired_remote_blocks();
+            self.remote_block_counts(origin_node).0
+        }) || !origin_cap.admits(origin_len, || {
+            self.sweep_expired_remote_blocks();
+            self.remote_block_counts(origin_node).1
+        }) {
+            return false;
+        }
+        drop(origin_cap);
+
+        let mut origins = self.remote_blocked_ips.entry(ip).or_default();
+        let inserted = origins
+            .insert(
+                origin_node.to_string(),
+                BlockedIpInfo {
+                    blocked_at: now,
+                    expires_at: Some(new_expiry),
+                    reason,
+                    block_count: 1,
+                },
+            )
+            .is_none();
+        drop(origins);
+        if inserted {
+            self.increment_remote_block_count(origin_node);
+        }
+        true
+    }
+
+    /// Remove an IP applied by `origin_node` without touching local blocks or other peers.
+    pub fn unblock_ip_from_mesh(&self, ip: &IpAddr, origin_node: &str) -> usize {
+        let Some(mut origins) = self.remote_blocked_ips.get_mut(ip) else {
+            return 0;
+        };
+        let removed = usize::from(origins.remove(origin_node).is_some());
+        let empty = origins.is_empty();
+        drop(origins);
+        if removed > 0 {
+            self.decrement_remote_block_count(origin_node, removed);
+        }
+        if empty {
+            self.remote_blocked_ips
+                .remove_if(ip, |_, map| map.is_empty());
+        }
+        removed
+    }
+
+    /// Drain every active remote block originating from `origin_node`.
+    pub fn drop_peer_blocks_from_mesh(&self, origin_node: &str) -> usize {
+        let ips: Vec<IpAddr> = self
+            .remote_blocked_ips
+            .iter()
+            .filter(|e| e.value().contains_key(origin_node))
+            .map(|e| *e.key())
+            .collect();
+        let mut removed = 0usize;
+        for ip in ips {
+            removed += self.unblock_ip_from_mesh(&ip, origin_node);
+        }
+        removed
     }
 
     /// Remove an IP from the in-memory blocklist, including any CIDR entry that
@@ -1800,12 +2078,17 @@ impl SecurityState {
         if self.blocked_ips.remove(&ip).is_some() {
             removed += 1;
         }
+        if let Some((_, origins)) = self.remote_blocked_ips.remove(&ip) {
+            self.decrement_remote_block_counts_for_map(origins);
+            removed += 1;
+        }
         let mut cidrs = self.blocked_cidrs.write();
         let before = cidrs.len();
         cidrs.retain(|(net, _)| !cidr_contains_ip(net, &ip));
         removed += before - cidrs.len();
         if removed > 0 {
             info!("Unblocked IP {} ({} entry/entries removed)", ip, removed);
+            crate::security_mesh::notify_ip_unblock(ip);
         }
         removed
     }
@@ -2035,15 +2318,30 @@ impl SecurityState {
         // place until it expired or the proxy restarted. Only DatabaseSync
         // entries are touched: blocks the proxy raised itself (rate limits,
         // WAF, config `Manual`) are not managed by the lists and must survive.
+        // Reconcile remote mesh blocks with durable store sync: the durable store wins.
+        // Any IP present in the store supersedes ephemeral remote entries, and any
+        // DatabaseSync IP dropped during reconcile is also evicted from remote_blocked_ips.
+        for ip in &present_ips {
+            if let Some((_, origins)) = self.remote_blocked_ips.remove(ip) {
+                self.decrement_remote_block_counts_for_map(origins);
+            }
+        }
         let mut dropped = 0;
+        let mut evicted_ips = Vec::new();
         self.blocked_ips.retain(|ip, info| {
             let stale =
                 matches!(info.reason, BlockReason::DatabaseSync) && !present_ips.contains(ip);
             if stale {
                 dropped += 1;
+                evicted_ips.push(*ip);
             }
             !stale
         });
+        for ip in evicted_ips {
+            if let Some((_, origins)) = self.remote_blocked_ips.remove(&ip) {
+                self.decrement_remote_block_counts_for_map(origins);
+            }
+        }
         {
             let mut cidrs = self.blocked_cidrs.write();
             cidrs.retain(|(net, info)| {
@@ -2126,6 +2424,7 @@ impl SecurityState {
                         .get("x-ja4-hash")
                         .and_then(|v| v.to_str().ok())
                         .map(Into::into),
+                    facts: request_facts(view),
                     audit: self.audit_logger.clone(),
                 }),
             ),
@@ -2182,15 +2481,73 @@ impl SecurityState {
         is_pentest: bool,
     ) -> SecurityDecision {
         let ja4 = view.headers.get("x-ja4-hash").and_then(|v| v.to_str().ok());
+        let facts = request_facts(view);
+        // A request the WAF lets through that carries an attack aimed at a
+        // model (a prompt injection), recorded on its own
+        if matches!(verdict, WafVerdict::Allow) && !is_pentest {
+            if facts
+                .ai
+                .iter()
+                .any(|s| crate::ai_signals::is_attack_signal(s))
+            {
+                if let Some(audit) = &self.audit_logger {
+                    audit.log(crate::audit_logger::AuditEvent::AiSignal {
+                        ip: view.ip.to_string(),
+                        path: view.path.to_string(),
+                        ja4: ja4.map(str::to_string),
+                        facts: facts.clone(),
+                    });
+                }
+            }
+        }
+        // A refused request for a secrets file, answered with a decoy
+        let decoy = match &verdict {
+            WafVerdict::Block { .. } if !is_pentest && self.decoys_on() => {
+                crate::ai_signals::decoy_kind(view.path)
+            }
+            _ => None,
+        };
+        let decoy_facts = decoy.map(|_| facts.clone());
         report_waf_verdict(
             &verdict,
             view.ip,
             view.path,
             ja4,
+            facts,
             self.audit_logger.as_ref(),
         );
         let WafVerdict::Block { rule, .. } = verdict else {
             return SecurityDecision::Allow;
+        };
+        let decided = match (decoy, decoy_facts) {
+            (Some(kind), Some(facts)) => {
+                let token = crate::ai_signals::issue_token();
+                let host = if facts.host.is_empty() {
+                    "localhost"
+                } else {
+                    facts.host.as_str()
+                };
+                let (content_type, body) = crate::ai_signals::render_decoy(kind, host, &token);
+                info!(
+                    "decoy {} served to {} for {} (canary {})",
+                    kind.as_str(),
+                    view.ip,
+                    view.path,
+                    token
+                );
+                if let Some(audit) = &self.audit_logger {
+                    audit.log(crate::audit_logger::AuditEvent::CanaryIssued {
+                        ip: view.ip.to_string(),
+                        path: view.path.to_string(),
+                        kind: kind.as_str().to_string(),
+                        token,
+                        ja4: ja4.map(str::to_string),
+                        facts,
+                    });
+                }
+                SecurityDecision::Decoy { content_type, body }
+            }
+            _ => SecurityDecision::WafBlock { rule },
         };
         if !is_pentest {
             let (auto_block_threshold, auto_block_duration_secs) = {
@@ -2209,7 +2566,134 @@ impl SecurityState {
                 }
             }
         }
-        SecurityDecision::WafBlock { rule }
+        decided
+    }
+
+    /// Whether refused secrets probes are answered with decoys (`[waf] decoys`).
+    fn decoys_on(&self) -> bool {
+        self.waf().is_some_and(|waf| waf.config().decoys)
+    }
+
+    /// Whether `signal` is the first for `ip` this hour: a standing signal
+    /// is recorded once an hour, not on each request.
+    fn first_sighting(&self, ip: IpAddr, signal: &str) -> bool {
+        let key = (ip, signal.to_string());
+        let now = Instant::now();
+        match self.ai_sightings.get(&key).map(|at| *at) {
+            Some(at) if now.duration_since(at) < AI_SIGHTING_INTERVAL => false,
+            _ => {
+                if self.ai_sightings.len() > MAX_TRACKED_IPS {
+                    self.ai_sightings
+                        .retain(|_, at| now.duration_since(*at) < AI_SIGHTING_INTERVAL);
+                }
+                self.ai_sightings.insert(key, now);
+                true
+            }
+        }
+    }
+
+    /// Record a standing AI signal for a request, once an hour per address.
+    fn record_ai_sighting(&self, view: &SecurityRequestView<'_>, signal: String) {
+        if !self.first_sighting(view.ip, &signal) {
+            return;
+        }
+        info!("AI signal {} from {} at {}", signal, view.ip, view.path);
+        if let Some(audit) = &self.audit_logger {
+            let mut facts = request_facts(view);
+            facts.ai = vec![signal];
+            audit.log(crate::audit_logger::AuditEvent::AiSignal {
+                ip: view.ip.to_string(),
+                path: view.path.to_string(),
+                ja4: view
+                    .headers
+                    .get("x-ja4-hash")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string),
+                facts,
+            });
+        }
+    }
+
+    /// The edge's AI checks that come before any refusal: a decoy's token
+    /// coming back (recorded whatever then happens to the request, a blocked
+    /// address's above all: following the link is what proves a model read
+    /// the decoy), and a signed agent's signature, checked. The decision
+    /// when the request is a canary link that is still to be answered.
+    fn ai_checks(&self, view: &SecurityRequestView<'_>) -> Option<SecurityDecision> {
+        let mut answer = None;
+        if let Some((token, how)) =
+            crate::ai_signals::tripped_token(view.path, view.query, view.headers, view.body)
+        {
+            warn!(
+                "canary {} tripped by {} ({}) at {}",
+                token, view.ip, how, view.path
+            );
+            if let Some(audit) = &self.audit_logger {
+                audit.log(crate::audit_logger::AuditEvent::CanaryTripped {
+                    ip: view.ip.to_string(),
+                    path: view.path.to_string(),
+                    token,
+                    how: how.to_string(),
+                    ja4: view
+                        .headers
+                        .get("x-ja4-hash")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
+                    facts: request_facts(view),
+                });
+            }
+            if how == "link" && self.decoys_on() && self.is_blocked(&view.ip).is_none() {
+                let (content_type, body) = crate::ai_signals::canary_link_answer();
+                answer = Some(SecurityDecision::Decoy { content_type, body });
+            }
+        }
+        // Web Bot Auth. `view.path` is lowercased: an agent that signs `@path`
+        // with capitals is not verifiable here, and is said to be so; agents
+        // sign `@authority` and `signature-agent`, which this reads as sent.
+        let authority = view.authority.unwrap_or_else(|| {
+            view.headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+        });
+        if let Some(parsed) =
+            crate::web_bot_auth::parse(view.headers, view.method, authority, view.path, view.query)
+        {
+            match parsed {
+                Err((host, why)) => {
+                    self.record_ai_sighting(view, format!("bot-auth:unverifiable:{host}:{why}"));
+                }
+                Ok(req) => {
+                    let probe = format!("bot-auth:{}", req.host);
+                    if self.first_sighting(view.ip, &probe) {
+                        let audit = self.audit_logger.clone();
+                        let (ip, path) = (view.ip.to_string(), view.path.to_string());
+                        let ja4 = view
+                            .headers
+                            .get("x-ja4-hash")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let mut facts = request_facts(view);
+                        self.bot_auth.check(
+                            req,
+                            Box::new(move |signal| {
+                                info!("Web Bot Auth {} for {} at {}", signal, ip, path);
+                                if let Some(audit) = audit {
+                                    facts.ai = vec![signal];
+                                    audit.log(crate::audit_logger::AuditEvent::AiSignal {
+                                        ip,
+                                        path,
+                                        ja4,
+                                        facts,
+                                    });
+                                }
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        answer
     }
 
     /// The WAF's verdict on a request whose head [`Self::evaluate_head`]
@@ -2442,6 +2926,12 @@ impl SecurityState {
         }
         self.note_traffic(view);
 
+        // A decoy's token coming back, and a signed agent's signature: both
+        // recorded before anything below can refuse the request
+        if let Some(answer) = self.ai_checks(view) {
+            return Err(answer);
+        }
+
         let (auto_block_threshold, auto_block_duration_secs, max_header_size, dos_protection) = {
             let c = self.config.read();
             (
@@ -2481,6 +2971,20 @@ impl SecurityState {
         );
         let is_verified_crawler = crawler == CrawlerVerdict::Verified;
         let skip_auto_block = is_verified_crawler || crawler == CrawlerVerdict::Pending;
+        // An AI crawler's name from an address that is not its operator's
+        if crawler == CrawlerVerdict::Rejected {
+            let ua = view
+                .headers
+                .get(hyper::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            for family in crate::ai_signals::ua_signals(ua)
+                .iter()
+                .filter_map(|s| s.strip_prefix("ua-ai-crawler:"))
+            {
+                self.record_ai_sighting(view, format!("ai-crawler-spoof:{family}"));
+            }
+        }
 
         // 1. Blocklist
         //
@@ -2706,6 +3210,14 @@ impl SecurityState {
     #[must_use]
     pub fn with_startup_grace(self, grace: Duration) -> Self {
         let _ = self.connection_rate_grace.set(Instant::now() + grace);
+        self
+    }
+
+    /// Attach the shared metrics registry so gate-level refusals (e.g. 421)
+    /// record directly into HNDL posture telemetry.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::MetricsRegistry>) -> Self {
+        self.metrics = Some(metrics);
         self
     }
 
@@ -3100,6 +3612,8 @@ pub struct PendingWaf {
     path: Box<str>,
     /// The client's JA4, recorded with the verdict
     ja4: Option<Box<str>>,
+    /// The request's facts and head signals, recorded with the verdict
+    facts: crate::audit_logger::RequestFacts,
     audit: Option<Arc<AuditLogger>>,
 }
 
@@ -3117,6 +3631,7 @@ impl Drop for PendingWaf {
                 self.ip,
                 &self.path,
                 self.ja4.as_deref(),
+                std::mem::take(&mut self.facts),
                 self.audit.as_ref(),
             );
         }
@@ -3129,6 +3644,7 @@ fn report_waf_verdict(
     ip: IpAddr,
     path: &str,
     ja4: Option<&str>,
+    facts: crate::audit_logger::RequestFacts,
     audit: Option<&Arc<AuditLogger>>,
 ) {
     let probe = matches!(
@@ -3162,7 +3678,7 @@ fn report_waf_verdict(
                 warn!("{line}");
             }
             if let Some(audit) = audit.filter(|_| *audited) {
-                audit.log_waf_block(ip, rule.clone(), path, location.clone(), ja4);
+                audit.log_waf_block(ip, rule.clone(), path, location.clone(), ja4, facts);
             }
         }
         WafVerdict::Detect {
@@ -3189,7 +3705,7 @@ fn report_waf_verdict(
                 warn!("{line}");
             }
             if let Some(audit) = audit.filter(|_| *audited) {
-                audit.log_waf_detect(ip, rule.clone(), path, location.clone(), ja4);
+                audit.log_waf_detect(ip, rule.clone(), path, location.clone(), ja4, facts);
             }
         }
         WafVerdict::Allow => {}
@@ -3357,10 +3873,49 @@ pub async fn security_middleware(
     // those (pqc.downgrade_action = "block"; see pqc_policy.rs). The listener
     // sets x-pqc-enabled from the handshake on every TLS connection, in place
     // of whatever the client sent.
-    let classical = headers
+    let post_quantum = headers
         .get("x-pqc-enabled")
-        .is_some_and(|post_quantum| post_quantum.as_bytes() == b"false");
-    if classical && crate::pqc_policy::refuses(false) {
+        .map(|v| v.as_bytes() == b"true");
+    let refused = post_quantum.is_some_and(|pq| {
+        let refused = crate::pqc_policy::refuses(pq);
+        if let Some(ref metrics) = security.metrics {
+            metrics.tls.hndl_posture().record_shadow_gate(pq, refused);
+        }
+        refused
+    });
+    if refused {
+        if let Some(ref metrics) = security.metrics {
+            let conn = request
+                .extensions()
+                .get::<Arc<crate::tls_acceptor::FingerprintedConnection>>();
+            let (kex_group, ech, ja4) = match conn {
+                Some(ci) => (
+                    ci.handshake.kex_group.as_deref(),
+                    (!ci.handshake.ech.is_empty()).then_some(ci.handshake.ech),
+                    ci.ja4_hash.as_deref(),
+                ),
+                None => (
+                    headers.get("x-tls-group").and_then(|v| v.to_str().ok()),
+                    headers.get("x-tls-ech").and_then(|v| v.to_str().ok()),
+                    headers.get("x-ja4-hash").and_then(|v| v.to_str().ok()),
+                ),
+            };
+            metrics
+                .tls
+                .hndl_posture()
+                .record(&crate::hndl_posture::RequestPostureInput {
+                    client_tls: true,
+                    kex_group,
+                    post_quantum: Some(false),
+                    ech,
+                    ja4,
+                    configured_host: None,
+                    configured_route: None,
+                    origin_configured_tls_mode: None,
+                    origin_connected_leg: None,
+                    enforced_refused: true,
+                });
+        }
         let response =
             (StatusCode::MISDIRECTED_REQUEST, crate::pqc_policy::REFUSAL).into_response();
         let header_str =
@@ -3944,6 +4499,20 @@ pub fn decision_rendering(
                 ("x-content-type-options", "nosniff".to_string()),
             ],
             body: (*body).to_string(),
+        }),
+
+        // A decoy is unique to its request (its token): never cached, never
+        // indexed, never sniffed into anything but what it says it is
+        SecurityDecision::Decoy { content_type, body } => Some(DecisionRendering {
+            carries_body: true,
+            status: StatusCode::OK,
+            headers: vec![
+                ("content-type", (*content_type).to_string()),
+                ("cache-control", "no-store".to_string()),
+                ("x-robots-tag", "noindex, nofollow".to_string()),
+                ("x-content-type-options", "nosniff".to_string()),
+            ],
+            body: body.clone(),
         }),
 
         SecurityDecision::ChallengePassed { cookie, location } => Some(DecisionRendering {
@@ -5626,6 +6195,37 @@ mod tests {
         );
     }
 
+    /// The same block asked for again while it holds (the burst's other
+    /// connections reaching the check that blocked their address) is one
+    /// block: counted once, its end unchanged.
+    #[tokio::test]
+    async fn the_same_block_asked_for_again_is_one_block() {
+        let security = SecurityState::new(&ProxyConfig::default());
+        let ip: IpAddr = "198.51.100.9".parse().unwrap();
+        let five_minutes = Some(Duration::from_secs(300));
+        security.block_ip(ip, BlockReason::SuspiciousFingerprint, five_minutes);
+        let first = security.is_blocked(&ip).expect("blocked");
+        for _ in 0..9 {
+            security.block_ip(ip, BlockReason::SuspiciousFingerprint, five_minutes);
+        }
+        let now = security.is_blocked(&ip).expect("still blocked");
+        assert_eq!(
+            now.block_count, 1,
+            "nine repeats of one decision are not nine blocks"
+        );
+        assert_eq!(
+            now.expires_at, first.expires_at,
+            "a repeat does not move the end"
+        );
+        // A longer block is a new decision
+        security.block_ip(
+            ip,
+            BlockReason::TooManyErrors,
+            Some(Duration::from_secs(3600)),
+        );
+        assert_eq!(security.is_blocked(&ip).unwrap().block_count, 2);
+    }
+
     #[tokio::test]
     async fn test_blocked_ip_expiration() {
         let config = ProxyConfig::default();
@@ -6006,6 +6606,66 @@ mod decision_rendering_tests {
         assert_eq!(post_quantum, StatusCode::OK);
         assert_eq!(plain_http, StatusCode::OK);
         assert_eq!(logged, StatusCode::OK);
+    }
+
+    /// With `[waf] decoys`, a secrets probe the WAF refuses is answered with
+    /// a decoy that carries its own canary token, and that token's link,
+    /// fetched from another address, is answered and not refused; without
+    /// them the refusal stands.
+    #[tokio::test]
+    async fn a_refused_secrets_probe_is_answered_with_a_decoy_where_decoys_are_on() {
+        let judge = |decoys: bool, ip: &str, path: &str| {
+            let mut config = ProxyConfig::default();
+            config.waf.enabled = true;
+            config.waf.decoys = decoys;
+            let security = SecurityState::new(&config);
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/141.0 Safari/537.36"
+                    .parse()
+                    .unwrap(),
+            );
+            headers.insert("host", "pqcrypta.com".parse().unwrap());
+            let policy = request_policy(&config, Some("pqcrypta.com"), path, &hyper::Method::GET);
+            let view = SecurityRequestView {
+                ip: ip.parse().unwrap(),
+                peer_port: Some(40000),
+                method: "GET",
+                path,
+                query: "",
+                headers: &headers,
+                body: None,
+                version: None,
+                authority: Some("pqcrypta.com"),
+            };
+            security.evaluate(&view, &policy)
+        };
+        let SecurityDecision::Decoy { content_type, body } = judge(true, "198.51.100.20", "/.env")
+        else {
+            panic!("a refused /.env is answered with a decoy");
+        };
+        assert!(content_type.starts_with("text/plain"));
+        let at = body
+            .find(crate::ai_signals::CANARY_PATH)
+            .expect("the decoy carries its link");
+        let token =
+            &body[at + crate::ai_signals::CANARY_PATH.len()..][..crate::ai_signals::TOKEN_LEN];
+        assert!(body.contains(&format!("{}{token}", crate::ai_signals::CANARY_CREDENTIAL)));
+        // The link, from another address, is answered
+        assert!(matches!(
+            judge(
+                true,
+                "203.0.113.30",
+                &format!("{}{token}", crate::ai_signals::CANARY_PATH)
+            ),
+            SecurityDecision::Decoy { .. }
+        ));
+        // Without decoys the probe is refused as before
+        assert!(matches!(
+            judge(false, "198.51.100.21", "/.env"),
+            SecurityDecision::WafBlock { .. }
+        ));
     }
 
     /// An error page is served to an address the blocklist would refuse,

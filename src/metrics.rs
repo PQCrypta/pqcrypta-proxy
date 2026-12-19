@@ -1533,6 +1533,8 @@ pub struct TlsMetrics {
     pqc_enabled: RwLock<bool>,
     /// Active KEM algorithm
     active_kem: RwLock<String>,
+    /// End-to-end HNDL exposure telemetry and shadow enforcement simulator
+    hndl_posture: crate::hndl_posture::HndlPostureTracker,
 }
 
 impl TlsMetrics {
@@ -1547,7 +1549,13 @@ impl TlsMetrics {
             ocsp_failures: AtomicU64::new(0),
             pqc_enabled: RwLock::new(false),
             active_kem: RwLock::new("none".to_string()),
+            hndl_posture: crate::hndl_posture::HndlPostureTracker::new(),
         }
+    }
+
+    /// End-to-end HNDL posture and shadow enforcement simulator tracker.
+    pub fn hndl_posture(&self) -> &crate::hndl_posture::HndlPostureTracker {
+        &self.hndl_posture
     }
 
     /// Record a TLS handshake
@@ -1645,6 +1653,8 @@ impl TlsMetrics {
             "pqcrypta_ocsp_failures_total {}",
             self.ocsp_failures.load(Ordering::Relaxed)
         );
+
+        self.hndl_posture.export_prometheus(output);
     }
 
     fn snapshot(&self) -> TlsMetricsSnapshot {
@@ -1658,6 +1668,7 @@ impl TlsMetrics {
             ocsp_failures: self.ocsp_failures.load(Ordering::Relaxed),
             pqc_enabled: *self.pqc_enabled.read(),
             active_kem: self.active_kem.read().clone(),
+            hndl_posture: self.hndl_posture.snapshot(),
         }
     }
 }
@@ -1673,6 +1684,7 @@ pub struct TlsMetricsSnapshot {
     pub ocsp_failures: u64,
     pub pqc_enabled: bool,
     pub active_kem: String,
+    pub hndl_posture: crate::hndl_posture::HndlPostureSnapshot,
 }
 
 // ============================================================================

@@ -316,6 +316,11 @@ impl AdminServer {
             .route("/security/geoip/{ip}", get(security_geoip_handler))
             .route("/security/fingerprints", get(security_fingerprints_handler))
             .route("/security/threats", get(security_threats_handler))
+            .route("/security/mesh", get(security_mesh_handler))
+            .route(
+                "/security/mesh/peers/{node_id}/drop",
+                post(security_mesh_drop_peer_handler),
+            )
             .route("/waf/explain", post(waf_explain_handler))
             .route("/health/quic", get(health_quic_handler))
             .route("/health/webtransport", get(health_webtransport_handler))
@@ -341,6 +346,8 @@ impl AdminServer {
             .route("/moq/tracks", get(moq_tracks_handler))
             .route("/moq/namespaces", get(moq_namespaces_handler))
             .route("/transport/steering", get(transport_steering_handler))
+            .route("/pqc/posture", get(pqc_posture_handler))
+            .route("/pqc/shadow/reset", post(pqc_shadow_reset_handler))
             .layer(axum::middleware::from_fn_with_state(
                 auth_state,
                 auth_middleware,
@@ -1268,6 +1275,22 @@ async fn transport_steering_handler(
     State(_state): State<Arc<AdminState>>,
 ) -> Json<crate::transport_steering::TransportSteeringSnapshot> {
     Json(crate::transport_steering::shared().snapshot())
+}
+
+/// End-to-end HNDL cryptographic posture and shadow PQC enforcement report.
+async fn pqc_posture_handler(
+    State(state): State<Arc<AdminState>>,
+) -> Json<crate::hndl_posture::HndlPostureSnapshot> {
+    Json(state.metrics.tls.hndl_posture().snapshot())
+}
+
+/// Reset accumulated HNDL posture and shadow PQC enforcement counters.
+async fn pqc_shadow_reset_handler(State(state): State<Arc<AdminState>>) -> Json<serde_json::Value> {
+    state.metrics.tls.hndl_posture().reset();
+    Json(serde_json::json!({
+        "reset": true,
+        "message": "HNDL posture and shadow simulator counters reset"
+    }))
 }
 
 /// Backends health endpoint
@@ -2432,6 +2455,26 @@ async fn security_fingerprints_handler(
     ))
 }
 
+/// `GET /security/mesh` — authenticated QUIC security mesh status and counters.
+async fn security_mesh_handler(
+    State(_state): State<Arc<AdminState>>,
+) -> Json<crate::security_mesh::SecurityMeshSnapshot> {
+    Json(crate::security_mesh::shared().snapshot())
+}
+
+/// `POST /security/mesh/peers/{node_id}/drop` — drop and drain all blocks from a peer.
+async fn security_mesh_drop_peer_handler(
+    State(state): State<Arc<AdminState>>,
+    axum::extract::Path(node_id): axum::extract::Path<String>,
+) -> AdminJson {
+    let sec = security_state(&state)?;
+    let dropped = crate::security_mesh::shared().drop_peer_blocks(&node_id, &sec);
+    Ok(Json(serde_json::json!({
+        "origin_node": node_id,
+        "dropped": dropped
+    })))
+}
+
 /// `GET /security/threats` — what is being refused and why.
 async fn security_threats_handler(State(state): State<Arc<AdminState>>) -> AdminJson {
     let sec = security_state(&state)?;
@@ -2701,6 +2744,11 @@ mod auth_tests {
             .route("/metrics/json", get(|| async { "{}" }))
             .route("/config", get(|| async { "config" }))
             .route("/reload", axum::routing::post(|| async { "reloaded" }))
+            .route("/pqc/posture", get(|| async { "{}" }))
+            .route(
+                "/pqc/shadow/reset",
+                axum::routing::post(|| async { "{\"reset\":true}" }),
+            )
             .layer(axum::middleware::from_fn_with_state(
                 auth.clone(),
                 auth_middleware,
@@ -2739,6 +2787,8 @@ mod auth_tests {
             ("GET", "/config"),
             ("POST", "/reload"),
             ("POST", "/metrics"),
+            ("GET", "/pqc/posture"),
+            ("POST", "/pqc/shadow/reset"),
         ] {
             assert_eq!(
                 call_route(&auth, method, path, &metrics_token).await,

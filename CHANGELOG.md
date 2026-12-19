@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.6](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.5...v0.36.6) (2026-12-16)
+
+
+### Bug Fixes
+
+* **quic:** noq at upstream 8c7e447c, and RFC 10069's rules on what a peer may send ([#429](https://github.com/PQCrypta/pqcrypta-proxy/issues/429)) ([b1cc1b8](https://github.com/PQCrypta/pqcrypta-proxy/commit/b1cc1b83dfc3f3392b2dd8f3c6926489cbc8d7c7))
+
 ## [0.36.5](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.4...v0.36.5) (2026-12-15)
 
 
