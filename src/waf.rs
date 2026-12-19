@@ -644,6 +644,17 @@ const PATH_RULES: &[RuleDef] = &[
     RuleDef::path("PQW-PROBE-121", Severity::Medium, r"(?i)(^|/)\.gitlab-ci\.yml$"),
     RuleDef::path("PQW-PROBE-122", Severity::Medium, r"(?i)(^|/)Jenkinsfile$"),
     RuleDef::path("PQW-PROBE-123", Severity::Medium, r"(?i)(^|/)\.(travis\.yml|circleci)(/|$)?"),
+    // Deployment manifests
+    RuleDef::path("PQW-PROBE-124", Severity::Medium, r"(?i)(^|/)(railway\.(json|toml)|fly\.toml|render\.yaml)$"),
+    // AI and automation platforms: their APIs, and the configs that hold their keys
+    // n8n's REST API (workflows, the credentials it holds, executions)
+    RuleDef::path("PQW-PROBE-130", Severity::Medium, r"(?i)^/(api/v1|rest)/(workflows|credentials|executions)(/|$)"),
+    // Langflow's flows; Flowise's chatflows and API keys
+    RuleDef::path("PQW-PROBE-131", Severity::Medium, r"(?i)^/api/v1/(flows|chatflows|apikey)(/|$)"),
+    // Dify's console API
+    RuleDef::path("PQW-PROBE-132", Severity::Medium, r"(?i)^/console/api(/|$)"),
+    // Model Context Protocol server configs (mcp.json, .mcp.json, Claude Desktop's)
+    RuleDef::path("PQW-PROBE-133", Severity::Medium, r"(?i)(^|/)(\.?mcp|claude_desktop_config)\.json$"),
 ];
 
 /// Known malicious scanner/bot user-agents — matched against the User-Agent
@@ -3222,6 +3233,47 @@ mod tests {
         }
         let v = engine.inspect(&req("GET", "/environment/", &headers));
         assert!(!blocked(&v), "an ordinary path: got {}", rule_of(&v));
+    }
+
+    /// What an AI or automation platform answers on (n8n, Langflow, Flowise,
+    /// Dify) and the files that hold an MCP server's or a deployment's keys
+    /// are probes, from any client; the paths beside them are not
+    #[test]
+    fn ai_and_automation_platform_probes_are_refused() {
+        let engine = engine();
+        let headers = browser_headers();
+        for path in [
+            "/api/v1/workflows",
+            "/api/v1/credentials",
+            "/rest/workflows/1",
+            "/api/v1/executions",
+            "/api/v1/flows",
+            "/api/v1/chatflows",
+            "/api/v1/apikey",
+            "/console/api/apps",
+            "/mcp.json",
+            "/.mcp.json",
+            "/.cursor/mcp.json",
+            "/claude_desktop_config.json",
+            "/railway.json",
+            "/railway.toml",
+            "/fly.toml",
+            "/render.yaml",
+        ] {
+            let v = engine.inspect(&req("GET", path, &headers));
+            assert!(blocked(&v), "{path}: got {}", rule_of(&v));
+        }
+        for path in [
+            "/docs/workflows/",
+            "/api/v1/flowsheet",
+            "/api/v2/workflows",
+            "/blog/mcp-servers/",
+            "/console/",
+            "/fly.html",
+        ] {
+            let v = engine.inspect(&req("GET", path, &headers));
+            assert!(!blocked(&v), "{path}: got {}", rule_of(&v));
+        }
     }
 
     /// A request shaped like a real browser's, used to prove the added header
