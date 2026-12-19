@@ -6095,7 +6095,7 @@ mod tests {
                 ip: ip.parse().unwrap(),
                 peer_port: None,
                 method: "GET",
-                path: "/api/v1/workflows",
+                path: "/pricing/",
                 query: "",
                 headers: &headers,
                 body: None,
