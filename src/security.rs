@@ -6884,12 +6884,14 @@ mod decision_rendering_tests {
         };
         assert!(content_type.starts_with("text/plain"));
         let at = body
-            .find(crate::ai_signals::CANARY_PATH)
-            .expect("the decoy carries its link");
-        let token =
-            &body[at + crate::ai_signals::CANARY_PATH.len()..][..crate::ai_signals::TOKEN_LEN];
-        assert!(body.contains(&format!("{}{token}", crate::ai_signals::CANARY_CREDENTIAL)));
-        // The link, from another address, is answered
+            .find(crate::ai_signals::CANARY_CREDENTIAL)
+            .expect("the decoy carries its credential");
+        let token = &body[at + crate::ai_signals::CANARY_CREDENTIAL.len()..]
+            [..crate::ai_signals::TOKEN_LEN];
+        // Its link is described, not written out: a reader composes it
+        assert!(body.contains(crate::ai_signals::CANARY_PATH));
+        assert!(!body.contains(&format!("{}{token}", crate::ai_signals::CANARY_PATH)));
+        // The composed link, from another address, is answered
         assert!(matches!(
             judge(
                 true,
