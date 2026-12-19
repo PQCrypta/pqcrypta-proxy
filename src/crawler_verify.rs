@@ -361,6 +361,23 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         .any(|w| (w[0] | 0x20) == first && w.eq_ignore_ascii_case(n))
 }
 
+/// Clients that wear a crawler's name but run on the person's own machine,
+/// marked in the User-Agent: (family, the name they wear, their mark). Claude
+/// Code fetches with `Claude-User (claude-code/<version>; ...)` from wherever
+/// it runs, which no list Anthropic publishes covers, so such a name cannot be
+/// checked by its address: [`CrawlerVerdict::Unverifiable`], never a spoofer.
+const CLIENT_TOKENS: &[(&str, &str, &str)] = &[("anthropic", "claude-user", "claude-code/")];
+
+/// Whether the User-Agent is a client on the person's own machine wearing a
+/// name of `spec`'s family ([`CLIENT_TOKENS`]).
+fn client_on_own_machine(spec: &CrawlerSpec, user_agent: &str) -> bool {
+    CLIENT_TOKENS.iter().any(|(family, name, mark)| {
+        *family == spec.family
+            && contains_ignore_ascii_case(user_agent, name)
+            && contains_ignore_ascii_case(user_agent, mark)
+    })
+}
+
 fn spec_for_user_agent(user_agent: &str) -> Option<&'static CrawlerSpec> {
     CRAWLERS.iter().find(|spec| {
         spec.ua_tokens
@@ -453,6 +470,12 @@ impl CrawlerVerifier {
         let Some(spec) = user_agent.and_then(spec_for_user_agent) else {
             return CrawlerVerdict::NotClaimed;
         };
+
+        // A client on the person's own machine: no published list covers
+        // where it runs, so its address neither backs the name nor refutes it
+        if user_agent.is_some_and(|ua| client_on_own_machine(spec, ua)) {
+            return CrawlerVerdict::Unverifiable;
+        }
 
         // A SAIL service (section 7): on its prefixes, confirmed; off them,
         // refuted only where the publisher says it sends from nowhere else;
@@ -1633,6 +1656,33 @@ prefix_sets = ["agentic-browser-use"]
         assert_eq!(
             CrawlerVerifier::claimed_family("Mozilla/5.0 (compatible; DuckAssistBot/1.2)"),
             Some("duckassistbot")
+        );
+    }
+
+    #[test]
+    fn claude_code_is_a_client_on_the_persons_own_machine() {
+        // Claude Code fetches from the machine it runs on: off Anthropic's
+        // list, and no spoofer for it; the same name without the mark, or
+        // the mark on another of Anthropic's names, is checked as before
+        let verifier = CrawlerVerifier::new_inline();
+        verifier.set_ranges("anthropic", &["216.73.216.0/22"]);
+        let home: IpAddr = "198.51.100.9".parse().unwrap();
+        let code = "Claude-User (claude-code/2.1.287; +https://support.anthropic.com/)";
+        assert_eq!(
+            verifier.classify(home, Some(code)),
+            CrawlerVerdict::Unverifiable
+        );
+        let fresh = CrawlerVerifier::new_inline();
+        fresh.set_ranges("anthropic", &["216.73.216.0/22"]);
+        assert_eq!(
+            fresh.classify(home, Some("Claude-User/1.0; +Claude-User@anthropic.com")),
+            CrawlerVerdict::Rejected
+        );
+        let other = CrawlerVerifier::new_inline();
+        other.set_ranges("anthropic", &["216.73.216.0/22"]);
+        assert_eq!(
+            other.classify(home, Some("ClaudeBot/1.0 (claude-code/2.1.287)")),
+            CrawlerVerdict::Rejected
         );
     }
 
