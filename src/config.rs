@@ -720,6 +720,13 @@ pub struct WafExclusion {
     /// Whole categories to suppress, e.g. "nosqli"
     #[serde(default)]
     pub categories: Vec<String>,
+    /// Query arguments the rules and categories are lifted from, alone: the
+    /// path, every other argument, the headers and the body are still read by
+    /// every rule. Empty: the whole request. For a search over attacks, where
+    /// people look up "/etc/passwd" and "' OR 1=1", and the value is matched
+    /// with bound parameters and printed escaped, never opened, fetched or run.
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 const fn default_anomaly_threshold() -> u32 {

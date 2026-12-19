@@ -7128,6 +7128,7 @@ mod hot_reload_tests {
             path: "^/crypto-assets/scan/results$".into(),
             rules: Vec::new(),
             categories: vec!["ssrf".into()],
+            args: Vec::new(),
         }];
         security.apply_reloaded_config(&config);
         assert!(

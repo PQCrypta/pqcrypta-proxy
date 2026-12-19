@@ -423,6 +423,25 @@ categories = ["sqli", "xss"]
 An exclusion without `host` applies on every host. One whose `host` does not
 compile applies nowhere.
 
+With `args`, an exclusion is scoped to query arguments: its rules and
+categories are lifted from those arguments' values alone, and the path, every
+other argument, the headers and the body are still read by every rule. It is
+for a search over attacks, where people look up `/etc/passwd` and `' OR 1=1`,
+and the application matches the value with bound parameters and prints it
+escaped, never opening, fetching or running it:
+
+```toml
+[[waf.exclusions]]
+path = "^/bot-threat/events$"
+host = "^api\\.example\\.com$"
+args = ["q"]                     # this argument's value alone
+categories = ["path-traversal", "sqli", "xss"]
+```
+
+The Core Rule Set's own exclusions do the same in SecLang
+(`ctl:ruleRemoveTargetByTag=attack-lfi;ARGS:q`), in the file the CRS entry
+includes.
+
 **Metrics.** The Prometheus endpoint exports `pqcrypta_waf_requests_total`,
 `pqcrypta_waf_allowed_total`, `pqcrypta_waf_blocked_total`,
 `pqcrypta_waf_detected_total`, and `pqcrypta_waf_rule_hits_total` labelled by
