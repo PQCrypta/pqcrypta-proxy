@@ -2609,6 +2609,9 @@ impl SecurityState {
                         token,
                         ja4: ja4.map(str::to_string),
                         facts,
+                        detail: Some(
+                            serde_json::json!({ "link": crate::ai_signals::LINK_COMPOSED }),
+                        ),
                     });
                 }
                 SecurityDecision::Decoy { content_type, body }

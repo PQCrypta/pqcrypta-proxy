@@ -188,6 +188,10 @@ pub enum AuditEvent {
         ja4: Option<String>,
         #[serde(flatten)]
         facts: RequestFacts,
+        /// How the decoy gives its link (`{"link": "composed"}`: described in
+        /// a sentence and never written out, so only a reader can fetch it)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<serde_json::Value>,
     },
     /// A decoy's token come back: its link fetched (`how`: `link`) or its
     /// credential presented (`credential`), from any address
@@ -407,6 +411,7 @@ impl AuditEvent {
                 token,
                 ja4,
                 facts,
+                ..
             }
             | Self::CanaryTripped {
                 ip,
