@@ -742,6 +742,7 @@ impl QuicListener {
                     body: None,
                     version: Some(http::Version::HTTP_3),
                     authority: host.as_deref(),
+                    raw_path: Some(request.uri().path()),
                 };
                 let (decision, pending) = security.evaluate_head(&view, h3_route_policy);
                 waf_pending = pending;
@@ -1751,6 +1752,7 @@ impl QuicListener {
                 body: Some(&body),
                 version: Some(http::Version::HTTP_3),
                 authority: host.as_deref(),
+                raw_path: Some(request.uri().path()),
             };
             let decision = security.inspect_rest(pending, &body_view, body_route_policy);
             let body_origin = request

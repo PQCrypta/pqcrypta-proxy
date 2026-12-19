@@ -32,6 +32,8 @@ use crate::config::LoggingConfig;
 
 /// Events waiting to be written; past this, new ones are counted, not kept.
 const QUEUE: usize = 8192;
+/// The largest detail an AI record carries (`AuditEvent::AiSignal`)
+const MAX_DETAIL_BYTES: usize = 4096;
 
 /// Events written between two flushes of the file.
 const BATCH: usize = 256;
@@ -169,6 +171,11 @@ pub enum AuditEvent {
         ja4: Option<String>,
         #[serde(flatten)]
         facts: RequestFacts,
+        /// What the signal rests on: a Web Bot Auth check's label, agent,
+        /// covered components, key and directory proof (web_bot_auth::Detail),
+        /// or what became of a request whose name was not its operator's
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<serde_json::Value>,
     },
     /// A secrets probe answered with a decoy, and the canary token it carries
     CanaryIssued {
@@ -376,6 +383,7 @@ impl AuditEvent {
                 path,
                 ja4,
                 facts,
+                detail,
             } => {
                 clip(ip);
                 clip(path);
@@ -383,6 +391,14 @@ impl AuditEvent {
                     clip(ja4);
                 }
                 facts.bound();
+                // What a check rests on quotes the client's headers: bounded
+                // whole, as each of its strings is where it is made
+                if detail
+                    .as_ref()
+                    .is_some_and(|d| d.to_string().len() > MAX_DETAIL_BYTES)
+                {
+                    *detail = Some(serde_json::json!({ "truncated": true }));
+                }
             }
             Self::CanaryIssued {
                 ip,

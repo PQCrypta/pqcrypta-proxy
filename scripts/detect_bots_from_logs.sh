@@ -184,6 +184,9 @@ tail -c "+$((LAST_BYTE + 1))" "${ACCESS_LOG}" >> "${TEMP_DIR}/new_lines.txt" 2>/
 # skipping whitelisted IPs.
 # ---------------------------------------------------------------------------
 # Parse combined log format into TAB-separated: ip method path query ua host
+# at, the last the request's own time as the log line has it
+# (19/Dec/2026:00:42:27 -0600): a hit is recorded when it happened, not when
+# this run read it, up to five minutes later
 awk '
 BEGIN { FS = "\"" }
 {
@@ -191,6 +194,8 @@ BEGIN { FS = "\"" }
     ip = pre[1];
     if (ip !~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ && ip !~ /^[0-9a-fA-F:]+$/) next;
     if (ip == "127.0.0.1" || ip == "::1") next;
+    at = substr(pre[4], 2) " " substr(pre[5], 1, length(pre[5]) - 1);
+    if (at !~ /^[0-9][0-9]\/[A-Z][a-z][a-z]\/[0-9][0-9][0-9][0-9]:[0-9][0-9]:[0-9][0-9]:[0-9][0-9] [-+][0-9][0-9][0-9][0-9]$/) next;
 
     split($2, req, " ");
     method = req[1]; path = req[2];
@@ -226,7 +231,7 @@ BEGIN { FS = "\"" }
     gsub(/\\/, "\\\\", path); gsub(/\\/, "\\\\", qs); gsub(/\\/, "\\\\", ua); gsub(/\\/, "\\\\", host);
     gsub(/\t/, " ", path); gsub(/\t/, " ", qs); gsub(/\t/, " ", ua); gsub(/\t/, " ", host);
 
-    print ip "\t" method "\t" path "\t" qs "\t" ua "\t" host;
+    print ip "\t" method "\t" path "\t" qs "\t" ua "\t" host "\t" at;
 }' "${TEMP_DIR}/new_lines.txt" > "${TEMP_DIR}/all_probes.tsv" 2>/dev/null || true
 
 # Our own servers' requests are neither probes nor suspicious, and a honeypot
@@ -290,7 +295,7 @@ if [ "${PROBE_LINES}" -gt 0 ]; then
     # NOTE: \copy performs no psql variable interpolation, so the TSV path is
     # the literal TEMP_DIR value (constant defined at the top of this script)
     HONEYPOT_HITS=$(psql -h "${DB_HOST}" -U "${DB_USER}" -d "${DB_NAME}" -q -t -A << 'ENDSQL' || echo "0"
-CREATE TEMP TABLE edge_probes (ip text, method text, path text, qs text, ua text, host text);
+CREATE TEMP TABLE edge_probes (ip text, method text, path text, qs text, ua text, host text, at text);
 \copy edge_probes FROM '/run/pqcrypta-bot-detect/probes.tsv' WITH (FORMAT text)
 
 WITH matched AS (
@@ -299,7 +304,7 @@ WITH matched AS (
     -- /api/v1/, ...) describe directories that exist for real on the web
     -- hosts, so those only count against the API hosts where any such
     -- request is a probe by definition.
-    SELECT p.ip, p.method, p.path, p.qs, p.ua, p.host,
+    SELECT p.ip, p.method, p.path, p.qs, p.ua, p.host, p.at,
            h.endpoint_path, h.threat_level, h.category, h.attack_vector
     FROM edge_probes p
     CROSS JOIN LATERAL (
@@ -328,7 +333,8 @@ logged AS (
            NULLIF(ua, '-'), method, NULLIF(qs, ''), NULLIF(host, ''),
            CASE threat_level WHEN 'critical' THEN 0.95 WHEN 'high' THEN 0.85
                              WHEN 'medium' THEN 0.70 ELSE 0.50 END,
-           'edge_waf', NOW()
+           -- The request's time, in this session's zone, as the column holds it
+           'edge_waf', to_timestamp(at, 'DD/Mon/YYYY:HH24:MI:SS TZHTZM')::timestamp
     FROM matched
     RETURNING 1
 ),
@@ -384,6 +390,7 @@ ENDSQL
     if [ -s "${CREDENTIALS}/BOT_THREAT_INGEST_KEY" ]; then
         INGEST_COUNT=$(python3 - <<'PYEOF' || echo 0
 import os, re, json, urllib.request
+from datetime import datetime
 
 TSV = "/run/pqcrypta-bot-detect/probes.tsv"
 # Read here, from the credential: never in an environment or on a command line
@@ -410,6 +417,12 @@ try:
             ip, method, path, qs, ua, host = parts[:6]
             if not PAT.search(path):
                 continue
+            # The request's own time (19/Dec/2026:06:08:50 -0600): a hit is
+            # recorded when it happened, not when this run read it
+            try:
+                observed = datetime.strptime(parts[6], "%d/%b/%Y:%H:%M:%S %z").isoformat() if len(parts) > 6 else None
+            except ValueError:
+                observed = None
             payload = json.dumps({
                 "ip_address": ip,
                 "user_agent": ua or "-",
@@ -418,6 +431,7 @@ try:
                 "query_string": (qs or None),
                 "referer": None,
                 "target_domain": host or "",
+                "observed_at": observed,
             }).encode()
             req = urllib.request.Request(URL, data=payload, method="POST", headers={
                 "Content-Type": "application/json",

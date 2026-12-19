@@ -125,6 +125,11 @@ pub enum CrawlerVerdict {
     Verified,
     /// Claims a crawler but DNS does not back it up. A spoofer.
     Rejected,
+    /// Claims a crawler that cannot be checked now: its operator's published
+    /// list is not loaded (or has lapsed) and it has no DNS contract, or the
+    /// list it publishes is not exhaustive (SAIL) and the address is not on
+    /// it. Not exempted, and not taken for a spoofer.
+    Unverifiable,
 }
 
 /// One crawler family: the User-Agent tokens it identifies itself with, the
@@ -144,6 +149,17 @@ struct CrawlerSpec {
     /// Lowercase PTR suffixes; the PTR name must end with one of them. Empty
     /// for operators that publish no reverse-DNS contract.
     dns_suffixes: &'static [&'static str],
+    /// A service in an operator's SAIL document (draft-kelley-webbotauth-sail-00),
+    /// read in place of a feed.
+    sail: Option<SailSource>,
+}
+
+/// Where a service's addresses are published as SAIL: the document's URL
+/// (`/.well-known/sail`) and the service's name in it.
+#[derive(Clone, Copy)]
+struct SailSource {
+    url: &'static str,
+    service: &'static str,
 }
 
 /// The crawlers worth exempting, with the verification each operator documents.
@@ -174,12 +190,14 @@ static CRAWLERS: &[CrawlerSpec] = &[
         // Not `.googleusercontent.com`: every Google Cloud VM has a PTR there
         // that resolves back, which made it a Googlebot pass for anyone.
         dns_suffixes: &[".googlebot.com", ".google.com"],
+        sail: None,
     },
     CrawlerSpec {
         family: "bing",
         ua_tokens: &["bingbot", "adidxbot", "msnbot", "bingpreview"],
         feeds: &["https://www.bing.com/toolbox/bingbot.json"],
         dns_suffixes: &[".search.msn.com"],
+        sail: None,
     },
     CrawlerSpec {
         // No reverse DNS: DuckDuckBot's addresses have no PTR records.
@@ -187,71 +205,138 @@ static CRAWLERS: &[CrawlerSpec] = &[
         ua_tokens: &["duckduckbot", "duckduckgo-favicons-bot"],
         feeds: &["https://duckduckgo.com/duckduckbot.json"],
         dns_suffixes: &[],
+        sail: None,
     },
     CrawlerSpec {
         family: "apple",
         ua_tokens: &["applebot"],
         feeds: &["https://search.developer.apple.com/applebot.json"],
         dns_suffixes: &[".applebot.apple.com"],
+        sail: None,
     },
     CrawlerSpec {
         family: "openai-gptbot",
         ua_tokens: &["gptbot"],
         feeds: &["https://openai.com/gptbot.json"],
         dns_suffixes: &[],
+        sail: None,
     },
     CrawlerSpec {
         family: "openai-searchbot",
         ua_tokens: &["oai-searchbot"],
         feeds: &["https://openai.com/searchbot.json"],
         dns_suffixes: &[],
+        sail: None,
     },
     CrawlerSpec {
         family: "openai-user",
         ua_tokens: &["chatgpt-user"],
         feeds: &["https://openai.com/chatgpt-user.json"],
         dns_suffixes: &[],
+        sail: None,
     },
     CrawlerSpec {
         family: "perplexity-bot",
         ua_tokens: &["perplexitybot"],
         feeds: &["https://www.perplexity.ai/perplexitybot.json"],
         dns_suffixes: &[],
+        sail: None,
     },
     CrawlerSpec {
         family: "perplexity-user",
         ua_tokens: &["perplexity-user"],
         feeds: &["https://www.perplexity.ai/perplexity-user.json"],
         dns_suffixes: &[],
+        sail: None,
     },
     CrawlerSpec {
         family: "commoncrawl",
         ua_tokens: &["ccbot"],
         feeds: &["https://index.commoncrawl.org/ccbot.json"],
         dns_suffixes: &[],
+        sail: None,
     },
     CrawlerSpec {
         family: "ahrefs",
         ua_tokens: &["ahrefsbot", "ahrefssiteaudit"],
         feeds: &["https://api.ahrefs.com/v3/public/crawler-ip-ranges"],
         dns_suffixes: &[".ahrefs.com", ".ahrefs.net"],
+        sail: None,
+    },
+    CrawlerSpec {
+        // DuckDuckGo's AI answers fetcher, its list published apart from
+        // DuckDuckBot's (the two were the same on 2026-12-19)
+        family: "duckassistbot",
+        ua_tokens: &["duckassistbot"],
+        feeds: &["https://duckduckgo.com/duckassistbot.json"],
+        dns_suffixes: &[],
+        sail: None,
+    },
+    CrawlerSpec {
+        family: "mistral-user",
+        ua_tokens: &["mistralai-user"],
+        feeds: &["https://mistral.ai/mistralai-user-ips.json"],
+        dns_suffixes: &[],
+        sail: None,
+    },
+    CrawlerSpec {
+        // ClaudeBot, Claude-User and Claude-SearchBot: one list for the three
+        family: "anthropic",
+        ua_tokens: &["claudebot", "claude-user", "claude-searchbot"],
+        feeds: &["https://claude.com/crawling/bots.json"],
+        dns_suffixes: &[],
+        sail: None,
+    },
+    CrawlerSpec {
+        // Anthropic's hosted browser, acting for a user; its addresses in
+        // Anthropic's SAIL document, the service marked exhaustive
+        family: "anthropic-claude-agent",
+        ua_tokens: &["claude-agent"],
+        feeds: &[],
+        dns_suffixes: &[],
+        sail: Some(SailSource {
+            url: "https://claude.com/.well-known/sail",
+            service: "Claude-Agent",
+        }),
     },
     CrawlerSpec {
         family: "yandex",
         ua_tokens: &["yandexbot", "yandeximages", "yandexaccessibilitybot"],
         feeds: &[],
         dns_suffixes: &[".yandex.ru", ".yandex.net", ".yandex.com"],
+        sail: None,
     },
     CrawlerSpec {
         family: "baidu",
         ua_tokens: &["baiduspider"],
         feeds: &[],
         dns_suffixes: &[".baidu.com", ".baidu.jp"],
+        sail: None,
     },
 ];
 
 /// Each family's published ranges, as last fetched.
 type PublishedRanges = HashMap<&'static str, Arc<[IpNet]>>;
+
+/// A SAIL service as last read: its prefixes, whether the publisher says it
+/// sends from nowhere else, and until when the document may be relied on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SailService {
+    nets: Arc<[IpNet]>,
+    exhaustive: bool,
+    valid_until: std::time::SystemTime,
+}
+
+/// The SAIL services read, by family. Kept apart from [`PublishedRanges`]: a
+/// SAIL document speaks to a claimed identity from an address, never to an
+/// address alone (section 7), so these never make an address a crawler's
+/// whatever it claims ([`CrawlerVerifier::verified_address`]).
+type SailServices = HashMap<&'static str, SailService>;
+
+/// The largest SAIL document (section 4.1).
+const MAX_SAIL_BYTES: usize = 512 * 1024;
+/// The longest `expires_after` honoured (section 4.3).
+const MAX_SAIL_EXPIRES_AFTER: u64 = 2_592_000;
 
 /// Match a User-Agent against the known crawler families.
 /// Case-insensitive substring search that does not allocate.
@@ -296,6 +381,8 @@ pub struct CrawlerVerifier {
     cache: Arc<DashMap<IpAddr, CacheEntry>>,
     /// The operators' published ranges; empty until loaded or fetched.
     ranges: Arc<ArcSwap<PublishedRanges>>,
+    /// The SAIL services read; empty until loaded or fetched.
+    sail: Arc<ArcSwap<SailServices>>,
     /// Set when no async runtime is available (unit tests, startup probes), in
     /// which case verification runs inline instead of being spawned.
     inline: bool,
@@ -316,6 +403,7 @@ impl CrawlerVerifier {
         Self {
             cache: Arc::new(DashMap::new()),
             ranges: Arc::new(ArcSwap::from_pointee(PublishedRanges::new())),
+            sail: Arc::new(ArcSwap::from_pointee(SailServices::new())),
             inline: false,
             lookups: Arc::default(),
             swept: Arc::default(),
@@ -327,15 +415,21 @@ impl CrawlerVerifier {
     /// Needs a Tokio runtime to refresh; without one it uses the cache alone.
     pub fn with_published_ranges(cache: &Path) -> Self {
         let verifier = Self::new();
-        if let Some(loaded) = read_ranges_cache(cache) {
+        if let Some((loaded, sail)) = read_ranges_cache(cache) {
             info!(
-                "Crawler ranges loaded from {}: {} families",
+                "Crawler ranges loaded from {}: {} families, {} SAIL services",
                 cache.display(),
-                loaded.len()
+                loaded.len(),
+                sail.len()
             );
             verifier.ranges.store(Arc::new(loaded));
+            verifier.sail.store(Arc::new(sail));
         }
-        spawn_range_refresh(verifier.ranges.clone(), cache.to_path_buf());
+        spawn_range_refresh(
+            verifier.ranges.clone(),
+            verifier.sail.clone(),
+            cache.to_path_buf(),
+        );
         verifier
     }
 
@@ -346,6 +440,7 @@ impl CrawlerVerifier {
         Self {
             cache: Arc::new(DashMap::new()),
             ranges: Arc::new(ArcSwap::from_pointee(PublishedRanges::new())),
+            sail: Arc::new(ArcSwap::from_pointee(SailServices::new())),
             inline: true,
             lookups: Arc::default(),
             swept: Arc::default(),
@@ -358,6 +453,28 @@ impl CrawlerVerifier {
         let Some(spec) = user_agent.and_then(spec_for_user_agent) else {
             return CrawlerVerdict::NotClaimed;
         };
+
+        // A SAIL service (section 7): on its prefixes, confirmed; off them,
+        // refuted only where the publisher says it sends from nowhere else;
+        // a document lapsed past its expiry is not relied on.
+        if spec.sail.is_some() {
+            let verdict = match self.sail.load().get(spec.family) {
+                Some(svc) if svc.valid_until > std::time::SystemTime::now() => {
+                    if svc.nets.iter().any(|net| net.contains(&ip)) {
+                        CrawlerVerdict::Verified
+                    } else if svc.exhaustive {
+                        CrawlerVerdict::Rejected
+                    } else {
+                        CrawlerVerdict::Unverifiable
+                    }
+                }
+                _ => CrawlerVerdict::Unverifiable,
+            };
+            if verdict != CrawlerVerdict::Unverifiable {
+                self.remember(ip, verdict);
+            }
+            return verdict;
+        }
 
         // The operator's published ranges, when loaded, decide at once.
         if let Some(nets) = self.ranges.load().get(spec.family) {
@@ -372,8 +489,9 @@ impl CrawlerVerifier {
             // Outside the ranges, but this operator also has a DNS contract:
             // a feed can lag a new range, so DNS has the final say.
         } else if spec.dns_suffixes.is_empty() {
-            // Verifiable only by its ranges, and they are not loaded.
-            return CrawlerVerdict::Rejected;
+            // Verifiable only by its ranges, and they are not loaded: the
+            // claim cannot be checked, which is not to say it is false
+            return CrawlerVerdict::Unverifiable;
         }
 
         if let Some(entry) = self.cache.get(&ip) {
@@ -457,6 +575,26 @@ impl CrawlerVerifier {
         }
 
         CrawlerVerdict::Pending
+    }
+
+    /// The family a User-Agent claims, where it claims one.
+    pub fn claimed_family(user_agent: &str) -> Option<&'static str> {
+        spec_for_user_agent(user_agent).map(|s| s.family)
+    }
+
+    /// Replace a SAIL service (tests).
+    #[cfg(test)]
+    fn set_sail(&self, family: &'static str, nets: &[&str], exhaustive: bool, valid_for: Duration) {
+        let mut map = (**self.sail.load()).clone();
+        map.insert(
+            family,
+            SailService {
+                nets: nets.iter().map(|n| n.parse().unwrap()).collect(),
+                exhaustive,
+                valid_until: std::time::SystemTime::now() + valid_for,
+            },
+        );
+        self.sail.store(Arc::new(map));
     }
 
     /// Record a verdict decided from the published ranges, so that
@@ -566,10 +704,45 @@ pub(crate) fn parse_feed(body: &[u8]) -> Option<Vec<IpNet>> {
     )
 }
 
-/// The cache file: `{"generated_at": ..., "families": {"google": ["a/n", ...]}}`.
-/// Families this build does not know are ignored.
-fn read_ranges_cache(path: &Path) -> Option<PublishedRanges> {
+/// The cache file: `{"generated_at": ..., "families": {"google": ["a/n", ...]},
+/// "sail": {"anthropic-claude-agent": {"prefixes": [...], "exhaustive": true,
+/// "valid_until": "..."}}}`. Families this build does not know are ignored,
+/// and a SAIL service past its validity is dropped.
+fn read_ranges_cache(path: &Path) -> Option<(PublishedRanges, SailServices)> {
     let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let mut sail = SailServices::new();
+    if let Some(services) = doc.get("sail").and_then(|v| v.as_object()) {
+        for spec in CRAWLERS.iter().filter(|s| s.sail.is_some()) {
+            let Some(entry) = services.get(spec.family) else {
+                continue;
+            };
+            let valid_until = entry
+                .get("valid_until")
+                .and_then(|v| v.as_str())
+                .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+                .and_then(system_time);
+            let Some(valid_until) = valid_until.filter(|t| *t > std::time::SystemTime::now())
+            else {
+                continue;
+            };
+            let nets: Vec<IpNet> = entry
+                .get("prefixes")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str()?.parse().ok())
+                .collect();
+            sail.insert(
+                spec.family,
+                SailService {
+                    nets: nets.into(),
+                    exhaustive: entry.get("exhaustive").and_then(serde_json::Value::as_bool)
+                        == Some(true),
+                    valid_until,
+                },
+            );
+        }
+    }
     let families = doc.get("families")?.as_object()?;
     let mut map = PublishedRanges::new();
     for spec in CRAWLERS.iter().filter(|s| !s.feeds.is_empty()) {
@@ -584,10 +757,14 @@ fn read_ranges_cache(path: &Path) -> Option<PublishedRanges> {
             map.insert(spec.family, nets.into());
         }
     }
-    (!map.is_empty()).then_some(map)
+    (!map.is_empty() || !sail.is_empty()).then_some((map, sail))
 }
 
-fn write_ranges_cache(path: &Path, ranges: &PublishedRanges) -> std::io::Result<()> {
+fn write_ranges_cache(
+    path: &Path,
+    ranges: &PublishedRanges,
+    sail: &SailServices,
+) -> std::io::Result<()> {
     let families: serde_json::Map<String, serde_json::Value> = ranges
         .iter()
         .map(|(family, nets)| {
@@ -600,9 +777,26 @@ fn write_ranges_cache(path: &Path, ranges: &PublishedRanges) -> std::io::Result<
             )
         })
         .collect();
+    let services: serde_json::Map<String, serde_json::Value> = sail
+        .iter()
+        .map(|(family, svc)| {
+            let until = jiff::Timestamp::try_from(svc.valid_until)
+                .map(|t| t.display_with_offset(jiff::tz::Offset::UTC).to_string())
+                .unwrap_or_default();
+            (
+                (*family).to_string(),
+                serde_json::json!({
+                    "prefixes": svc.nets.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "exhaustive": svc.exhaustive,
+                    "valid_until": until,
+                }),
+            )
+        })
+        .collect();
     let doc = serde_json::json!({
         "generated_at": jiff::Timestamp::now().display_with_offset(jiff::tz::Offset::UTC).to_string(),
         "families": families,
+        "sail": services,
     });
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -666,7 +860,11 @@ impl RefreshSchedule {
 /// all of its feeds were fetched and parsed: one failed feed must not drop the
 /// ranges the others cover, and until it is fetched the family keeps the
 /// ranges it had.
-fn spawn_range_refresh(ranges: Arc<ArcSwap<PublishedRanges>>, cache: PathBuf) {
+fn spawn_range_refresh(
+    ranges: Arc<ArcSwap<PublishedRanges>>,
+    sail: Arc<ArcSwap<SailServices>>,
+    cache: PathBuf,
+) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -680,8 +878,46 @@ fn spawn_range_refresh(ranges: Arc<ArcSwap<PublishedRanges>>, cache: PathBuf) {
         loop {
             let full = schedule.begin(Instant::now());
             let mut next = (**ranges.load()).clone();
+            let mut next_sail = (**sail.load()).clone();
             let mut refreshed = Vec::new();
             let mut failed = Vec::new();
+            // SAIL services: on every full pass, after a failure, and before a
+            // document's validity runs out (section 5: a holder refreshes
+            // within expires_after and does not rely on a lapsed copy)
+            let now_wall = std::time::SystemTime::now();
+            let due_sail: Vec<&CrawlerSpec> = CRAWLERS
+                .iter()
+                .filter(|s| {
+                    s.sail.is_some()
+                        && (schedule.due(full, s.family)
+                            || next_sail.get(s.family).is_none_or(|svc| {
+                                svc.valid_until
+                                    .duration_since(now_wall)
+                                    .is_ok_and(|left| left < SAIL_REFRESH_AHEAD)
+                                    || svc.valid_until <= now_wall
+                            }))
+                })
+                .collect();
+            for spec in due_sail {
+                let Some(source) = spec.sail else { continue };
+                match fetch_sail(source).await {
+                    Ok(svc) => {
+                        refreshed.push(format!("{} {} (SAIL)", spec.family, svc.nets.len()));
+                        next_sail.insert(spec.family, svc);
+                    }
+                    Err(e) => {
+                        warn!("Crawler ranges: {} failed: {}", source.url, e);
+                        // A lapsed document is not relied on
+                        if next_sail
+                            .get(spec.family)
+                            .is_some_and(|svc| svc.valid_until <= now_wall)
+                        {
+                            next_sail.remove(spec.family);
+                        }
+                        failed.push(spec.family);
+                    }
+                }
+            }
             for spec in CRAWLERS
                 .iter()
                 .filter(|s| !s.feeds.is_empty() && schedule.due(full, s.family))
@@ -712,12 +948,24 @@ fn spawn_range_refresh(ranges: Arc<ArcSwap<PublishedRanges>>, cache: PathBuf) {
             }
             if !refreshed.is_empty() {
                 info!("Crawler ranges refreshed: {}", refreshed.join(", "));
-                if let Err(e) = write_ranges_cache(&cache, &next) {
+                if let Err(e) = write_ranges_cache(&cache, &next, &next_sail) {
                     warn!("Crawler ranges: could not write {}: {}", cache.display(), e);
                 }
                 ranges.store(Arc::new(next));
             }
+            sail.store(Arc::new(next_sail.clone()));
             let wait = schedule.end(failed, Instant::now());
+            // Woken in time to refresh the SAIL document that lapses first
+            let wait = next_sail
+                .values()
+                .filter_map(|svc| {
+                    svc.valid_until
+                        .duration_since(std::time::SystemTime::now())
+                        .ok()
+                })
+                .map(|left| left.saturating_sub(SAIL_REFRESH_AHEAD))
+                .fold(wait, Duration::min)
+                .max(Duration::from_secs(60));
             if !schedule.failed.is_empty() {
                 info!(
                     "Crawler ranges: {} kept as they were; fetched again in {} s",
@@ -728,6 +976,264 @@ fn spawn_range_refresh(ranges: Arc<ArcSwap<PublishedRanges>>, cache: PathBuf) {
             tokio::time::sleep(wait).await;
         }
     });
+}
+
+/// A timestamp as the system clock's time, where it is after the epoch.
+fn system_time(t: jiff::Timestamp) -> Option<std::time::SystemTime> {
+    let secs = u64::try_from(t.as_second()).ok()?;
+    let nanos = u32::try_from(t.subsec_nanosecond()).ok()?;
+    Some(std::time::UNIX_EPOCH + Duration::new(secs, nanos))
+}
+
+/// How long before a SAIL document lapses it is fetched again.
+const SAIL_REFRESH_AHEAD: Duration = Duration::from_mins(10);
+
+async fn fetch_sail(source: SailSource) -> Result<SailService, String> {
+    // Section 3: HTTPS only, at most five redirects, each to HTTPS
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent("pqcrypta-proxy crawler-range refresh (+https://pqcrypta.com/pqcproxy/)")
+        .build()
+        .map_err(|e| Chain(&e).to_string())?;
+    let resp = client
+        .get(source.url)
+        .send()
+        .await
+        .map_err(|e| Chain(&e).to_string())?;
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(format!("answered {}", resp.status()));
+    }
+    if resp.url().scheme() != "https" {
+        return Err("redirected off HTTPS".into());
+    }
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_SAIL_BYTES as u64)
+    {
+        return Err("larger than a SAIL document".into());
+    }
+    let body = resp.bytes().await.map_err(|e| Chain(&e).to_string())?;
+    if body.len() > MAX_SAIL_BYTES {
+        return Err("larger than a SAIL document".into());
+    }
+    parse_sail(&body, source.service, std::time::SystemTime::now())
+}
+
+/// Whether a SAIL prefix lies in globally reachable unicast space (section
+/// 4.4.2): not special-purpose, multicast, IPv4-embedding, or a
+/// transition or shared-anycast block.
+fn sail_prefix_permitted(net: &IpNet) -> bool {
+    let reserved: &[&str] = &[
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
+        "192.31.196.0/24",
+        "192.52.193.0/24",
+        "192.88.99.0/24",
+        "192.168.0.0/16",
+        "192.175.48.0/24",
+        "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "::/96",
+        "::1/128",
+        "::ffff:0:0/96",
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
+        "100::/64",
+        "2001::/23",
+        "2001:3::/32",
+        "2001:4:112::/48",
+        "2001:db8::/32",
+        "2002::/16",
+        "2620:4f:8000::/48",
+        "3fff::/20",
+        "5f00::/16",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    ];
+    !reserved.iter().any(|r| {
+        let r: IpNet = r.parse().expect("a listed block");
+        r.contains(&net.network()) || net.contains(&r.network())
+    })
+}
+
+/// An identifier (section 4.3.1): an RFC 9110 token of at most 128 characters.
+fn sail_identifier(v: &toml::Value) -> Option<String> {
+    let s = v.as_str()?;
+    let ok = !s.is_empty()
+        && s.chars().count() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    ok.then(|| s.to_ascii_lowercase())
+}
+
+fn sail_prefixes(table: &toml::Table, v6: bool) -> Result<Vec<IpNet>, String> {
+    let key = if v6 { "ipv6_prefixes" } else { "ipv4_prefixes" };
+    let Some(list) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    let list = list
+        .as_array()
+        .ok_or_else(|| format!("{key} is not an array"))?;
+    list.iter()
+        .map(|v| {
+            let text = v
+                .as_str()
+                .ok_or_else(|| format!("{key}: not a string"))?
+                .trim();
+            let net: IpNet = if text.contains('/') {
+                text.parse()
+                    .map_err(|_| format!("{key}: {text} is malformed"))?
+            } else {
+                let ip: IpAddr = text
+                    .parse()
+                    .map_err(|_| format!("{key}: {text} is malformed"))?;
+                IpNet::from(ip)
+            };
+            if matches!(net, IpNet::V6(_)) != v6 {
+                return Err(format!("{key}: {text} is in the wrong family"));
+            }
+            // Section 4.4.1: host bits set are cleared
+            let net = net.trunc();
+            if !sail_prefix_permitted(&net) {
+                return Err(format!("{key}: {text} is not globally reachable unicast"));
+            }
+            Ok(net)
+        })
+        .collect()
+}
+
+/// One service of a SAIL document (draft-kelley-webbotauth-sail-00), the
+/// document validated whole (section 4.2: an invalid one is ignored entire).
+pub(crate) fn parse_sail(
+    body: &[u8],
+    service: &str,
+    received: std::time::SystemTime,
+) -> Result<SailService, String> {
+    if body.len() > MAX_SAIL_BYTES {
+        return Err("larger than a SAIL document".into());
+    }
+    let text = std::str::from_utf8(body).map_err(|_| "not UTF-8".to_string())?;
+    let doc: toml::Table = text
+        .parse()
+        .map_err(|e: toml::de::Error| format!("not TOML: {e}"))?;
+    if doc.get("schema").and_then(toml::Value::as_str) != Some("draft-kelley-webbotauth-sail-00") {
+        return Err("not a draft-kelley-webbotauth-sail-00 document".into());
+    }
+    let instant = |v: &toml::Value| -> Option<std::time::SystemTime> {
+        match v {
+            toml::Value::Datetime(d)
+                if d.offset.is_some() && d.date.is_some() && d.time.is_some() =>
+            {
+                d.to_string()
+                    .parse::<jiff::Timestamp>()
+                    .ok()
+                    .and_then(system_time)
+            }
+            _ => None,
+        }
+    };
+    let modified = doc.get("modified").and_then(instant).ok_or("no modified")?;
+    let expires = doc
+        .get("expires")
+        .map(|v| instant(v).ok_or("expires is not a date-time"));
+    let after = doc.get("expires_after").map(|v| {
+        v.as_integer()
+            .and_then(|n| u64::try_from(n).ok())
+            .map(|n| received + Duration::from_secs(n.min(MAX_SAIL_EXPIRES_AFTER)))
+            .ok_or("expires_after is not a count of seconds")
+    });
+    let valid_until = match (expires, after) {
+        (None, None) => return Err("neither expires nor expires_after".into()),
+        (Some(e), None) => e?,
+        (None, Some(a)) => a?,
+        (Some(e), Some(a)) => e?.min(a?),
+    };
+    if doc.get("expires").is_some() && valid_until <= modified {
+        return Err("expires is not later than modified".into());
+    }
+    // Prefix sets, by name
+    let mut sets: HashMap<String, (Vec<IpNet>, bool)> = HashMap::new();
+    for entry in doc
+        .get("prefix_sets")
+        .map(|v| v.as_array().ok_or("prefix_sets is not an array"))
+        .transpose()?
+        .into_iter()
+        .flatten()
+    {
+        let table = entry.as_table().ok_or("a prefix set is not a table")?;
+        let name = table
+            .get("name")
+            .and_then(sail_identifier)
+            .ok_or("a prefix set's name")?;
+        let mut nets = sail_prefixes(table, false)?;
+        nets.extend(sail_prefixes(table, true)?);
+        let exclusive = table
+            .get("exclusive")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        if sets.insert(name, (nets, exclusive)).is_some() {
+            return Err("duplicate prefix-set name".into());
+        }
+    }
+    let mut found = None;
+    let mut names = std::collections::HashSet::new();
+    for entry in doc
+        .get("services")
+        .map(|v| v.as_array().ok_or("services is not an array"))
+        .transpose()?
+        .into_iter()
+        .flatten()
+    {
+        let table = entry.as_table().ok_or("a service is not a table")?;
+        let name = table
+            .get("name")
+            .and_then(sail_identifier)
+            .ok_or("a service's name")?;
+        if !names.insert(name.clone()) {
+            return Err("duplicate service name".into());
+        }
+        let mut nets = sail_prefixes(table, false)?;
+        nets.extend(sail_prefixes(table, true)?);
+        for set in table
+            .get("prefix_sets")
+            .map(|v| {
+                v.as_array()
+                    .ok_or("a service's prefix_sets is not an array")
+            })
+            .transpose()?
+            .into_iter()
+            .flatten()
+        {
+            let set = sail_identifier(set).ok_or("a prefix-set reference")?;
+            let (set_nets, _) = sets.get(&set).ok_or("a dangling prefix-set reference")?;
+            nets.extend(set_nets.iter().copied());
+        }
+        if name == service.to_ascii_lowercase() {
+            nets.sort();
+            nets.dedup();
+            found = Some(SailService {
+                nets: nets.into(),
+                exhaustive: table
+                    .get("exhaustive")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false),
+                valid_until,
+            });
+        }
+    }
+    found.ok_or_else(|| format!("no service {service}"))
 }
 
 async fn fetch_feed(client: &reqwest::Client, url: &str) -> Result<Vec<IpNet>, String> {
@@ -967,11 +1473,166 @@ mod tests {
 
     #[test]
     fn a_family_without_dns_is_unverifiable_until_its_ranges_load() {
+        // Not a spoofer: nothing to check the claim against yet
         let verifier = CrawlerVerifier::new_inline();
         let ip: IpAddr = "20.191.45.212".parse().unwrap();
         assert_eq!(
             verifier.classify(ip, Some("DuckDuckBot/1.1")),
+            CrawlerVerdict::Unverifiable
+        );
+        verifier.set_ranges("duckduckgo", &["20.191.45.212/32"]);
+        assert_eq!(
+            verifier.classify(ip, Some("DuckDuckBot/1.1")),
+            CrawlerVerdict::Verified
+        );
+    }
+
+    /// Anthropic's SAIL document as served on 2026-12-19 (its prefixes cut)
+    const ANTHROPIC_SAIL: &str = r#"schema        = "draft-kelley-webbotauth-sail-00"
+modified      = 2026-11-14T02:20:00Z
+expires_after = 3600  # seconds
+
+[[prefix_sets]]
+name          = "agentic-browser-use"
+exclusive     = true
+ipv4_prefixes = [
+  "136.71.21.147",
+  "34.31.25.14",
+  "153.61.208.16",
+]
+ipv6_prefixes = []
+
+[[services]]
+name        = "Claude-Agent"
+exhaustive  = true
+prefix_sets = ["agentic-browser-use"]
+"#;
+
+    #[test]
+    fn a_sail_service_is_read_with_its_prefixes_and_expiry() {
+        let now = std::time::SystemTime::now();
+        let svc = parse_sail(ANTHROPIC_SAIL.as_bytes(), "claude-agent", now).unwrap();
+        assert_eq!(svc.nets.len(), 3);
+        assert!(svc.exhaustive);
+        assert_eq!(svc.valid_until, now + Duration::from_secs(3600));
+        assert!(parse_sail(ANTHROPIC_SAIL.as_bytes(), "Claude-Robot", now).is_err());
+    }
+
+    #[test]
+    fn an_invalid_sail_document_is_ignored_entire() {
+        let now = std::time::SystemTime::now();
+        for (what, broken) in [
+            (
+                "private prefix",
+                ANTHROPIC_SAIL.replace("34.31.25.14", "10.0.0.1"),
+            ),
+            (
+                "wrong family",
+                ANTHROPIC_SAIL.replace("\"34.31.25.14\"", "\"2001:4860::1\""),
+            ),
+            (
+                "no expiry",
+                ANTHROPIC_SAIL.replace("expires_after = 3600  # seconds", ""),
+            ),
+            (
+                "dangling set",
+                ANTHROPIC_SAIL.replace(
+                    "prefix_sets = [\"agentic-browser-use\"]",
+                    "prefix_sets = [\"other\"]",
+                ),
+            ),
+            ("schema", ANTHROPIC_SAIL.replace("sail-00", "sail-99")),
+            ("not toml", "schema = ".to_string()),
+        ] {
+            assert!(
+                parse_sail(broken.as_bytes(), "Claude-Agent", now).is_err(),
+                "{what}"
+            );
+        }
+        // expires_after is capped at 30 days
+        let long = ANTHROPIC_SAIL.replace("3600", "99999999");
+        let svc = parse_sail(long.as_bytes(), "Claude-Agent", now).unwrap();
+        assert_eq!(svc.valid_until, now + Duration::from_hours(720));
+    }
+
+    #[test]
+    fn a_sail_claim_is_confirmed_on_its_prefixes_and_refuted_only_where_exhaustive() {
+        let verifier = CrawlerVerifier::new_inline();
+        let ua = Some("Mozilla/5.0 (compatible; Claude-Agent/1.0) Chrome/141.0");
+        let on: IpAddr = "34.31.25.14".parse().unwrap();
+        let off: IpAddr = "198.51.100.9".parse().unwrap();
+        assert_eq!(
+            verifier.classify(off, ua),
+            CrawlerVerdict::Unverifiable,
+            "nothing read yet"
+        );
+        verifier.set_sail(
+            "anthropic-claude-agent",
+            &["34.31.25.14/32"],
+            true,
+            Duration::from_secs(3600),
+        );
+        assert_eq!(verifier.classify(on, ua), CrawlerVerdict::Verified);
+        assert_eq!(verifier.classify(off, ua), CrawlerVerdict::Rejected);
+        // Not exhaustive: off the list is no refutation
+        verifier.set_sail(
+            "anthropic-claude-agent",
+            &["34.31.25.14/32"],
+            false,
+            Duration::from_secs(3600),
+        );
+        assert_eq!(verifier.classify(off, ua), CrawlerVerdict::Unverifiable);
+        // A lapsed document is not relied on
+        verifier.set_sail(
+            "anthropic-claude-agent",
+            &["34.31.25.14/32"],
+            true,
+            Duration::ZERO,
+        );
+        assert_eq!(verifier.classify(off, ua), CrawlerVerdict::Unverifiable);
+        // An address is never a SAIL service's on its own
+        verifier.set_sail(
+            "anthropic-claude-agent",
+            &["34.31.25.14/32"],
+            true,
+            Duration::from_secs(3600),
+        );
+        let fresh = CrawlerVerifier::new_inline();
+        fresh.set_sail(
+            "anthropic-claude-agent",
+            &["34.31.25.14/32"],
+            true,
+            Duration::from_secs(3600),
+        );
+        assert!(!fresh.verified_address(on));
+    }
+
+    #[test]
+    fn anthropics_crawlers_are_checked_against_one_list() {
+        let verifier = CrawlerVerifier::new_inline();
+        verifier.set_ranges("anthropic", &["216.73.216.0/22"]);
+        let theirs: IpAddr = "216.73.216.10".parse().unwrap();
+        let other: IpAddr = "198.51.100.9".parse().unwrap();
+        for ua in [
+            "Mozilla/5.0 (compatible; ClaudeBot/1.0; +claudebot@anthropic.com)",
+            "Claude-User/1.0",
+            "Claude-SearchBot/1.0",
+        ] {
+            assert_eq!(
+                verifier.classify(theirs, Some(ua)),
+                CrawlerVerdict::Verified,
+                "{ua}"
+            );
+        }
+        let fresh = CrawlerVerifier::new_inline();
+        fresh.set_ranges("anthropic", &["216.73.216.0/22"]);
+        assert_eq!(
+            fresh.classify(other, Some("ClaudeBot/1.0")),
             CrawlerVerdict::Rejected
+        );
+        assert_eq!(
+            CrawlerVerifier::claimed_family("Mozilla/5.0 (compatible; DuckAssistBot/1.2)"),
+            Some("duckassistbot")
         );
     }
 
@@ -1009,10 +1670,23 @@ mod tests {
         let mut map = PublishedRanges::new();
         map.insert("bing", vec!["157.55.39.0/24".parse().unwrap()].into());
         map.insert("not-a-family", vec!["192.0.2.0/24".parse().unwrap()].into());
-        write_ranges_cache(&path, &map).unwrap();
-        let back = read_ranges_cache(&path).unwrap();
+        let mut sail = SailServices::new();
+        let svc = |valid_for: Duration| SailService {
+            nets: vec!["34.31.25.14/32".parse().unwrap()].into(),
+            exhaustive: true,
+            valid_until: std::time::SystemTime::now() + valid_for,
+        };
+        sail.insert("anthropic-claude-agent", svc(Duration::from_secs(3600)));
+        write_ranges_cache(&path, &map, &sail).unwrap();
+        let (back, back_sail) = read_ranges_cache(&path).unwrap();
         assert_eq!(back.len(), 1, "unknown families are dropped");
         assert!(back["bing"][0].contains(&"157.55.39.59".parse::<IpAddr>().unwrap()));
+        let claude = &back_sail["anthropic-claude-agent"];
+        assert!(claude.exhaustive && claude.nets.len() == 1);
+        // A lapsed document is not read back
+        sail.insert("anthropic-claude-agent", svc(Duration::ZERO));
+        write_ranges_cache(&path, &map, &sail).unwrap();
+        assert!(read_ranges_cache(&path).unwrap().1.is_empty());
     }
 
     #[test]
@@ -1044,7 +1718,7 @@ mod tests {
     fn every_family_has_a_way_to_verify() {
         for spec in CRAWLERS {
             assert!(
-                !spec.feeds.is_empty() || !spec.dns_suffixes.is_empty(),
+                !spec.feeds.is_empty() || !spec.dns_suffixes.is_empty() || spec.sail.is_some(),
                 "{} cannot be verified",
                 spec.family
             );

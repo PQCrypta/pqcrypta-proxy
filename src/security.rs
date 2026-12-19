@@ -707,6 +707,9 @@ pub struct SecurityRequestView<'a> {
     pub version: Option<http::Version>,
     /// The request's authority: its Host over HTTP/2 and HTTP/3, for CRS
     pub authority: Option<&'a str>,
+    /// The path as the client sent it, not lowercased: what a Web Bot Auth
+    /// signature covers as `@path` (`None` falls back to `path`)
+    pub raw_path: Option<&'a str>,
 }
 
 /// Whether `host` is the conformance suite's own vhost.
@@ -2392,7 +2395,10 @@ impl SecurityState {
                 view,
                 is_pentest,
             ),
-            None => SecurityDecision::Allow,
+            None => {
+                self.note_identity(view, "allowed");
+                SecurityDecision::Allow
+            }
         }
     }
 
@@ -2404,6 +2410,7 @@ impl SecurityState {
         is_pentest: bool,
     ) -> (SecurityDecision, Option<PendingWaf>) {
         let Some(waf) = self.waf().filter(|_| policy.waf_enabled != Some(false)) else {
+            self.note_identity(view, "allowed");
             return (SecurityDecision::Allow, None);
         };
         let waf_req = self.waf_request(view, policy, is_pentest);
@@ -2424,7 +2431,7 @@ impl SecurityState {
                         .get("x-ja4-hash")
                         .and_then(|v| v.to_str().ok())
                         .map(Into::into),
-                    facts: request_facts(view),
+                    facts: self.facts(view),
                     audit: self.audit_logger.clone(),
                 }),
             ),
@@ -2481,21 +2488,34 @@ impl SecurityState {
         is_pentest: bool,
     ) -> SecurityDecision {
         let ja4 = view.headers.get("x-ja4-hash").and_then(|v| v.to_str().ok());
-        let facts = request_facts(view);
+        let facts = self.facts(view);
         // A request the WAF lets through that carries an attack aimed at a
-        // model (a prompt injection), recorded on its own
+        // model (a prompt injection) or wears a name not its own, recorded on
+        // its own; a refused one's record is its WAF verdict, which carries
+        // the same signals. A name worn is a standing signal: once an hour.
         if matches!(verdict, WafVerdict::Allow) && !is_pentest {
-            if facts
+            let attacks: Vec<&String> = facts
                 .ai
                 .iter()
-                .any(|s| crate::ai_signals::is_attack_signal(s))
-            {
+                .filter(|s| crate::ai_signals::is_attack_signal(s))
+                .collect();
+            let standing = |s: &str| s.starts_with("ai-crawler-spoof:");
+            let record = attacks.iter().any(|s| !standing(s))
+                || attacks
+                    .iter()
+                    .filter(|s| standing(s))
+                    // Each marked as seen: no short circuit
+                    .filter(|s| self.first_sighting(view.ip, s))
+                    .count()
+                    > 0;
+            if record {
                 if let Some(audit) = &self.audit_logger {
                     audit.log(crate::audit_logger::AuditEvent::AiSignal {
                         ip: view.ip.to_string(),
                         path: view.path.to_string(),
                         ja4: ja4.map(str::to_string),
                         facts: facts.clone(),
+                        detail: Some(serde_json::json!({ "outcome": "allowed" })),
                     });
                 }
             }
@@ -2593,7 +2613,12 @@ impl SecurityState {
     }
 
     /// Record a standing AI signal for a request, once an hour per address.
-    fn record_ai_sighting(&self, view: &SecurityRequestView<'_>, signal: String) {
+    fn record_ai_sighting(
+        &self,
+        view: &SecurityRequestView<'_>,
+        signal: String,
+        detail: Option<serde_json::Value>,
+    ) {
         if !self.first_sighting(view.ip, &signal) {
             return;
         }
@@ -2610,6 +2635,7 @@ impl SecurityState {
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string),
                 facts,
+                detail,
             });
         }
     }
@@ -2647,21 +2673,30 @@ impl SecurityState {
                 answer = Some(SecurityDecision::Decoy { content_type, body });
             }
         }
-        // Web Bot Auth. `view.path` is lowercased: an agent that signs `@path`
-        // with capitals is not verifiable here, and is said to be so; agents
-        // sign `@authority` and `signature-agent`, which this reads as sent.
+        // Web Bot Auth, over the request as it was sent: its path before
+        // lowercasing, its authority as the client gave it (normalized there)
         let authority = view.authority.unwrap_or_else(|| {
             view.headers
                 .get(http::header::HOST)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
         });
-        if let Some(parsed) =
-            crate::web_bot_auth::parse(view.headers, view.method, authority, view.path, view.query)
-        {
+        let parts = crate::web_bot_auth::RequestParts {
+            method: view.method,
+            scheme: "https",
+            authority,
+            path: view.raw_path.unwrap_or(view.path),
+            query: Some(view.query).filter(|q| !q.is_empty()),
+            headers: view.headers,
+        };
+        for parsed in crate::web_bot_auth::parse(&parts) {
             match parsed {
-                Err((host, why)) => {
-                    self.record_ai_sighting(view, format!("bot-auth:unverifiable:{host}:{why}"));
+                Err(unreadable) => {
+                    self.record_ai_sighting(
+                        view,
+                        unreadable.signal(),
+                        serde_json::to_value(&unreadable.detail).ok(),
+                    );
                 }
                 Ok(req) => {
                     let probe = format!("bot-auth:{}", req.host);
@@ -2676,7 +2711,7 @@ impl SecurityState {
                         let mut facts = request_facts(view);
                         self.bot_auth.check(
                             req,
-                            Box::new(move |signal| {
+                            Box::new(move |signal, detail| {
                                 info!("Web Bot Auth {} for {} at {}", signal, ip, path);
                                 if let Some(audit) = audit {
                                     facts.ai = vec![signal];
@@ -2685,6 +2720,7 @@ impl SecurityState {
                                         path,
                                         ja4,
                                         facts,
+                                        detail: serde_json::to_value(&detail).ok(),
                                     });
                                 }
                             }),
@@ -2694,6 +2730,69 @@ impl SecurityState {
             }
         }
         answer
+    }
+
+    /// The identity a request that names an AI crawler has at the edge: its
+    /// operator's published addresses or DNS confirm the name
+    /// (`crawler-verified:<family>`) or refute it (`ai-crawler-spoof:<family>`);
+    /// a name that cannot be checked now gives neither.
+    fn identity_signals(&self, view: &SecurityRequestView<'_>) -> Vec<String> {
+        let ua = view
+            .headers
+            .get(hyper::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let families: Vec<String> = crate::ai_signals::ua_signals(ua)
+            .into_iter()
+            .filter_map(|s| s.strip_prefix("ua-ai-crawler:").map(str::to_string))
+            .collect();
+        if families.is_empty() {
+            return Vec::new();
+        }
+        let prefix = match self
+            .crawler_verifier
+            .load_full()
+            .classify(view.ip, Some(ua))
+        {
+            CrawlerVerdict::Verified => "crawler-verified",
+            CrawlerVerdict::Rejected => "ai-crawler-spoof",
+            _ => return Vec::new(),
+        };
+        families
+            .into_iter()
+            .map(|family| format!("{prefix}:{family}"))
+            .collect()
+    }
+
+    /// A request's facts for a WAF record: [`request_facts`] with its
+    /// identity at the edge, so a refused request's record says whose name
+    /// it wore and whether that was so.
+    fn facts(&self, view: &SecurityRequestView<'_>) -> crate::audit_logger::RequestFacts {
+        let mut facts = request_facts(view);
+        for signal in self.identity_signals(view) {
+            if !facts.ai.contains(&signal) {
+                facts.ai.push(signal);
+            }
+        }
+        facts
+    }
+
+    /// An AI crawler's name worn from an address not its operator's, on a
+    /// request no WAF verdict records (refused before the WAF, or with no
+    /// WAF on its route): recorded on its own, once an hour, with what
+    /// became of the request.
+    fn note_identity(&self, view: &SecurityRequestView<'_>, outcome: &'static str) {
+        for signal in self
+            .identity_signals(view)
+            .into_iter()
+            .filter(|s| s.starts_with("ai-crawler-spoof:"))
+        {
+            self.record_ai_sighting(
+                view,
+                signal,
+                Some(serde_json::json!({ "outcome": outcome })),
+            );
+        }
     }
 
     /// The WAF's verdict on a request whose head [`Self::evaluate_head`]
@@ -2785,7 +2884,12 @@ impl SecurityState {
         policy: &RequestPolicy,
     ) -> SecurityDecision {
         match self.checks_before_waf(view, policy) {
-            Err(decided) => decided,
+            Err(decided) => {
+                if !matches!(decided, SecurityDecision::Allow) {
+                    self.note_identity(view, "refused");
+                }
+                decided
+            }
             Ok(is_pentest) => self.run_waf(view, policy, is_pentest),
         }
     }
@@ -2801,7 +2905,12 @@ impl SecurityState {
         policy: &RequestPolicy,
     ) -> (SecurityDecision, Option<PendingWaf>) {
         match self.checks_before_waf(view, policy) {
-            Err(decided) => (decided, None),
+            Err(decided) => {
+                if !matches!(decided, SecurityDecision::Allow) {
+                    self.note_identity(view, "refused");
+                }
+                (decided, None)
+            }
             Ok(is_pentest) => self.run_waf_head(view, policy, is_pentest),
         }
     }
@@ -2971,20 +3080,9 @@ impl SecurityState {
         );
         let is_verified_crawler = crawler == CrawlerVerdict::Verified;
         let skip_auto_block = is_verified_crawler || crawler == CrawlerVerdict::Pending;
-        // An AI crawler's name from an address that is not its operator's
-        if crawler == CrawlerVerdict::Rejected {
-            let ua = view
-                .headers
-                .get(hyper::header::USER_AGENT)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            for family in crate::ai_signals::ua_signals(ua)
-                .iter()
-                .filter_map(|s| s.strip_prefix("ua-ai-crawler:"))
-            {
-                self.record_ai_sighting(view, format!("ai-crawler-spoof:{family}"));
-            }
-        }
+        // An AI crawler's name from an address that is not its operator's is
+        // recorded with the request's WAF verdict (`Self::facts`), or on its
+        // own where no verdict will be (`Self::note_identity`)
 
         // 1. Blocklist
         //
@@ -4037,6 +4135,7 @@ pub async fn security_middleware(
             body: None,
             version: Some(request.version()),
             authority: request.uri().authority().map(|a| a.as_str()),
+            raw_path: Some(request.uri().path()),
         };
         let (decision, pending) = security.evaluate_head(&view, &route_policy);
 
@@ -4081,6 +4180,7 @@ pub async fn security_middleware(
                 body: None,
                 version: Some(request.version()),
                 authority: request.uri().authority().map(|a| a.as_str()),
+                raw_path: Some(request.uri().path()),
             };
             let decision = security.finish_waf(pending, &view, &route_policy);
             if !matches!(decision, SecurityDecision::Allow) {
@@ -4180,6 +4280,7 @@ pub async fn security_middleware(
                     body: Some(&collected_bytes),
                     version: Some(parts.version),
                     authority: parts.uri.authority().map(|a| a.as_str()),
+                    raw_path: Some(parts.uri.path()),
                 };
                 let decision = security.inspect_rest(pending, &body_view, &route_policy);
                 if !matches!(decision, SecurityDecision::Allow) {
@@ -4253,6 +4354,7 @@ pub async fn security_middleware(
                 body: Some(&collected_bytes),
                 version: Some(parts.version),
                 authority: parts.uri.authority().map(|a| a.as_str()),
+                raw_path: Some(parts.uri.path()),
             };
             let decision = security.inspect_rest(pending, &body_view, &route_policy);
             if !matches!(decision, SecurityDecision::Allow) {
@@ -5401,6 +5503,7 @@ mod tests {
             body: None,
             version: None,
             authority: None,
+            raw_path: None,
         };
         let strict = RequestPolicy {
             rate_limit_override: Some(RateLimitConfig {
@@ -5456,6 +5559,7 @@ mod tests {
                 body: None,
                 version: None,
                 authority: None,
+                raw_path: None,
             };
             assert!(matches!(
                 security.evaluate(&view, &RequestPolicy::default()),
@@ -5482,6 +5586,7 @@ mod tests {
                     body: None,
                     version: None,
                     authority: None,
+                    raw_path: None,
                 };
                 let first = security.evaluate(&view, &RequestPolicy::default());
                 if matches!(first, SecurityDecision::Allow) {
@@ -5618,6 +5723,7 @@ mod tests {
                         body: None,
                         version: None,
                         authority: None,
+                        raw_path: None,
                     },
                     &policy,
                 ) {
@@ -5657,6 +5763,7 @@ mod tests {
                     body: None,
                     version: None,
                     authority: None,
+                    raw_path: None,
                 },
                 &policy
             ),
@@ -5704,6 +5811,7 @@ mod tests {
                 body: None,
                 version: None,
                 authority: None,
+                raw_path: None,
             }
         };
         let page_load: &'static HeaderMap = Box::leak(Box::new(page_load));
@@ -5839,6 +5947,7 @@ mod tests {
             body: None,
             version: None,
             authority: None,
+            raw_path: None,
         };
         assert!(matches!(
             security.evaluate(&view, &policy),
@@ -5878,6 +5987,7 @@ mod tests {
             body: None,
             version: None,
             authority: None,
+            raw_path: None,
         };
         let mut config = ProxyConfig::default();
         config.waf.enabled = true;
@@ -5926,6 +6036,7 @@ mod tests {
             body: None,
             version: None,
             authority: None,
+            raw_path: None,
         };
 
         let mut config = ProxyConfig::default();
@@ -6506,6 +6617,7 @@ mod decision_rendering_tests {
             body: None,
             version: None,
             authority: None,
+            raw_path: None,
         };
         let (decision, pending) = security.evaluate_head(&view, &RequestPolicy::default());
         assert!(matches!(decision, SecurityDecision::Allow));
@@ -6638,6 +6750,7 @@ mod decision_rendering_tests {
                 body: None,
                 version: None,
                 authority: Some("pqcrypta.com"),
+                raw_path: None,
             };
             security.evaluate(&view, &policy)
         };
@@ -6705,6 +6818,7 @@ mod decision_rendering_tests {
                 body: None,
                 version: None,
                 authority: None,
+                raw_path: None,
             };
             security.evaluate(&view, &policy)
         };
@@ -6863,6 +6977,7 @@ mod hot_reload_tests {
                 body: Some(br#"{"crl":"ldap:///CN=Root,CN=CDP?certificateRevocationList"}"#),
                 version: None,
                 authority: None,
+                raw_path: None,
             },
             &RequestPolicy::default(),
             false,
@@ -7009,6 +7124,7 @@ mod hot_reload_tests {
                 body: None,
                 version: None,
                 authority: None,
+                raw_path: None,
             };
             matches!(security.evaluate(&view, &policy), SecurityDecision::Allow)
         };
@@ -7098,6 +7214,7 @@ mod fingerprint_allowlist_tests {
                 body: None,
                 version: None,
                 authority: None,
+                raw_path: None,
             };
             security.evaluate(&view, &policy)
         };

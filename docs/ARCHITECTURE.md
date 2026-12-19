@@ -96,7 +96,7 @@ src/
 ├── conn_limits.rs          # What every listener holds a client connection to
 ├── connect_ip.rs           # MASQUE CONNECT-IP proxying (RFC 9484)
 ├── connect_udp.rs          # MASQUE CONNECT-UDP proxying (RFC 9298)
-├── crawler_verify.rs       # Verified search-engine crawler detection
+├── crawler_verify.rs       # Crawler and AI fetcher names checked against their operators' published ranges, DNS and SAIL documents
 ├── data_file.rs            # Data files the proxy reads at run time (the GeoLite2 databases, the JA3/JA4 fingerprint …
 ├── dns_wire.rs             # The DNS message format (RFC 1035 §4), as far as the proxy reads and writes it
 ├── doh.rs                  # DNS over HTTPS (RFC 8484) for the authoritative name server on this host
@@ -156,7 +156,7 @@ src/
 ├── traffic_shape.rs        # Requests by country and declared body size, exported for baselining
 ├── waf.rs                  # Web Application Firewall (WAF) module
 ├── waf_crs.rs              # The OWASP Core Rule Set beside the native WAF rules ([waf.crs])
-├── web_bot_auth.rs         # Web Bot Auth: a signed agent's RFC 9421 signature checked against its published Ed25519 keys
+├── web_bot_auth.rs         # Web Bot Auth (RFC 9421, draft-ietf-webbotauth-httpsig-protocol-01): each signature checked against its agent's published keys
 ├── webtransport_server.rs  # WebTransport sessions on every QUIC port: their admission (Origin, per-client and per-origin caps) and serving
 ├── ws_tunnel.rs            # WebSocket tunnels to a backend, for every transport a client may use
 ├── wt_flow.rs              # A WebTransport session's flow control and its CONNECT stream's capsules (draft 17)
