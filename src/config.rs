@@ -3325,6 +3325,13 @@ pub struct SecurityConfig {
     /// verified by reverse DNS alone, which cannot verify DuckDuckBot.
     #[serde(default = "default_true")]
     pub crawler_published_ranges: bool,
+    /// Refuse a request whose AI crawler name its operator's own published
+    /// list (or DNS) refutes: it lies about who sends it. Only where the
+    /// route's WAF blocks (in detect mode it is recorded and let through),
+    /// never from a pentest source, and never for a client on the person's
+    /// own machine, whose name no list covers (crawler_verify CLIENT_TOKENS).
+    #[serde(default = "default_true")]
+    pub refuse_refuted_crawler_names: bool,
     /// Where the published crawler ranges are cached between refreshes and
     /// restarts, in a directory the proxy's account writes.
     /// scripts/detect_bots_from_logs.sh reads the default path.
@@ -3570,6 +3577,7 @@ impl Default for SecurityConfig {
             tor_exit_list_url: default_tor_exit_list_url(),
             tor_exit_refresh_secs: default_tor_exit_refresh_secs(),
             crawler_published_ranges: true,
+            refuse_refuted_crawler_names: true,
             crawler_ranges_cache: PathBuf::from(crate::crawler_verify::RANGES_CACHE),
         }
     }

@@ -634,7 +634,7 @@ impl CrawlerVerifier {
 
     /// Replace the published ranges (tests).
     #[cfg(test)]
-    fn set_ranges(&self, family: &'static str, nets: &[&str]) {
+    pub(crate) fn set_ranges(&self, family: &'static str, nets: &[&str]) {
         let mut map = (**self.ranges.load()).clone();
         map.insert(family, nets.iter().map(|n| n.parse().unwrap()).collect());
         self.ranges.store(Arc::new(map));

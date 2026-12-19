@@ -2391,7 +2391,8 @@ impl SecurityState {
     ) -> SecurityDecision {
         match self.waf().filter(|_| policy.waf_enabled != Some(false)) {
             Some(waf) => self.act_on(
-                waf.inspect(&self.waf_request(view, policy, is_pentest)),
+                self.refuted_name(&waf, view, policy, is_pentest)
+                    .unwrap_or_else(|| waf.inspect(&self.waf_request(view, policy, is_pentest))),
                 view,
                 is_pentest,
             ),
@@ -2413,6 +2414,10 @@ impl SecurityState {
             self.note_identity(view, "allowed");
             return (SecurityDecision::Allow, None);
         };
+        // A name its operator refutes needs no body to decide on
+        if let Some(verdict) = self.refuted_name(&waf, view, policy, is_pentest) {
+            return (self.act_on(verdict, view, is_pentest), None);
+        }
         let waf_req = self.waf_request(view, policy, is_pentest);
         match waf.inspect_head(&waf_req) {
             crate::waf::HeadVerdict::Decided(verdict) => {
@@ -2476,6 +2481,47 @@ impl SecurityState {
             version: view.version,
             authority: view.authority,
         }
+    }
+
+    /// The WAF's verdict on a request whose AI crawler name its operator's own
+    /// published list or DNS refutes (`ai-crawler-spoof:<family>`): the
+    /// request lies about who sends it, so it is refused under that rule as
+    /// any other WAF block is, logged, audited and counted, and answered with
+    /// a decoy where it asked for a secrets file. `None` where the name is
+    /// not refuted, where the route's WAF only detects (the name is then
+    /// recorded and the request let through), for a pentest source, or with
+    /// `refuse_refuted_crawler_names` off. A client on the person's own
+    /// machine has no refuted name: its claim is unverifiable
+    /// (crawler_verify `CLIENT_TOKENS`).
+    fn refuted_name(
+        &self,
+        waf: &WafEngine,
+        view: &SecurityRequestView<'_>,
+        policy: &RequestPolicy,
+        is_pentest: bool,
+    ) -> Option<WafVerdict> {
+        if is_pentest || !self.config.read().refuse_refuted_crawler_names {
+            return None;
+        }
+        let block_mode = policy
+            .waf_mode
+            .as_deref()
+            .map_or_else(|| waf.config().mode == "block", |m| m == "block");
+        if !block_mode {
+            return None;
+        }
+        let rule = self
+            .identity_signals(view)
+            .into_iter()
+            .find(|s| s.starts_with("ai-crawler-spoof:"))?;
+        Some(WafVerdict::Block {
+            rule,
+            severity: crate::waf::Severity::High,
+            score: waf.config().anomaly_threshold.max(1),
+            matched: 1,
+            location: "header:user-agent".to_string(),
+            audit: true,
+        })
     }
 
     /// Log, audit and count a WAF verdict, and turn it into the request's
@@ -3068,7 +3114,9 @@ impl SecurityState {
         //              (a 429 is retryable and crawlers honour it), but never
         //              auto-banned, so an unproven claim cannot cost a genuine
         //              crawler a 300s blackout on a burst it will never repeat.
-        // Rejected  -> a spoofed User-Agent. Treated as ordinary traffic.
+        // Rejected  -> a spoofed User-Agent: ordinary traffic to the limiters,
+        //              and refused where the WAF blocks
+        //              (`refuse_refuted_crawler_names`, Self::refuted_name).
         //
         // WAF, GeoIP and the blocklist all still apply: this exempts a client
         // from volumetric limits only, never from attack inspection.
@@ -6015,6 +6063,79 @@ mod tests {
         let security = SecurityState::new(&config);
         assert!(matches!(
             security.evaluate(&view("/stream/downloads/agent"), &policy),
+            SecurityDecision::Allow
+        ));
+    }
+
+    /// A crawler's name its operator's own list refutes is refused where the
+    /// WAF blocks, on a path no WAF rule refuses; the name from the
+    /// operator's own address, a client on the person's own machine, a route
+    /// in detect mode and the switch off are let through
+    #[tokio::test]
+    async fn a_refuted_crawler_name_is_refused_where_the_waf_blocks() {
+        let mut config = ProxyConfig::default();
+        config.waf.enabled = true;
+        config.rate_limiting.enabled = false;
+        config.security.auto_block_threshold = u32::MAX;
+        let with_ranges = |config: &ProxyConfig| {
+            let security = SecurityState::new(config);
+            let verifier = crate::crawler_verify::CrawlerVerifier::new_inline();
+            verifier.set_ranges("openai-user", &["23.98.142.176/28"]);
+            verifier.set_ranges("anthropic", &["216.73.216.0/22"]);
+            security.crawler_verifier.store(Arc::new(verifier));
+            security
+        };
+        let ask = |security: &SecurityState, ip: &str, ua: &str, policy: &RequestPolicy| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                hyper::header::USER_AGENT,
+                hyper::header::HeaderValue::from_str(ua).unwrap(),
+            );
+            let view = SecurityRequestView {
+                ip: ip.parse().unwrap(),
+                peer_port: None,
+                method: "GET",
+                path: "/api/v1/workflows",
+                query: "",
+                headers: &headers,
+                body: None,
+                version: None,
+                authority: None,
+                raw_path: None,
+            };
+            security.evaluate(&view, policy)
+        };
+        let chatgpt = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ChatGPT-User/1.0; +https://openai.com/bot)";
+        let claude_code = "Claude-User (claude-code/2.1.287; +https://support.anthropic.com/)";
+        let warp = "104.28.218.185";
+        let block = RequestPolicy::default();
+
+        let security = with_ranges(&config);
+        match ask(&security, warp, chatgpt, &block) {
+            SecurityDecision::WafBlock { rule } => assert_eq!(rule, "ai-crawler-spoof:openai-user"),
+            other => panic!("a refuted name is refused, got {other:?}"),
+        }
+        assert!(matches!(
+            ask(&security, "23.98.142.180", chatgpt, &block),
+            SecurityDecision::Allow
+        ));
+        assert!(matches!(
+            ask(&security, warp, claude_code, &block),
+            SecurityDecision::Allow
+        ));
+        let detect = RequestPolicy {
+            waf_mode: Some("detect".to_string()),
+            ..RequestPolicy::default()
+        };
+        assert!(matches!(
+            ask(&security, warp, chatgpt, &detect),
+            SecurityDecision::Allow
+        ));
+
+        config.security.refuse_refuted_crawler_names = false;
+        let off = with_ranges(&config);
+        assert!(matches!(
+            ask(&off, warp, chatgpt, &block),
             SecurityDecision::Allow
         ));
     }

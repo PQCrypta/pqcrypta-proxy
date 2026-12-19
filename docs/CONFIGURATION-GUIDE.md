@@ -450,6 +450,8 @@ A verified crawler's own address skips the user-agent rules too: one inside a ra
 
 A client that wears a crawler's name but runs on the person's own machine is neither verified nor taken for a spoofer: no list its operator publishes covers the machines it runs on. Claude Code fetches with `Claude-User (claude-code/<version>; ...)` from wherever it runs, so that name from an address off Anthropic's list is unverifiable, and the request records no impersonation (`CLIENT_TOKENS` in `crawler_verify.rs`). The mark lifts only the address check of that one name; every other rule applies.
 
+A crawler's name its operator refutes is a lie about who sends the request, and where the route's WAF blocks, the request is refused under the rule `ai-crawler-spoof:<family>`, logged and counted like any other WAF block (`refuse_refuted_crawler_names` in `[security]`, on by default). Refuted means the operator's own published list or DNS answers that the address is not theirs; a name that cannot be checked (a list not loaded, one that is not exhaustive, a client on the person's own machine) is never refused for it. In detect mode the name is recorded and the request let through.
+
 A route can declare the same exemption instead: `skip_bot_blocking = true` on a `[[routes]]` entry turns off the scanner/bot User-Agent check for that route only, on both the TCP and HTTP/3 paths. Prefer it over adding hardcoded prefixes.
 
 Two narrower flags admit scripts without admitting scanners. Both lift only the generic-client rules (curl, Wget, python-requests, python-urllib, Go, Java, and a missing or blank User-Agent); attack tools such as sqlmap and nikto, scrapers and headless browsers stay blocked whatever the request carries, where `skip_bot_blocking` lets them through too:
