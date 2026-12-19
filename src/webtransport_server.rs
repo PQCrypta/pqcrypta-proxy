@@ -893,6 +893,7 @@ async fn proxy_request(
                 body: Some(forward.body),
                 version: Some(http::Version::HTTP_3),
                 authority: session.host.as_deref(),
+                raw_path: None,
             };
             let mut policy = crate::security::request_policy(
                 config,

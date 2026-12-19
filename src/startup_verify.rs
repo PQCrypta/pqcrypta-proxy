@@ -1164,6 +1164,7 @@ pub fn probe_waf(
         body: None,
         version: None,
         authority: None,
+        raw_path: None,
     };
 
     // Control first, and before any attack has had the chance to get this source
@@ -1309,6 +1310,7 @@ fn probe_connection_rate(
             body: None,
             version: None,
             authority: None,
+            raw_path: None,
         };
         match engine.evaluate(&view, &policy) {
             SecurityDecision::RateLimited { limit, kind, .. } => {

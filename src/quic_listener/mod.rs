@@ -707,6 +707,7 @@ async fn connect_refusal(
             body: None,
             version: Some(http::Version::HTTP_3),
             authority: host,
+            raw_path: Some(request.uri().path()),
         };
         let decision = security.evaluate(&view, &policy);
         let rendered = {

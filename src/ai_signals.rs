@@ -68,6 +68,9 @@ const UA_TOKENS: &[(&str, &str)] = &[
         "ua-ai-crawler:anthropic-claude-searchbot",
     ),
     ("anthropic-ai", "ua-ai-crawler:anthropic-ai"),
+    // Anthropic's hosted browser, acting for a user (its addresses in
+    // Anthropic's SAIL document, crawler_verify.rs)
+    ("claude-agent", "ua-ai-crawler:anthropic-claude-agent"),
     ("perplexitybot", "ua-ai-crawler:perplexity-bot"),
     ("perplexity-user", "ua-ai-crawler:perplexity-user"),
     ("mistralai-user", "ua-ai-crawler:mistral-user"),
