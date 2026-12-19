@@ -243,6 +243,9 @@ pub struct ProxyConfig {
     /// listener and at a WebTransport path
     #[serde(default)]
     pub moq: MoqConfig,
+    /// Opt-in QUIC transport-aware origin steering (`[transport_steering]`, off by default)
+    #[serde(default)]
+    pub transport_steering: crate::transport_steering::TransportSteeringConfig,
     /// Authenticated QUIC security gossip mesh (`[security_mesh]`, off by default)
     #[serde(default)]
     pub security_mesh: crate::security_mesh::SecurityMeshConfig,
@@ -953,6 +956,7 @@ impl Default for ProxyConfig {
             doh: DohConfig::default(),
             doq: DoqConfig::default(),
             moq: MoqConfig::default(),
+            transport_steering: crate::transport_steering::TransportSteeringConfig::default(),
             security_mesh: crate::security_mesh::SecurityMeshConfig::default(),
         }
     }
@@ -5567,6 +5571,16 @@ impl ProxyConfig {
             return Err(anyhow::anyhow!(
                 "pqc.downgrade_action = \"{}\" is not one of \"allow\", \"log\", \"block\"",
                 self.pqc.downgrade_action
+            ));
+        }
+
+        if self.transport_steering.enabled
+            && self.transport_steering.rtt_threshold_ms == 0
+            && self.transport_steering.loss_threshold_bps == 0
+            && self.transport_steering.cwnd_threshold_bytes == 0
+        {
+            return Err(anyhow::anyhow!(
+                "transport_steering requires at least one non-zero threshold (rtt_threshold_ms, loss_threshold_bps, or cwnd_threshold_bytes)"
             ));
         }
 

@@ -1384,6 +1384,30 @@ impl BackendPool {
             .unwrap_or(chosen)
     }
 
+    /// Select a healthy server steered by path telemetry for constrained clients:
+    /// prefers the lowest `(avg_response_time_us, active_connections)` server
+    /// rather than round-robin/random order, acquiring a connection slot.
+    pub async fn select_steered(&self, ctx: &SelectionContext) -> Option<SelectionResult> {
+        let mut healthy = self.get_healthy_servers();
+        healthy.sort_by_key(|s| {
+            (
+                s.avg_response_time_us.load(Ordering::Relaxed),
+                s.active_connections.load(Ordering::Relaxed),
+            )
+        });
+        for server in healthy {
+            let trial = self.health_aware && server.health.read().circuit_open;
+            if let Some(slot) = server.try_acquire_slot(trial) {
+                return Some(SelectionResult {
+                    server,
+                    slot,
+                    set_canary_cookie: None,
+                });
+            }
+        }
+        self.select_queued(ctx).await
+    }
+
     /// [`Self::select`], waiting for a place when every server that could
     /// take the request is up but full: up to the queue's time, and only
     /// while fewer than its size wait. A pool with no server up does not

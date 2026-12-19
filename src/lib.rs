@@ -213,6 +213,7 @@ pub mod test_certificate;
 pub mod tls;
 pub mod tls_acceptor;
 pub mod traffic_shape;
+pub mod transport_steering;
 pub mod waf;
 pub mod waf_crs;
 pub mod web_bot_auth;

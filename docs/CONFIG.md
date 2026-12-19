@@ -1309,7 +1309,27 @@ one (`[logging] level` and `format`), which wins over the built-in default.
 
 ---
 
-## See Also
+## Transport Steering
+
+```toml
+[transport_steering]
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | bool | `false` | Master opt-in switch for QUIC transport-aware steering |
+| `pacing_enabled` | bool | `false` | Enable transport-aware pacing hints for constrained links |
+| `coalescing_enabled` | bool | `false` | Enable safe-GET/HEAD request coalescing on constrained links |
+| `stale_fallback_enabled` | bool | `false` | Serve stale responses strictly within origin RFC 5861 `stale-while-revalidate` / `stale-if-error` grants |
+| `rtt_threshold_ms` | u64 | `150` | Smoothed RTT threshold (ms) at or above which a path is classified as constrained |
+| `loss_threshold_bps` | u32 | `200` | Packet loss threshold in basis points (`200` = 2.00%) for constrained classification |
+| `cwnd_threshold_bytes` | u64 | `16384` | Congestion window threshold (bytes) at or below which a path is constrained |
+| `coalesce_window_ms` | u64 | `15` | Coalescing join window (ms) for identical safe requests |
+| `max_pacing_bps` | u64 | `0` | Optional bytes/sec pacing ceiling for constrained links (`0` = unlimited) |
+
+---
+
+## Security Mesh
 
 ```toml
 [security_mesh]
@@ -1331,6 +1351,10 @@ one (`[logging] level` and `format`), which wins over the built-in default.
 | `max_remote_ttl_secs` | u64 | `300` | Maximum lifetime in seconds for any remote IP block |
 | `max_updates_per_peer_per_sec` | u32 | `100` | Per-peer envelope rate budget per 1-second window |
 | `sync_interval_ms` | u64 | `250` | Batch flush interval in milliseconds |
+
+---
+
+## See Also
 
 ---
 

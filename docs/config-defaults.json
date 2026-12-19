@@ -598,6 +598,17 @@
       "HEAD"
     ]
   },
+  "transport_steering": {
+    "coalesce_window_ms": 15,
+    "coalescing_enabled": false,
+    "cwnd_threshold_bytes": 16384,
+    "enabled": false,
+    "loss_threshold_bps": 200,
+    "max_pacing_bps": 0,
+    "pacing_enabled": false,
+    "rtt_threshold_ms": 150,
+    "stale_fallback_enabled": false
+  },
   "version": 1,
   "waf": {
     "anomaly_threshold": 5,

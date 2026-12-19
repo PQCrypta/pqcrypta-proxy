@@ -154,6 +154,7 @@ src/
 ├── tls.rs                  # TLS configuration with Post-Quantum Cryptography (PQC) support
 ├── tls_acceptor.rs         # Custom TLS Acceptor with ClientHello Capture
 ├── traffic_shape.rs        # Requests by country and declared body size, exported for baselining
+├── transport_steering.rs   # Opt-in QUIC transport-aware origin steering with weighted/canary guardrails ([transport_steering])
 ├── waf.rs                  # Web Application Firewall (WAF) module
 ├── waf_crs.rs              # The OWASP Core Rule Set beside the native WAF rules ([waf.crs])
 ├── web_bot_auth.rs         # Web Bot Auth (RFC 9421, draft-ietf-webbotauth-httpsig-protocol-01): each signature checked against its agent's published keys

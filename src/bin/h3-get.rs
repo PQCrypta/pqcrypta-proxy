@@ -42,16 +42,30 @@ async fn main() -> std::process::ExitCode {
     //
     quinn::udp::set_gro(false);
 
-    let mut args = std::env::args().skip(1);
-    let Some(url) = args.next() else {
-        eprintln!("usage: h3-get <url> [timeout-seconds]");
+    let mut ttfb = false;
+    let mut url: Option<String> = None;
+    let mut secs: u64 = 15;
+    for arg in std::env::args().skip(1) {
+        if arg == "--ttfb" {
+            ttfb = true;
+        } else if url.is_none() {
+            url = Some(arg);
+        } else if let Ok(parsed) = arg.parse::<u64>() {
+            secs = parsed;
+        }
+    }
+    let Some(url) = url else {
+        eprintln!("usage: h3-get [--ttfb] <url> [timeout-seconds]");
         return std::process::ExitCode::from(2);
     };
-    let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(15);
 
     match tokio::time::timeout(Duration::from_secs(secs), get(&url)).await {
-        Ok(Ok(status)) => {
-            println!("{status}");
+        Ok(Ok((status, ttfb_dur))) => {
+            if ttfb {
+                println!("{status} ttfb_ms={:.3}", ttfb_dur.as_secs_f64() * 1000.0);
+            } else {
+                println!("{status}");
+            }
             std::process::ExitCode::SUCCESS
         }
         Ok(Err(e)) => {
@@ -65,37 +79,7 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-async fn get(url: &str) -> anyhow::Result<u16> {
-    let uri: http::Uri = url.parse().context("parsing the url")?;
-    let host = uri.host().ok_or_else(|| anyhow!("url has no host"))?;
-    let port = uri.port_u16().unwrap_or(443);
-
-    // Resolve here rather than letting the endpoint do it, so a DNS failure is
-    // reported as a DNS failure instead of a connection one.
-    //
-    // Every address, not just the first: a UDP socket is bound to one family, and
-    // quinn rejects a remote from the other one outright ("invalid remote
-    // address"). Taking `next()` alone meant any dual-stack host whose AAAA came
-    // back first (haproxy.com does) failed before a packet was ever sent, which
-    // reads as a broken origin rather than a client that never tried.
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("resolving {host}:{port}"))?
-        .collect();
-    let addr = *addrs
-        .iter()
-        .find(|a| a.is_ipv4())
-        .or_else(|| addrs.first())
-        .ok_or_else(|| anyhow!("{host}:{port} resolved to nothing"))?;
-    // Bind the family the chosen address actually needs.
-    let bind: std::net::SocketAddr = if addr.is_ipv4() {
-        "0.0.0.0:0"
-            .parse()
-            .expect("INADDR_ANY:0 is a valid address")
-    } else {
-        "[::]:0".parse().expect("in6addr_any:0 is a valid address")
-    };
-
+fn load_root_certs() -> anyhow::Result<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
@@ -127,6 +111,52 @@ async fn get(url: &str) -> anyhow::Result<u16> {
             Err(e) => eprintln!("h3-get: {pq_root} not readable ({e}); skipping"),
         }
     }
+
+    if let Ok(extra_ca) = std::env::var("H3_GET_CA_CERT") {
+        let pem = std::fs::read(&extra_ca)
+            .with_context(|| format!("reading H3_GET_CA_CERT={extra_ca}"))?;
+        for cert in CertificateDer::pem_slice_iter(&pem).flatten() {
+            roots
+                .add(cert)
+                .with_context(|| format!("adding CA cert from {extra_ca}"))?;
+        }
+    }
+
+    Ok(roots)
+}
+
+async fn get(url: &str) -> anyhow::Result<(u16, Duration)> {
+    let uri: http::Uri = url.parse().context("parsing the url")?;
+    let host = uri.host().ok_or_else(|| anyhow!("url has no host"))?;
+    let port = uri.port_u16().unwrap_or(443);
+
+    // Resolve here rather than letting the endpoint do it, so a DNS failure is
+    // reported as a DNS failure instead of a connection one.
+    //
+    // Every address, not just the first: a UDP socket is bound to one family, and
+    // quinn rejects a remote from the other one outright ("invalid remote
+    // address"). Taking `next()` alone meant any dual-stack host whose AAAA came
+    // back first (haproxy.com does) failed before a packet was ever sent, which
+    // reads as a broken origin rather than a client that never tried.
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("resolving {host}:{port}"))?
+        .collect();
+    let addr = *addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .ok_or_else(|| anyhow!("{host}:{port} resolved to nothing"))?;
+    // Bind the family the chosen address actually needs.
+    let bind: std::net::SocketAddr = if addr.is_ipv4() {
+        "0.0.0.0:0"
+            .parse()
+            .expect("INADDR_ANY:0 is a valid address")
+    } else {
+        "[::]:0".parse().expect("in6addr_any:0 is a valid address")
+    };
+
+    let roots = load_root_certs()?;
 
     let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
         pqcrypta_proxy::tls::build_pqc_provider(),
@@ -374,7 +404,7 @@ async fn plain_exchange(
     addr: std::net::SocketAddr,
     host: &str,
     uri: &http::Uri,
-) -> anyhow::Result<u16> {
+) -> anyhow::Result<(u16, Duration)> {
     let connection = endpoint
         .connect(addr, host)
         .context("starting the retry connection")?
@@ -400,7 +430,7 @@ async fn plain_exchange(
 async fn exchange(
     send_request: &mut h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     uri: &http::Uri,
-) -> anyhow::Result<u16> {
+) -> anyhow::Result<(u16, Duration)> {
     let request = http::Request::builder()
         .method(http::Method::GET)
         .uri(uri.clone())
@@ -408,6 +438,7 @@ async fn exchange(
         .body(())
         .context("building the request")?;
 
+    let started = tokio::time::Instant::now();
     let mut stream = send_request
         .send_request(request)
         .await
@@ -421,6 +452,7 @@ async fn exchange(
         .recv_response()
         .await
         .map_err(|e| anyhow!("reading the response head: {e}"))?;
+    let ttfb = started.elapsed();
 
     // Drain the body. Several tests put their anomaly *after* the headers — a
     // trailing field section, a reserved frame between DATA frames — so a client
@@ -435,5 +467,5 @@ async fn exchange(
     // Trailers too, for the same reason.
     let _ = stream.recv_trailers().await;
 
-    Ok(response.status().as_u16())
+    Ok((response.status().as_u16(), ttfb))
 }
