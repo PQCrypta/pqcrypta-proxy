@@ -13,6 +13,7 @@ on:
       - 'Cargo.lock'
       - '.clusterfuzzlite/**'
       - '.github/workflows/cflite-pr.yml'
+      - '.github/actions/clusterfuzzlite/**'
 
 # Read only unless a job asks for more
 permissions:
@@ -36,15 +37,19 @@ jobs:
       matrix:
         sanitizer: [address]
     steps:
+      # ClusterFuzzLite as .github/actions/clusterfuzzlite runs it: its
+      # artifact lookup ends at the last page (github_api.py there)
       - name: Build fuzzers
-        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        uses: $/.github/actions/clusterfuzzlite
         with:
+          step: build
           language: rust
           github-token: ${{ secrets.GITHUB_TOKEN }}
           sanitizer: ${{ matrix.sanitizer }}
       - name: Run fuzzers
-        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        uses: $/.github/actions/clusterfuzzlite
         with:
+          step: run
           github-token: ${{ secrets.GITHUB_TOKEN }}
           fuzz-seconds: 600
           mode: code-change

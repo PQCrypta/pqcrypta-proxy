@@ -70,3 +70,11 @@ path = "CODE_OF_CONDUCT.md"
 precedence = "override"
 SPDX-FileCopyrightText = "Organization for Ethical Source"
 SPDX-License-Identifier = "CC-BY-SA-4.0"
+
+# ClusterFuzzLite's GitHub API module (google/oss-fuzz), with our changes,
+# copied over the upstream one in the ClusterFuzzLite images
+[[annotations]]
+path = ".github/actions/clusterfuzzlite/github_api.py"
+precedence = "override"
+SPDX-FileCopyrightText = ["2021 Google LLC", "2026 PQCrypta <contact@pqcrypta.com>"]
+SPDX-License-Identifier = "Apache-2.0"
