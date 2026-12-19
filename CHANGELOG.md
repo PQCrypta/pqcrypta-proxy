@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.37.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.6...v0.37.0) (2026-12-19)
+
+
+### Features
+
+* **pqc:** end-to-end HNDL exposure telemetry and shadow PQC enforcement simulator ([#426](https://github.com/PQCrypta/pqcrypta-proxy/issues/426)) ([0486ec7](https://github.com/PQCrypta/pqcrypta-proxy/commit/0486ec740851678c723fc94bcebeeaca7f518580))
+* **quic:** opt-in transport-aware origin steering with guardrails ([#428](https://github.com/PQCrypta/pqcrypta-proxy/issues/428)) ([1abde0b](https://github.com/PQCrypta/pqcrypta-proxy/commit/1abde0b6eaeb64caa04658877b666124712fe336))
+* **security:** AI signals, canary decoys and Web Bot Auth at the edge ([#433](https://github.com/PQCrypta/pqcrypta-proxy/issues/433)) ([684561b](https://github.com/PQCrypta/pqcrypta-proxy/commit/684561bf95593e25030e7189baa6ad6b32e10417))
+* **security:** authenticated QUIC security gossip mesh ([#427](https://github.com/PQCrypta/pqcrypta-proxy/issues/427)) ([d61fba2](https://github.com/PQCrypta/pqcrypta-proxy/commit/d61fba2320eaa61167b87c13b7ff26bf51e35611))
+* **security:** Web Bot Auth verified as the draft profiles it; SAIL and published crawler lists ([#434](https://github.com/PQCrypta/pqcrypta-proxy/issues/434)) ([3b12b9e](https://github.com/PQCrypta/pqcrypta-proxy/commit/3b12b9e2684603f9e6fde39f89d368e5965aea10))
+
 ## [0.36.6](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.5...v0.36.6) (2026-12-16)
 
 
