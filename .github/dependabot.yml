@@ -57,8 +57,11 @@ updates:
       - dependency-name: "windows-sys"
         versions: [">= 0.62.0"]
 
+  # The fuzz build's base and ClusterFuzzLite's own images, all by digest
   - package-ecosystem: "docker"
-    directory: "/.clusterfuzzlite"
+    directories:
+      - "/.clusterfuzzlite"
+      - "/.github/actions/clusterfuzzlite"
     schedule:
       interval: "weekly"
     cooldown:

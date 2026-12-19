@@ -1,0 +1,115 @@
+# SPDX-FileCopyrightText: 2026 PQCrypta <contact@pqcrypta.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# google/clusterfuzzlite's actions/build_fuzzers and actions/run_fuzzers
+# (884713a6, v1) as one action: their inputs and environment, in their image
+# with the GitHub API module of github_api.py (Dockerfile), the step's
+# entrypoint named by `step`. A variable one step sets is one the other's
+# configuration never reads (infra/cifuzz/config_utils.py). Back to the
+# upstream actions once ClusterFuzzLite's artifact listing ends at the last
+# page.
+name: ClusterFuzzLite
+description: >-
+  Builds or runs the project's fuzzers: ClusterFuzzLite with an artifact
+  lookup that asks the API for one name and ends at the last page.
+inputs:
+  step:
+    description: 'build (build_fuzzers) or run (run_fuzzers).'
+    required: true
+  language:
+    description: 'Programming language project is written in.'
+    required: false
+    default: 'c++'
+  dry-run:
+    description: 'If set, run the action without actually reporting a failure.'
+    default: false
+  sanitizer:
+    description: 'The sanitizer to build or run the fuzzers with.'
+    default: 'address'
+  github-token:
+    description: "Token for the GitHub API: the workflow's GITHUB_TOKEN."
+    required: false
+  storage-repo:
+    description: 'The git repo to use for storing certain artifacts from fuzzing.'
+    required: false
+  storage-repo-branch:
+    description: 'The branch of the storage repo for those artifacts.'
+    default: main
+    required: false
+  storage-repo-branch-coverage:
+    description: 'The branch of the storage repo for coverage reports.'
+    default: gh-pages
+    required: false
+  output-sarif:
+    description: "Whether to output fuzzing results to SARIF."
+    required: false
+    default: false
+  parallel-fuzzing:
+    description: "Whether to use all available cores for fuzzing."
+    required: false
+    default: false
+  # build
+  allowed-broken-targets-percentage:
+    description: 'The percentage of broken targets allowed in bad_build_check.'
+    required: false
+  project-src-path:
+    description: "The path to the project's source code checkout."
+    required: false
+  bad-build-check:
+    description: "Whether or not OSS-Fuzz's check for bad builds should be done."
+    required: false
+    default: true
+  keep-unaffected-fuzz-targets:
+    description: "Whether to keep unaffected fuzzers or delete them."
+    required: false
+    default: false
+  upload-build:
+    description: 'If set, will upload the build.'
+    default: false
+  # run
+  fuzz-seconds:
+    description: 'The total time allotted for fuzzing in seconds.'
+    required: false
+    default: 600
+  mode:
+    description: >-
+      The mode to run the fuzzers with: code-change (a pull request or
+      commit), batch, coverage or prune.
+    required: false
+    default: 'code-change'
+  report-unreproducible-crashes:
+    description: 'If True, then unreproducible crashes will be reported.'
+    required: false
+    default: False
+  minimize-crashes:
+    description: 'If True, reportable crashes will be minimized.'
+    required: false
+    default: False
+runs:
+  using: 'docker'
+  image: 'Dockerfile'
+  entrypoint: 'python3'
+  args:
+    - /opt/oss-fuzz/infra/cifuzz/${{ inputs.step }}_fuzzers_entrypoint.py
+  env:
+    LANGUAGE: ${{ inputs.language }}
+    DRY_RUN: ${{ inputs.dry-run }}
+    SANITIZER: ${{ inputs.sanitizer }}
+    GITHUB_TOKEN: ${{ inputs.github-token }}
+    GIT_STORE_REPO: ${{ inputs.storage-repo }}
+    GIT_STORE_BRANCH: ${{ inputs.storage-repo-branch }}
+    GIT_STORE_BRANCH_COVERAGE: ${{ inputs.storage-repo-branch-coverage }}
+    OUTPUT_SARIF: ${{ inputs.output-sarif }}
+    PARALLEL_FUZZING: ${{ inputs.parallel-fuzzing }}
+    CFL_PLATFORM: 'github'
+    LOW_DISK_SPACE: 'True'
+    ALLOWED_BROKEN_TARGETS_PERCENTAGE: ${{ inputs.allowed-broken-targets-percentage }}
+    PROJECT_SRC_PATH: ${{ inputs.project-src-path }}
+    BAD_BUILD_CHECK: ${{ inputs.bad-build-check }}
+    KEEP_UNAFFECTED_FUZZ_TARGETS: ${{ inputs.keep-unaffected-fuzz-targets }}
+    UPLOAD_BUILD: ${{ inputs.upload-build }}
+    FUZZ_SECONDS: ${{ inputs.fuzz-seconds }}
+    MODE: ${{ inputs.mode }}
+    REPORT_UNREPRODUCIBLE_CRASHES: ${{ inputs.report-unreproducible-crashes }}
+    MINIMIZE_CRASHES: ${{ inputs.minimize-crashes }}
