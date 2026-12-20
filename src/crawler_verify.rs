@@ -863,10 +863,26 @@ fn write_ranges_cache(
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // Written whole and renamed, so a reader never sees half a file.
+    // Written whole and renamed, so a reader never sees half a file, and
+    // readable by all whatever the umask: a fleet's classifier reads it
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec(&doc)?)?;
+    readable_by_all(&tmp)?;
     std::fs::rename(&tmp, path)
+}
+
+/// Give `path` mode 0644 (where modes are Unix's): a state file another
+/// account reads, published data and nothing secret, whose mode must not
+/// be the writing process's umask.
+pub(crate) fn readable_by_all(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// When the range refresh runs, and which families each pass fetches: every
@@ -1839,6 +1855,21 @@ prefix_sets = ["agentic-browser-use"]
         let refused: IpAddr = "198.51.100.5".parse().unwrap();
         verifier.remember(refused, CrawlerVerdict::Rejected);
         assert!(!verifier.verified_address(refused));
+    }
+
+    /// A state file another account reads is made readable by all,
+    /// whatever mode the writing process's umask gave it.
+    #[cfg(unix)]
+    #[test]
+    fn a_state_file_others_read_is_readable_by_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crawler-ranges.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        readable_by_all(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
     }
 
     #[test]

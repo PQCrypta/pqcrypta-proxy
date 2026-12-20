@@ -1190,7 +1190,9 @@ impl SecurityState {
         // interval from the live config each round, so a reload can switch it
         // on, off or elsewhere. It was spawned only when enabled at startup,
         // with the URL and interval it started with.
-        spawn_tor_exit_refresh(tor_exits.clone(), security_config.clone());
+        if !crate::config::validating() {
+            spawn_tor_exit_refresh(tor_exits.clone(), security_config.clone());
+        }
 
         let max_fingerprints = if config.security.max_tracked_fingerprints == 0 {
             FALLBACK_MAX_JA3_FINGERPRINTS
@@ -1268,8 +1270,11 @@ impl SecurityState {
         state.apply_configured_blocks(&config.security.blocked_ips);
 
         // Spawn background cleanup task
-        state.spawn_cleanup_task();
-        state.spawn_host_names_task();
+        // A validation run starts none: they reload lists and write state
+        if !crate::config::validating() {
+            state.spawn_cleanup_task();
+            state.spawn_host_names_task();
+        }
 
         state
     }
@@ -2408,7 +2413,11 @@ impl SecurityState {
             return;
         }
         let tmp = path.with_extension("json.tmp");
-        match std::fs::write(&tmp, format!("{status}\n")).and_then(|()| std::fs::rename(&tmp, path))
+        // Read by others (a fleet's endpoint): its mode is said, not the
+        // umask's
+        match std::fs::write(&tmp, format!("{status}\n"))
+            .and_then(|()| crate::crawler_verify::readable_by_all(&tmp))
+            .and_then(|()| std::fs::rename(&tmp, path))
         {
             Ok(()) => *written = Some(status),
             Err(e) => warn!("Shared egress status {} not written: {}", path.display(), e),
@@ -5415,7 +5424,7 @@ fn compile_path_set(key: &str, paths: &[String]) -> regex::RegexSet {
 /// The crawler verifier: published ranges, cached at `cache`, when switched
 /// on. Unit tests never fetch the feeds nor read the live cache.
 fn build_crawler_verifier(published_ranges: bool, cache: &std::path::Path) -> CrawlerVerifier {
-    if published_ranges && !cfg!(test) {
+    if published_ranges && !cfg!(test) && !crate::config::validating() {
         CrawlerVerifier::with_published_ranges(cache)
     } else {
         CrawlerVerifier::new()

@@ -1834,6 +1834,25 @@ impl Default for ServerConfig {
     }
 }
 
+/// Whether this process only validates its configuration (`--validate`):
+/// then what it builds starts no background task and writes no state (the
+/// crawler ranges cache, the shared egress status, the fingerprint corpus),
+/// all of which belong to the proxy that runs. A validation run as another
+/// user, or with another umask, rewrote the live crawler ranges cache with a
+/// mode its other readers could not read.
+static VALIDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Mark this process as one that only validates its configuration.
+pub fn set_validating() {
+    VALIDATING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process only validates its configuration.
+#[must_use]
+pub fn validating() -> bool {
+    VALIDATING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Parse a configuration, returning it with every key serde discarded.
 ///
 /// `ProxyConfig` does not deny unknown fields — a node may carry a key a newer
