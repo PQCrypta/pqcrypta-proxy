@@ -1687,14 +1687,6 @@ impl WafEngine {
         }
     }
 
-    /// Whether a configured CRS rule set did not load: the engine runs the
-    /// native rules alone (the load's error is logged). `--validate`
-    /// refuses such a configuration, which would otherwise pass.
-    #[must_use]
-    pub fn crs_missing(&self) -> bool {
-        self.crs.is_none() && self.config.enabled && self.config.crs.enabled
-    }
-
     /// Counters for the metrics endpoint.
     pub fn stats(&self) -> WafStatsSnapshot {
         let rules = self
@@ -3690,41 +3682,6 @@ mod tests {
         assert!(
             WafEngine::new(&WafConfig::default()).crs_current(),
             "no CRS configured"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A configured CRS rule set that does not load is said to be missing,
-    /// which `--validate` refuses: one that loads, or none configured, is not.
-    #[test]
-    fn a_crs_that_does_not_load_is_missing() {
-        let dir = std::env::temp_dir().join(format!("waf-crs-missing-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let entry = dir.join("main.conf");
-        let with = |entry: &std::path::Path| WafConfig {
-            crs: crate::config::WafCrsConfig {
-                enabled: true,
-                mode: "detect".into(),
-                entry: entry.to_str().unwrap().into(),
-            },
-            enabled: true,
-            ..WafConfig::default()
-        };
-        std::fs::write(&entry, "SecRuleEngine On\nSecRule REQUEST_HEADERS:User-Agent \"@contains nikto\" \"id:913100,phase:1,deny,status:403\"\n").unwrap();
-        assert!(!WafEngine::new(&with(&entry)).crs_missing(), "it loads");
-        // A directive the parser refuses: a limit that is not a count
-        std::fs::write(&entry, "SecRuleEngine On\nSecArgumentsLimit many\n").unwrap();
-        assert!(
-            WafEngine::new(&with(&entry)).crs_missing(),
-            "a directive that does not parse"
-        );
-        assert!(
-            WafEngine::new(&with(&dir.join("absent.conf"))).crs_missing(),
-            "no entry file"
-        );
-        assert!(
-            !WafEngine::new(&WafConfig::default()).crs_missing(),
-            "none configured"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

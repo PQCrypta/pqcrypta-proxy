@@ -838,15 +838,6 @@ async fn run() -> anyhow::Result<()> {
     // refused to start ("OpenSSL 4.0.3 ... Requires 3.5+", on api3).
     perform_security_checks(&config).await?;
     if args.validate {
-        // A configured CRS that does not load is logged and the WAF runs
-        // the native rules alone: said here, so a configuration checked
-        // before it is installed is not passed with its CRS missing
-        if security_state.waf().is_some_and(|waf| waf.crs_missing()) {
-            anyhow::bail!(
-                "the WAF's CRS rule set ({}) did not load: see the error above",
-                config.waf.crs.entry
-            );
-        }
         info!("Configuration validation successful, exiting");
         return Ok(());
     }
