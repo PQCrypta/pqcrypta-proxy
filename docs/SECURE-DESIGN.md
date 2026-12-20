@@ -35,8 +35,11 @@ repository's [SECURITY.md](../SECURITY.md).
 - **Open design.** The design and the code are public; what protects a
   deployment is its keys.
 - **Validation that matches the start.** `--validate` runs the checks a start
-  runs (key permissions, the PQC provider, the configuration), so a
-  configuration that passes is one that starts.
+  runs (key permissions, the PQC provider, the configuration, a CRS rule set
+  that must load), so a configuration that passes is one that starts. It
+  starts no background task and writes no state: the caches and status files
+  belong to the proxy that runs, and a validation run as another account or
+  with another umask must not rewrite them.
 
 ## Common errors and their countermeasures
 

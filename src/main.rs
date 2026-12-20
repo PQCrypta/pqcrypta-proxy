@@ -383,6 +383,10 @@ async fn run() -> anyhow::Result<()> {
         .expect("Failed to install rustls crypto provider");
 
     let args = Args::parse();
+    if args.validate {
+        // Nothing built from here on starts a task or writes state
+        pqcrypta_proxy::config::set_validating();
+    }
 
     // A tool, not the proxy: merge the corpora and exit before anything
     // binds, loads a config or writes the live corpus
@@ -701,8 +705,9 @@ async fn run() -> anyhow::Result<()> {
     // instance that loaded and flushed the corpus anyway (a benchmark or test
     // proxy on the same box) would read production's file and, after five
     // minutes, write its own copy back over it.
-    if let (true, Some(observed_path)) = (
+    if let (true, false, Some(observed_path)) = (
         config.fingerprint.enabled,
+        args.validate,
         config.fingerprint.observed_path.clone(),
     ) {
         let loaded = security_state.load_observed_fingerprints(&observed_path);
