@@ -768,8 +768,11 @@ pub(crate) fn parse_feed(body: &[u8]) -> Option<Vec<IpNet>> {
 
 /// The cache file: `{"generated_at": ..., "families": {"google": ["a/n", ...]},
 /// "sail": {"anthropic-claude-agent": {"prefixes": [...], "exhaustive": true,
-/// "valid_until": "..."}}}`. Families this build does not know are ignored,
-/// and a SAIL service past its validity is dropped.
+/// "valid_until": "..."}}, "fetched": {"google": "<when its list was last
+/// fetched whole>", ...}}`. Families this build does not know are ignored,
+/// and a SAIL service past its validity is dropped. `fetched` says how
+/// current each list a name is checked against is: a finding that rests on
+/// one says so (the fleet's classifier reads this file).
 fn read_ranges_cache(path: &Path) -> Option<(PublishedRanges, SailServices)> {
     let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     let mut sail = SailServices::new();
@@ -822,10 +825,27 @@ fn read_ranges_cache(path: &Path) -> Option<(PublishedRanges, SailServices)> {
     (!map.is_empty() || !sail.is_empty()).then_some((map, sail))
 }
 
+/// When each family's list was last fetched whole, as the cache file has it.
+fn read_fetched(path: &Path) -> std::collections::BTreeMap<String, String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|doc| doc.get("fetched").cloned())
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+fn now_utc() -> String {
+    jiff::Timestamp::now()
+        .display_with_offset(jiff::tz::Offset::UTC)
+        .to_string()
+}
+
 fn write_ranges_cache(
     path: &Path,
     ranges: &PublishedRanges,
     sail: &SailServices,
+    fetched: &std::collections::BTreeMap<String, String>,
 ) -> std::io::Result<()> {
     let families: serde_json::Map<String, serde_json::Value> = ranges
         .iter()
@@ -855,10 +875,18 @@ fn write_ranges_cache(
             )
         })
         .collect();
+    // Only the lists held: a family dropped is not said to be current
+    let fetched: std::collections::BTreeMap<&String, &String> = fetched
+        .iter()
+        .filter(|(family, _)| {
+            ranges.contains_key(family.as_str()) || sail.contains_key(family.as_str())
+        })
+        .collect();
     let doc = serde_json::json!({
-        "generated_at": jiff::Timestamp::now().display_with_offset(jiff::tz::Offset::UTC).to_string(),
+        "generated_at": now_utc(),
         "families": families,
         "sail": services,
+        "fetched": fetched,
     });
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -953,6 +981,8 @@ fn spawn_range_refresh(
             .build()
             .unwrap_or_default();
         let mut schedule = RefreshSchedule::new(Instant::now());
+        // When each list was last fetched whole, across restarts
+        let mut fetched = read_fetched(&cache);
         loop {
             let full = schedule.begin(Instant::now());
             let mut next = (**ranges.load()).clone();
@@ -982,6 +1012,7 @@ fn spawn_range_refresh(
                     Ok(svc) => {
                         refreshed.push(format!("{} {} (SAIL)", spec.family, svc.nets.len()));
                         next_sail.insert(spec.family, svc);
+                        fetched.insert(spec.family.to_string(), now_utc());
                     }
                     Err(e) => {
                         warn!("Crawler ranges: {} failed: {}", source.url, e);
@@ -1020,13 +1051,14 @@ fn spawn_range_refresh(
                     nets.dedup();
                     refreshed.push(format!("{} {}", spec.family, nets.len()));
                     next.insert(spec.family, nets.into());
+                    fetched.insert(spec.family.to_string(), now_utc());
                 } else {
                     failed.push(spec.family);
                 }
             }
             if !refreshed.is_empty() {
                 info!("Crawler ranges refreshed: {}", refreshed.join(", "));
-                if let Err(e) = write_ranges_cache(&cache, &next, &next_sail) {
+                if let Err(e) = write_ranges_cache(&cache, &next, &next_sail, &fetched) {
                     warn!("Crawler ranges: could not write {}: {}", cache.display(), e);
                 }
                 ranges.store(Arc::new(next));
@@ -1820,7 +1852,23 @@ prefix_sets = ["agentic-browser-use"]
             valid_until: std::time::SystemTime::now() + valid_for,
         };
         sail.insert("anthropic-claude-agent", svc(Duration::from_secs(3600)));
-        write_ranges_cache(&path, &map, &sail).unwrap();
+        let fetched: std::collections::BTreeMap<String, String> = [
+            ("bing", "2026-12-20T06:37:00Z"),
+            ("anthropic-claude-agent", "2026-12-20T06:30:00Z"),
+            ("openai-user", "2026-12-19T00:00:00Z"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        write_ranges_cache(&path, &map, &sail, &fetched).unwrap();
+        // When each list held was fetched; not one this file does not hold
+        let back_fetched = read_fetched(&path);
+        assert_eq!(
+            back_fetched.get("bing").map(String::as_str),
+            Some("2026-12-20T06:37:00Z")
+        );
+        assert!(back_fetched.contains_key("anthropic-claude-agent"));
+        assert!(!back_fetched.contains_key("openai-user"));
         let (back, back_sail) = read_ranges_cache(&path).unwrap();
         assert_eq!(back.len(), 1, "unknown families are dropped");
         assert!(back["bing"][0].contains(&"157.55.39.59".parse::<IpAddr>().unwrap()));
@@ -1828,7 +1876,7 @@ prefix_sets = ["agentic-browser-use"]
         assert!(claude.exhaustive && claude.nets.len() == 1);
         // A lapsed document is not read back
         sail.insert("anthropic-claude-agent", svc(Duration::ZERO));
-        write_ranges_cache(&path, &map, &sail).unwrap();
+        write_ranges_cache(&path, &map, &sail, &fetched).unwrap();
         assert!(read_ranges_cache(&path).unwrap().1.is_empty());
     }
 

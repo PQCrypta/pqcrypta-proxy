@@ -647,6 +647,13 @@ impl Parse {
     pub(crate) fn transfer_encoding_unexpected() -> Self {
         Parse::Header(Header::TransferEncodingUnexpected)
     }
+
+    /// A request's head with a line ended by a bare LF (pqcrypta-proxy: RFC
+    /// 9112 section 2.2 lets a recipient take it for CRLF, or not)
+    #[cfg(feature = "server")]
+    pub(crate) fn bare_line_feed() -> Self {
+        Parse::Header(Header::Token)
+    }
 }
 
 #[cfg(feature = "http1")]

@@ -400,7 +400,12 @@ deserialization signatures.
 conflicting `Content-Length` headers and `Content-Length` beside
 `Transfer-Encoding` (request smuggling), transfer codings other than `chunked`,
 control characters in header values, `TRACE`/`TRACK`/`DEBUG`, excessive header
-counts, and a `Host` containing a path, space or userinfo marker.
+counts, and a `Host` containing a path, space or userinfo marker. On HTTP/1.1
+the first three never reach the WAF: the parser (the vendored hyper) answers
+400 to a request with two different lengths, a coding other than `chunked`,
+or both `Content-Length` and `Transfer-Encoding` (RFC 9112 section 6.1 lets a
+server refuse it, and no conforming client sends both); the rules hold them
+wherever headers reach the WAF otherwise.
 
 **Per-path exclusions.** Tune a false positive without switching a category off
 site-wide, on one site of the many a node may serve:
