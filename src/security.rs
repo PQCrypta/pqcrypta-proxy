@@ -365,6 +365,9 @@ pub struct SecurityState {
     /// Current Tor exit addresses (`security.block_tor_exit_nodes`), swapped
     /// whole on each refresh.
     pub tor_exits: Arc<arc_swap::ArcSwap<std::collections::HashSet<IpAddr>>>,
+    /// Networks many people share at once (`security.shared_egress_file`)
+    /// and what each is, swapped whole on each blocklist reload.
+    pub shared_egress: Arc<arc_swap::ArcSwap<Vec<(IpNet, Arc<str>)>>>,
     /// JA3/JA4 fingerprint database (advisory-only, never blocks); reloaded
     /// when a reload changes its path or finds the file changed.
     pub ja3_db: Arc<arc_swap::ArcSwap<Ja3Database>>,
@@ -496,6 +499,23 @@ pub enum BlockReason {
     DatabaseSync,
 }
 
+impl BlockReason {
+    /// A block the proxy decides on its own (a limit, its WAF, a
+    /// fingerprint), not an operator's, the configuration's, a geo rule's or
+    /// a synced list's: one a shared egress address is spared
+    /// (`security.shared_egress_file`).
+    #[must_use]
+    pub const fn is_automatic(&self) -> bool {
+        matches!(
+            self,
+            Self::RateLimitExceeded
+                | Self::ConnectionLimitExceeded
+                | Self::SuspiciousFingerprint
+                | Self::TooManyErrors
+        )
+    }
+}
+
 /// Entry from the database-synced blocklist JSON file
 #[derive(serde::Deserialize)]
 struct BlocklistEntry {
@@ -539,6 +559,32 @@ fn later(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 
 /// The entries of one synced blocklist file, or `None` when it cannot be
 /// trusted this round: unreadable, over the size cap, or not a list.
+/// A shared egress list, `[{"net": "<CIDR>", "what": "<name>"}]`: None where
+/// the file cannot be read or is not such a list. An entry whose network does
+/// not parse is skipped; a name is kept to 200 printable characters.
+fn read_shared_egress_file(path: &std::path::Path) -> Option<Vec<(IpNet, Arc<str>)>> {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        net: String,
+        what: String,
+    }
+    let list: Vec<Entry> = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    Some(
+        list.into_iter()
+            .filter_map(|e| {
+                let net = e.net.trim().parse::<IpNet>().ok()?.trunc();
+                let what: String = e
+                    .what
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(200)
+                    .collect();
+                Some((net, Arc::from(what)))
+            })
+            .collect(),
+    )
+}
+
 fn read_blocklist_file(path: &std::path::Path) -> Option<Vec<BlocklistEntry>> {
     // SR-07: a world- or group-writable list lets another local user add
     // blocks (a denial of service) or clear them (a bypass): said loudly, as
@@ -1129,6 +1175,7 @@ impl SecurityState {
             #[cfg(feature = "geoip")]
             geoip_db: Arc::new(arc_swap::ArcSwapOption::new(load_geoip(&config.security))),
             tor_exits,
+            shared_egress: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
             ja3_db: Arc::new(arc_swap::ArcSwap::from_pointee(load_ja3_db(
                 config.fingerprint.fingerprint_db_path.as_deref(),
             ))),
@@ -1816,6 +1863,17 @@ impl SecurityState {
             );
             return;
         }
+        // A shared egress address is many people's at once: the proxy's own
+        // decision would refuse everyone behind it
+        if reason.is_automatic() {
+            if let Some(what) = self.shared_egress_of(ip) {
+                debug!(
+                    "Not blocking {} ({:?}): a shared egress, {}",
+                    ip, reason, what
+                );
+                return;
+            }
+        }
 
         // One instant for the block's start and its end: taken twice, the
         // end came from the earlier reading, so a stored block spanned a few
@@ -1982,6 +2040,11 @@ impl SecurityState {
         duration: Duration,
     ) -> bool {
         if self.is_limit_exempt(&ip) {
+            return false;
+        }
+        // A peer's automatic block of a shared egress address is not held
+        // here either (a peer that knows the networks does not send one)
+        if reason.is_automatic() && self.shared_egress_of(ip).is_some() {
             return false;
         }
         let now = Instant::now();
@@ -2178,6 +2241,7 @@ impl SecurityState {
     /// block as it is this round, so a torn or unreadable file never releases a
     /// ban; a list that does not exist names nothing.
     pub fn reload_blocklist_from_files(&self) {
+        self.reload_shared_egress();
         let (main, extra) = {
             let c = self.config.read();
             (
@@ -2204,6 +2268,35 @@ impl SecurityState {
         if any {
             self.apply_blocklist(entries, true);
         }
+    }
+
+    /// Read `security.shared_egress_file` into the shared egress networks: a
+    /// file that cannot be read or parsed keeps those last read, and none
+    /// configured or none on disk holds none.
+    fn reload_shared_egress(&self) {
+        let path = self.config.read().shared_egress_file.clone();
+        let Some(path) = path.filter(|p| p.exists()) else {
+            if !self.shared_egress.load().is_empty() {
+                self.shared_egress.store(Arc::new(Vec::new()));
+            }
+            return;
+        };
+        match read_shared_egress_file(&path) {
+            Some(nets) => self.shared_egress.store(Arc::new(nets)),
+            None => warn!(
+                "Shared egress networks {} unreadable: those last read are kept",
+                path.display()
+            ),
+        }
+    }
+
+    /// The shared egress `ip` is in (`security.shared_egress_file`), if any.
+    pub fn shared_egress_of(&self, ip: IpAddr) -> Option<Arc<str>> {
+        self.shared_egress
+            .load()
+            .iter()
+            .find(|(net, _)| net.contains(&ip))
+            .map(|(_, what)| Arc::clone(what))
     }
 
     /// Hold `entries` as `DatabaseSync` blocks; with `reconcile`, release the
@@ -6240,6 +6333,72 @@ mod tests {
             "a block the proxy raised itself is not managed by the sync file \
              and must survive the reconcile"
         );
+    }
+
+    /// An address of a shared egress network is spared the proxy's own
+    /// automatic blocks, a peer's for one included, and only those: an
+    /// operator's stands, and an address outside the networks is blocked.
+    #[tokio::test]
+    async fn a_shared_egress_address_is_spared_automatic_blocks_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared_egress.json");
+        let config = ProxyConfig::default();
+        let security = SecurityState::new(&config);
+        {
+            let mut c = security.config.write();
+            c.blocklist_dir = dir.path().to_path_buf();
+            c.shared_egress_file = Some(shared.clone());
+        }
+        std::fs::write(
+            &shared,
+            r#"[{"net":"198.51.100.0/24","what":"A relay's egress"},{"net":"not a network","what":"x"},{"net":"2001:db8:5::/48","what":"A VPN's egress"}]"#,
+        )
+        .unwrap();
+        security.reload_blocklist_from_files();
+        let relay: IpAddr = "198.51.100.7".parse().unwrap();
+        let vpn: IpAddr = "2001:db8:5::9".parse().unwrap();
+        let own: IpAddr = "203.0.113.40".parse().unwrap();
+        assert_eq!(
+            security.shared_egress_of(relay).as_deref(),
+            Some("A relay's egress")
+        );
+        let minute = Some(Duration::from_secs(60));
+        for reason in [
+            BlockReason::RateLimitExceeded,
+            BlockReason::ConnectionLimitExceeded,
+            BlockReason::SuspiciousFingerprint,
+            BlockReason::TooManyErrors,
+        ] {
+            security.block_ip(relay, reason.clone(), minute);
+            security.block_ip(vpn, reason.clone(), minute);
+            assert!(security.is_blocked(&relay).is_none(), "{reason:?}");
+            assert!(security.is_blocked(&vpn).is_none(), "{reason:?}");
+        }
+        assert!(!security.block_ip_from_mesh(
+            relay,
+            "peer",
+            BlockReason::TooManyErrors,
+            Duration::from_secs(60)
+        ));
+        assert!(security.is_blocked(&relay).is_none());
+        security.block_ip(own, BlockReason::TooManyErrors, minute);
+        assert!(
+            security.is_blocked(&own).is_some(),
+            "an address outside them is blocked"
+        );
+        security.block_ip(relay, BlockReason::Manual, minute);
+        assert!(
+            security.is_blocked(&relay).is_some(),
+            "an operator's block stands"
+        );
+
+        // A torn file keeps the networks last read; a removed one names none
+        std::fs::write(&shared, "[{\"net\":").unwrap();
+        security.reload_blocklist_from_files();
+        assert!(security.shared_egress_of(vpn).is_some());
+        std::fs::remove_file(&shared).unwrap();
+        security.reload_blocklist_from_files();
+        assert!(security.shared_egress_of(vpn).is_none());
     }
 
     /// The lists in `blocklist_files` are held with `blocked_ips.json`: their

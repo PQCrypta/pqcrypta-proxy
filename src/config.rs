@@ -3230,6 +3230,19 @@ pub struct SecurityConfig {
     /// nothing. Default: none.
     #[serde(default)]
     pub blocklist_files: Vec<PathBuf>,
+    /// Networks many people share at once (privacy relays' and VPNs'
+    /// egress): a JSON array of `{"net": "<CIDR>", "what": "<name>"}`, such
+    /// as a fleet keeps beside its bans, read with the synced blocklists. An
+    /// address inside one is many people's, so the proxy's own automatic
+    /// blocks (its rate and connection limits, its WAF, a suspicious
+    /// fingerprint, and a peer's mesh block for one of those) are not made
+    /// against it: its requests are still refused one by one and limited,
+    /// and a synced fingerprint ban still refuses a tool from it. An
+    /// operator's block, a configured one, a geo block and a synced list's
+    /// stand. A file that cannot be read keeps the networks last read; one
+    /// that does not exist names none. Default: none.
+    #[serde(default)]
+    pub shared_egress_file: Option<PathBuf>,
     /// F-01: Allow backends that resolve to RFC1918 private addresses.
     ///
     /// By default PQCrypta Proxy warns when a backend address falls in an RFC1918
@@ -3565,6 +3578,7 @@ impl Default for SecurityConfig {
             trusted_internal_cidrs: Vec::new(),
             blocklist_dir: PathBuf::from("/var/lib/pqcrypta-proxy/blocklists"),
             blocklist_files: Vec::new(),
+            shared_egress_file: None,
             allow_internal_backends: false,
             geoip_block_duration_secs: default_geoip_block_duration_secs(),
             zero_trust_mode: false,
