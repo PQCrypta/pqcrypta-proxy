@@ -3243,6 +3243,14 @@ pub struct SecurityConfig {
     /// that does not exist names none. Default: none.
     #[serde(default)]
     pub shared_egress_file: Option<PathBuf>,
+    /// Where the proxy writes what it holds of `shared_egress_file`, as JSON,
+    /// each time that changes: the networks it parsed, the entries it
+    /// skipped, the SHA-256 of the bytes it read, the file's modification
+    /// time, when it read it, and the last read that failed since. A fleet
+    /// compares it with the list it put, so a node holding an older list is
+    /// seen. `GET /security/status` says the same. Default: none.
+    #[serde(default)]
+    pub shared_egress_status_file: Option<PathBuf>,
     /// F-01: Allow backends that resolve to RFC1918 private addresses.
     ///
     /// By default PQCrypta Proxy warns when a backend address falls in an RFC1918
@@ -3579,6 +3587,7 @@ impl Default for SecurityConfig {
             blocklist_dir: PathBuf::from("/var/lib/pqcrypta-proxy/blocklists"),
             blocklist_files: Vec::new(),
             shared_egress_file: None,
+            shared_egress_status_file: None,
             allow_internal_backends: false,
             geoip_block_duration_secs: default_geoip_block_duration_secs(),
             zero_trust_mode: false,

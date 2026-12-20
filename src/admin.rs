@@ -2420,6 +2420,9 @@ async fn security_status_handler(State(state): State<Arc<AdminState>>) -> AdminJ
             "exit_addresses_loaded": tor_exits,
         },
         "blocklist": { "ips": ips.len(), "cidrs": cidrs.len() },
+        // What is held of `security.shared_egress_file`, for a fleet to
+        // compare with the list it put
+        "shared_egress": sec.shared_egress.load().status(),
     })))
 }
 

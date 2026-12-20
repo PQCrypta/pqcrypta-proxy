@@ -366,8 +366,10 @@ pub struct SecurityState {
     /// whole on each refresh.
     pub tor_exits: Arc<arc_swap::ArcSwap<std::collections::HashSet<IpAddr>>>,
     /// Networks many people share at once (`security.shared_egress_file`)
-    /// and what each is, swapped whole on each blocklist reload.
-    pub shared_egress: Arc<arc_swap::ArcSwap<Vec<(IpNet, Arc<str>)>>>,
+    /// and where they came from, swapped whole when the file is read again.
+    pub shared_egress: Arc<arc_swap::ArcSwap<SharedEgress>>,
+    /// The status last written to `security.shared_egress_status_file`.
+    shared_egress_written: Arc<parking_lot::Mutex<Option<String>>>,
     /// JA3/JA4 fingerprint database (advisory-only, never blocks); reloaded
     /// when a reload changes its path or finds the file changed.
     pub ja3_db: Arc<arc_swap::ArcSwap<Ja3Database>>,
@@ -499,6 +501,50 @@ pub enum BlockReason {
     DatabaseSync,
 }
 
+/// The shared egress networks held (`security.shared_egress_file`), and
+/// where they came from: what a fleet compares with the list it put.
+#[derive(Clone, Debug, Default)]
+pub struct SharedEgress {
+    /// Each network and what it is
+    pub nets: Vec<(IpNet, Arc<str>)>,
+    /// The file the networks were read from
+    pub file: Option<std::path::PathBuf>,
+    /// Entries of that file that did not parse
+    pub skipped: usize,
+    /// SHA-256 of the bytes read, in hex
+    pub sha256: Option<String>,
+    /// The file's modification time when it was read
+    pub file_modified: Option<std::time::SystemTime>,
+    /// Its length then: with the time, what says it has not changed
+    file_len: u64,
+    /// When it was read
+    pub loaded_at: Option<std::time::SystemTime>,
+    /// The last read that failed since (the networks held are the earlier
+    /// read's), and why
+    pub failed: Option<(std::time::SystemTime, String)>,
+}
+
+impl SharedEgress {
+    /// What is held, as `GET /security/status` and the status file say it.
+    #[must_use]
+    pub fn status(&self) -> serde_json::Value {
+        let at = |t: Option<std::time::SystemTime>| {
+            t.and_then(|t| jiff::Timestamp::try_from(t).ok())
+                .map(|t| t.to_string())
+        };
+        serde_json::json!({
+            "file": self.file.as_ref().map(|p| p.display().to_string()),
+            "networks": self.nets.len(),
+            "skipped": self.skipped,
+            "sha256": self.sha256,
+            "file_modified": at(self.file_modified),
+            "loaded_at": at(self.loaded_at),
+            "failed_at": at(self.failed.as_ref().map(|(t, _)| *t)),
+            "failure": self.failed.as_ref().map(|(_, why)| why),
+        })
+    }
+}
+
 impl BlockReason {
     /// A block the proxy decides on its own (a limit, its WAF, a
     /// fingerprint), not an operator's, the configuration's, a geo rule's or
@@ -559,30 +605,38 @@ fn later(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 
 /// The entries of one synced blocklist file, or `None` when it cannot be
 /// trusted this round: unreadable, over the size cap, or not a list.
-/// A shared egress list, `[{"net": "<CIDR>", "what": "<name>"}]`: None where
-/// the file cannot be read or is not such a list. An entry whose network does
-/// not parse is skipped; a name is kept to 200 printable characters.
-fn read_shared_egress_file(path: &std::path::Path) -> Option<Vec<(IpNet, Arc<str>)>> {
+/// A shared egress list read: its networks, the entries skipped (a network
+/// that does not parse) and the SHA-256 of its bytes, in hex.
+type SharedEgressRead = (Vec<(IpNet, Arc<str>)>, usize, String);
+
+/// A shared egress list, `[{"net": "<CIDR>", "what": "<name>"}]`, or why
+/// not, where the file cannot be read or is not such a list. A name is kept
+/// to 200 printable characters.
+fn read_shared_egress_file(path: &std::path::Path) -> Result<SharedEgressRead, String> {
+    use sha2::{Digest, Sha256};
     #[derive(serde::Deserialize)]
     struct Entry {
         net: String,
         what: String,
     }
-    let list: Vec<Entry> = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    Some(
-        list.into_iter()
-            .filter_map(|e| {
-                let net = e.net.trim().parse::<IpNet>().ok()?.trunc();
-                let what: String = e
-                    .what
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(200)
-                    .collect();
-                Some((net, Arc::from(what)))
-            })
-            .collect(),
-    )
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let list: Vec<Entry> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let total = list.len();
+    let nets: Vec<(IpNet, Arc<str>)> = list
+        .into_iter()
+        .filter_map(|e| {
+            let net = e.net.trim().parse::<IpNet>().ok()?.trunc();
+            let what: String = e
+                .what
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect();
+            Some((net, Arc::from(what)))
+        })
+        .collect();
+    let skipped = total - nets.len();
+    Ok((nets, skipped, hex::encode(Sha256::digest(&bytes))))
 }
 
 fn read_blocklist_file(path: &std::path::Path) -> Option<Vec<BlocklistEntry>> {
@@ -1175,7 +1229,8 @@ impl SecurityState {
             #[cfg(feature = "geoip")]
             geoip_db: Arc::new(arc_swap::ArcSwapOption::new(load_geoip(&config.security))),
             tor_exits,
-            shared_egress: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+            shared_egress: Arc::new(arc_swap::ArcSwap::from_pointee(SharedEgress::default())),
+            shared_egress_written: Arc::new(parking_lot::Mutex::new(None)),
             ja3_db: Arc::new(arc_swap::ArcSwap::from_pointee(load_ja3_db(
                 config.fingerprint.fingerprint_db_path.as_deref(),
             ))),
@@ -2274,19 +2329,89 @@ impl SecurityState {
     /// file that cannot be read or parsed keeps those last read, and none
     /// configured or none on disk holds none.
     fn reload_shared_egress(&self) {
-        let path = self.config.read().shared_egress_file.clone();
-        let Some(path) = path.filter(|p| p.exists()) else {
-            if !self.shared_egress.load().is_empty() {
-                self.shared_egress.store(Arc::new(Vec::new()));
+        let (path, status_file) = {
+            let c = self.config.read();
+            (
+                c.shared_egress_file.clone(),
+                c.shared_egress_status_file.clone(),
+            )
+        };
+        let held = self.shared_egress.load_full();
+        let meta = path.as_ref().and_then(|p| std::fs::metadata(p).ok());
+        match (path, meta) {
+            (Some(path), Some(meta)) => {
+                let modified = meta.modified().ok();
+                // The file as it was read last: nothing to read again
+                let unchanged = held.file.as_ref() == Some(&path)
+                    && held.file_modified == modified
+                    && held.file_len == meta.len()
+                    && held.failed.is_none()
+                    && held.loaded_at.is_some();
+                if !unchanged {
+                    let now = std::time::SystemTime::now();
+                    match read_shared_egress_file(&path) {
+                        Ok((nets, skipped, sha256)) => {
+                            info!(
+                                "Shared egress networks: {} from {} ({} skipped, sha256 {})",
+                                nets.len(),
+                                path.display(),
+                                skipped,
+                                sha256.get(..16).unwrap_or(&sha256)
+                            );
+                            self.shared_egress.store(Arc::new(SharedEgress {
+                                nets,
+                                file: Some(path),
+                                skipped,
+                                sha256: Some(sha256),
+                                file_modified: modified,
+                                file_len: meta.len(),
+                                loaded_at: Some(now),
+                                failed: None,
+                            }));
+                        }
+                        Err(why) => {
+                            warn!(
+                                "Shared egress networks {} unreadable ({}): those last read are kept",
+                                path.display(),
+                                why
+                            );
+                            let mut kept = (*held).clone();
+                            kept.failed = Some((now, why));
+                            self.shared_egress.store(Arc::new(kept));
+                        }
+                    }
+                }
             }
+            // None configured, or none on disk: none held
+            (path, _) => {
+                if held.file != path || !held.nets.is_empty() || held.loaded_at.is_some() {
+                    self.shared_egress.store(Arc::new(SharedEgress {
+                        file: path,
+                        ..SharedEgress::default()
+                    }));
+                }
+            }
+        }
+        self.write_shared_egress_status(status_file.as_deref());
+    }
+
+    /// Write what is held of the shared egress networks to `path` where it
+    /// has changed since last written, or the file is gone (atomically: a
+    /// reader never sees half of it).
+    fn write_shared_egress_status(&self, path: Option<&std::path::Path>) {
+        let Some(path) = path else {
             return;
         };
-        match read_shared_egress_file(&path) {
-            Some(nets) => self.shared_egress.store(Arc::new(nets)),
-            None => warn!(
-                "Shared egress networks {} unreadable: those last read are kept",
-                path.display()
-            ),
+        let status = self.shared_egress.load().status().to_string();
+        let mut written = self.shared_egress_written.lock();
+        if written.as_deref() == Some(status.as_str()) && path.exists() {
+            return;
+        }
+        let tmp = path.with_extension("json.tmp");
+        match std::fs::write(&tmp, format!("{status}\n")).and_then(|()| std::fs::rename(&tmp, path))
+        {
+            Ok(()) => *written = Some(status),
+            Err(e) => warn!("Shared egress status {} not written: {}", path.display(), e),
         }
     }
 
@@ -2294,6 +2419,7 @@ impl SecurityState {
     pub fn shared_egress_of(&self, ip: IpAddr) -> Option<Arc<str>> {
         self.shared_egress
             .load()
+            .nets
             .iter()
             .find(|(net, _)| net.contains(&ip))
             .map(|(_, what)| Arc::clone(what))
@@ -6399,6 +6525,52 @@ mod tests {
         std::fs::remove_file(&shared).unwrap();
         security.reload_blocklist_from_files();
         assert!(security.shared_egress_of(vpn).is_none());
+    }
+
+    /// What is held of the shared egress file is said, and written where a
+    /// fleet reads it: the networks, the entries skipped, the bytes' SHA-256,
+    /// when the file changed and was read, and a failed read since.
+    #[tokio::test]
+    async fn what_is_held_of_the_shared_egress_file_is_said() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared_egress.json");
+        let status = dir.path().join("shared-egress-status.json");
+        let config = ProxyConfig::default();
+        let security = SecurityState::new(&config);
+        {
+            let mut c = security.config.write();
+            c.blocklist_dir = dir.path().to_path_buf();
+            c.shared_egress_file = Some(shared.clone());
+            c.shared_egress_status_file = Some(status.clone());
+        }
+        let read = |p: &std::path::Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+        };
+        // None on disk: said so
+        security.reload_blocklist_from_files();
+        assert_eq!(read(&status)["networks"], 0);
+        assert!(read(&status)["sha256"].is_null());
+
+        let body =
+            r#"[{"net":"198.51.100.0/24","what":"A relay's egress"},{"net":"bad","what":"x"}]"#;
+        std::fs::write(&shared, body).unwrap();
+        security.reload_blocklist_from_files();
+        let said = read(&status);
+        assert_eq!(said["networks"], 1);
+        assert_eq!(said["skipped"], 1);
+        assert_eq!(said["sha256"], hex::encode(Sha256::digest(body.as_bytes())));
+        assert!(said["file_modified"].is_string() && said["loaded_at"].is_string());
+        assert!(said["failed_at"].is_null());
+        assert_eq!(security.shared_egress.load().status(), said);
+
+        // A torn file: the networks held stay, the failure is said
+        std::fs::write(&shared, "[{").unwrap();
+        security.reload_blocklist_from_files();
+        let said = read(&status);
+        assert_eq!(said["networks"], 1);
+        assert_eq!(said["sha256"], hex::encode(Sha256::digest(body.as_bytes())));
+        assert!(said["failed_at"].is_string() && said["failure"].is_string());
     }
 
     /// The lists in `blocklist_files` are held with `blocked_ips.json`: their
