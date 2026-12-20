@@ -3712,10 +3712,11 @@ mod tests {
         };
         std::fs::write(&entry, "SecRuleEngine On\nSecRule REQUEST_HEADERS:User-Agent \"@contains nikto\" \"id:913100,phase:1,deny,status:403\"\n").unwrap();
         assert!(!WafEngine::new(&with(&entry)).crs_missing(), "it loads");
-        std::fs::write(&entry, "SecRule REQUEST_HEADERS:User-Agent \"@contains\n").unwrap();
+        // A directive the parser refuses: a limit that is not a count
+        std::fs::write(&entry, "SecRuleEngine On\nSecArgumentsLimit many\n").unwrap();
         assert!(
             WafEngine::new(&with(&entry)).crs_missing(),
-            "a rule that does not parse"
+            "a directive that does not parse"
         );
         assert!(
             WafEngine::new(&with(&dir.join("absent.conf"))).crs_missing(),
