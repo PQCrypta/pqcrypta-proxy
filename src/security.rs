@@ -365,6 +365,11 @@ pub struct SecurityState {
     /// Current Tor exit addresses (`security.block_tor_exit_nodes`), swapped
     /// whole on each refresh.
     pub tor_exits: Arc<arc_swap::ArcSwap<std::collections::HashSet<IpAddr>>>,
+    /// Networks many people share at once (`security.shared_egress_file`)
+    /// and where they came from, swapped whole when the file is read again.
+    pub shared_egress: Arc<arc_swap::ArcSwap<SharedEgress>>,
+    /// The status last written to `security.shared_egress_status_file`.
+    shared_egress_written: Arc<parking_lot::Mutex<Option<String>>>,
     /// JA3/JA4 fingerprint database (advisory-only, never blocks); reloaded
     /// when a reload changes its path or finds the file changed.
     pub ja3_db: Arc<arc_swap::ArcSwap<Ja3Database>>,
@@ -496,6 +501,67 @@ pub enum BlockReason {
     DatabaseSync,
 }
 
+/// The shared egress networks held (`security.shared_egress_file`), and
+/// where they came from: what a fleet compares with the list it put.
+#[derive(Clone, Debug, Default)]
+pub struct SharedEgress {
+    /// Each network and what it is
+    pub nets: Vec<(IpNet, Arc<str>)>,
+    /// The file the networks were read from
+    pub file: Option<std::path::PathBuf>,
+    /// Entries of that file that did not parse
+    pub skipped: usize,
+    /// SHA-256 of the bytes read, in hex
+    pub sha256: Option<String>,
+    /// The file's modification time when it was read
+    pub file_modified: Option<std::time::SystemTime>,
+    /// Its length then: with the time, what says it has not changed
+    file_len: u64,
+    /// When it was read
+    pub loaded_at: Option<std::time::SystemTime>,
+    /// The last read that failed since (the networks held are the earlier
+    /// read's), and why
+    pub failed: Option<(std::time::SystemTime, String)>,
+}
+
+impl SharedEgress {
+    /// What is held, as `GET /security/status` and the status file say it.
+    #[must_use]
+    pub fn status(&self) -> serde_json::Value {
+        let at = |t: Option<std::time::SystemTime>| {
+            t.and_then(|t| jiff::Timestamp::try_from(t).ok())
+                .map(|t| t.to_string())
+        };
+        serde_json::json!({
+            "file": self.file.as_ref().map(|p| p.display().to_string()),
+            "networks": self.nets.len(),
+            "skipped": self.skipped,
+            "sha256": self.sha256,
+            "file_modified": at(self.file_modified),
+            "loaded_at": at(self.loaded_at),
+            "failed_at": at(self.failed.as_ref().map(|(t, _)| *t)),
+            "failure": self.failed.as_ref().map(|(_, why)| why),
+        })
+    }
+}
+
+impl BlockReason {
+    /// A block the proxy decides on its own (a limit, its WAF, a
+    /// fingerprint), not an operator's, the configuration's, a geo rule's or
+    /// a synced list's: one a shared egress address is spared
+    /// (`security.shared_egress_file`).
+    #[must_use]
+    pub const fn is_automatic(&self) -> bool {
+        matches!(
+            self,
+            Self::RateLimitExceeded
+                | Self::ConnectionLimitExceeded
+                | Self::SuspiciousFingerprint
+                | Self::TooManyErrors
+        )
+    }
+}
+
 /// Entry from the database-synced blocklist JSON file
 #[derive(serde::Deserialize)]
 struct BlocklistEntry {
@@ -539,6 +605,40 @@ fn later(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 
 /// The entries of one synced blocklist file, or `None` when it cannot be
 /// trusted this round: unreadable, over the size cap, or not a list.
+/// A shared egress list read: its networks, the entries skipped (a network
+/// that does not parse) and the SHA-256 of its bytes, in hex.
+type SharedEgressRead = (Vec<(IpNet, Arc<str>)>, usize, String);
+
+/// A shared egress list, `[{"net": "<CIDR>", "what": "<name>"}]`, or why
+/// not, where the file cannot be read or is not such a list. A name is kept
+/// to 200 printable characters.
+fn read_shared_egress_file(path: &std::path::Path) -> Result<SharedEgressRead, String> {
+    use sha2::{Digest, Sha256};
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        net: String,
+        what: String,
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let list: Vec<Entry> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let total = list.len();
+    let nets: Vec<(IpNet, Arc<str>)> = list
+        .into_iter()
+        .filter_map(|e| {
+            let net = e.net.trim().parse::<IpNet>().ok()?.trunc();
+            let what: String = e
+                .what
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect();
+            Some((net, Arc::from(what)))
+        })
+        .collect();
+    let skipped = total - nets.len();
+    Ok((nets, skipped, hex::encode(Sha256::digest(&bytes))))
+}
+
 fn read_blocklist_file(path: &std::path::Path) -> Option<Vec<BlocklistEntry>> {
     // SR-07: a world- or group-writable list lets another local user add
     // blocks (a denial of service) or clear them (a bypass): said loudly, as
@@ -1129,6 +1229,8 @@ impl SecurityState {
             #[cfg(feature = "geoip")]
             geoip_db: Arc::new(arc_swap::ArcSwapOption::new(load_geoip(&config.security))),
             tor_exits,
+            shared_egress: Arc::new(arc_swap::ArcSwap::from_pointee(SharedEgress::default())),
+            shared_egress_written: Arc::new(parking_lot::Mutex::new(None)),
             ja3_db: Arc::new(arc_swap::ArcSwap::from_pointee(load_ja3_db(
                 config.fingerprint.fingerprint_db_path.as_deref(),
             ))),
@@ -1816,6 +1918,17 @@ impl SecurityState {
             );
             return;
         }
+        // A shared egress address is many people's at once: the proxy's own
+        // decision would refuse everyone behind it
+        if reason.is_automatic() {
+            if let Some(what) = self.shared_egress_of(ip) {
+                debug!(
+                    "Not blocking {} ({:?}): a shared egress, {}",
+                    ip, reason, what
+                );
+                return;
+            }
+        }
 
         // One instant for the block's start and its end: taken twice, the
         // end came from the earlier reading, so a stored block spanned a few
@@ -1982,6 +2095,11 @@ impl SecurityState {
         duration: Duration,
     ) -> bool {
         if self.is_limit_exempt(&ip) {
+            return false;
+        }
+        // A peer's automatic block of a shared egress address is not held
+        // here either (a peer that knows the networks does not send one)
+        if reason.is_automatic() && self.shared_egress_of(ip).is_some() {
             return false;
         }
         let now = Instant::now();
@@ -2178,6 +2296,7 @@ impl SecurityState {
     /// block as it is this round, so a torn or unreadable file never releases a
     /// ban; a list that does not exist names nothing.
     pub fn reload_blocklist_from_files(&self) {
+        self.reload_shared_egress();
         let (main, extra) = {
             let c = self.config.read();
             (
@@ -2204,6 +2323,106 @@ impl SecurityState {
         if any {
             self.apply_blocklist(entries, true);
         }
+    }
+
+    /// Read `security.shared_egress_file` into the shared egress networks: a
+    /// file that cannot be read or parsed keeps those last read, and none
+    /// configured or none on disk holds none.
+    fn reload_shared_egress(&self) {
+        let (path, status_file) = {
+            let c = self.config.read();
+            (
+                c.shared_egress_file.clone(),
+                c.shared_egress_status_file.clone(),
+            )
+        };
+        let held = self.shared_egress.load_full();
+        let meta = path.as_ref().and_then(|p| std::fs::metadata(p).ok());
+        match (path, meta) {
+            (Some(path), Some(meta)) => {
+                let modified = meta.modified().ok();
+                // The file as it was read last: nothing to read again
+                let unchanged = held.file.as_ref() == Some(&path)
+                    && held.file_modified == modified
+                    && held.file_len == meta.len()
+                    && held.failed.is_none()
+                    && held.loaded_at.is_some();
+                if !unchanged {
+                    let now = std::time::SystemTime::now();
+                    match read_shared_egress_file(&path) {
+                        Ok((nets, skipped, sha256)) => {
+                            info!(
+                                "Shared egress networks: {} from {} ({} skipped, sha256 {})",
+                                nets.len(),
+                                path.display(),
+                                skipped,
+                                sha256.get(..16).unwrap_or(&sha256)
+                            );
+                            self.shared_egress.store(Arc::new(SharedEgress {
+                                nets,
+                                file: Some(path),
+                                skipped,
+                                sha256: Some(sha256),
+                                file_modified: modified,
+                                file_len: meta.len(),
+                                loaded_at: Some(now),
+                                failed: None,
+                            }));
+                        }
+                        Err(why) => {
+                            warn!(
+                                "Shared egress networks {} unreadable ({}): those last read are kept",
+                                path.display(),
+                                why
+                            );
+                            let mut kept = (*held).clone();
+                            kept.failed = Some((now, why));
+                            self.shared_egress.store(Arc::new(kept));
+                        }
+                    }
+                }
+            }
+            // None configured, or none on disk: none held
+            (path, _) => {
+                if held.file != path || !held.nets.is_empty() || held.loaded_at.is_some() {
+                    self.shared_egress.store(Arc::new(SharedEgress {
+                        file: path,
+                        ..SharedEgress::default()
+                    }));
+                }
+            }
+        }
+        self.write_shared_egress_status(status_file.as_deref());
+    }
+
+    /// Write what is held of the shared egress networks to `path` where it
+    /// has changed since last written, or the file is gone (atomically: a
+    /// reader never sees half of it).
+    fn write_shared_egress_status(&self, path: Option<&std::path::Path>) {
+        let Some(path) = path else {
+            return;
+        };
+        let status = self.shared_egress.load().status().to_string();
+        let mut written = self.shared_egress_written.lock();
+        if written.as_deref() == Some(status.as_str()) && path.exists() {
+            return;
+        }
+        let tmp = path.with_extension("json.tmp");
+        match std::fs::write(&tmp, format!("{status}\n")).and_then(|()| std::fs::rename(&tmp, path))
+        {
+            Ok(()) => *written = Some(status),
+            Err(e) => warn!("Shared egress status {} not written: {}", path.display(), e),
+        }
+    }
+
+    /// The shared egress `ip` is in (`security.shared_egress_file`), if any.
+    pub fn shared_egress_of(&self, ip: IpAddr) -> Option<Arc<str>> {
+        self.shared_egress
+            .load()
+            .nets
+            .iter()
+            .find(|(net, _)| net.contains(&ip))
+            .map(|(_, what)| Arc::clone(what))
     }
 
     /// Hold `entries` as `DatabaseSync` blocks; with `reconcile`, release the
@@ -2391,7 +2610,8 @@ impl SecurityState {
     ) -> SecurityDecision {
         match self.waf().filter(|_| policy.waf_enabled != Some(false)) {
             Some(waf) => self.act_on(
-                waf.inspect(&self.waf_request(view, policy, is_pentest)),
+                self.refuted_name(&waf, view, policy, is_pentest)
+                    .unwrap_or_else(|| waf.inspect(&self.waf_request(view, policy, is_pentest))),
                 view,
                 is_pentest,
             ),
@@ -2413,6 +2633,10 @@ impl SecurityState {
             self.note_identity(view, "allowed");
             return (SecurityDecision::Allow, None);
         };
+        // A name its operator refutes needs no body to decide on
+        if let Some(verdict) = self.refuted_name(&waf, view, policy, is_pentest) {
+            return (self.act_on(verdict, view, is_pentest), None);
+        }
         let waf_req = self.waf_request(view, policy, is_pentest);
         match waf.inspect_head(&waf_req) {
             crate::waf::HeadVerdict::Decided(verdict) => {
@@ -2476,6 +2700,47 @@ impl SecurityState {
             version: view.version,
             authority: view.authority,
         }
+    }
+
+    /// The WAF's verdict on a request whose AI crawler name its operator's own
+    /// published list or DNS refutes (`ai-crawler-spoof:<family>`): the
+    /// request lies about who sends it, so it is refused under that rule as
+    /// any other WAF block is, logged, audited and counted, and answered with
+    /// a decoy where it asked for a secrets file. `None` where the name is
+    /// not refuted, where the route's WAF only detects (the name is then
+    /// recorded and the request let through), for a pentest source, or with
+    /// `refuse_refuted_crawler_names` off. A client on the person's own
+    /// machine has no refuted name: its claim is unverifiable
+    /// (crawler_verify `CLIENT_TOKENS`).
+    fn refuted_name(
+        &self,
+        waf: &WafEngine,
+        view: &SecurityRequestView<'_>,
+        policy: &RequestPolicy,
+        is_pentest: bool,
+    ) -> Option<WafVerdict> {
+        if is_pentest || !self.config.read().refuse_refuted_crawler_names {
+            return None;
+        }
+        let block_mode = policy
+            .waf_mode
+            .as_deref()
+            .map_or_else(|| waf.config().mode == "block", |m| m == "block");
+        if !block_mode {
+            return None;
+        }
+        let rule = self
+            .identity_signals(view)
+            .into_iter()
+            .find(|s| s.starts_with("ai-crawler-spoof:"))?;
+        Some(WafVerdict::Block {
+            rule,
+            severity: crate::waf::Severity::High,
+            score: waf.config().anomaly_threshold.max(1),
+            matched: 1,
+            location: "header:user-agent".to_string(),
+            audit: true,
+        })
     }
 
     /// Log, audit and count a WAF verdict, and turn it into the request's
@@ -2563,6 +2828,9 @@ impl SecurityState {
                         token,
                         ja4: ja4.map(str::to_string),
                         facts,
+                        detail: Some(
+                            serde_json::json!({ "link": crate::ai_signals::LINK_COMPOSED }),
+                        ),
                     });
                 }
                 SecurityDecision::Decoy { content_type, body }
@@ -3068,7 +3336,9 @@ impl SecurityState {
         //              (a 429 is retryable and crawlers honour it), but never
         //              auto-banned, so an unproven claim cannot cost a genuine
         //              crawler a 300s blackout on a burst it will never repeat.
-        // Rejected  -> a spoofed User-Agent. Treated as ordinary traffic.
+        // Rejected  -> a spoofed User-Agent: ordinary traffic to the limiters,
+        //              and refused where the WAF blocks
+        //              (`refuse_refuted_crawler_names`, Self::refuted_name).
         //
         // WAF, GeoIP and the blocklist all still apply: this exempts a client
         // from volumetric limits only, never from attack inspection.
@@ -6019,6 +6289,79 @@ mod tests {
         ));
     }
 
+    /// A crawler's name its operator's own list refutes is refused where the
+    /// WAF blocks, on a path no WAF rule refuses; the name from the
+    /// operator's own address, a client on the person's own machine, a route
+    /// in detect mode and the switch off are let through
+    #[tokio::test]
+    async fn a_refuted_crawler_name_is_refused_where_the_waf_blocks() {
+        let mut config = ProxyConfig::default();
+        config.waf.enabled = true;
+        config.rate_limiting.enabled = false;
+        config.security.auto_block_threshold = u32::MAX;
+        let with_ranges = |config: &ProxyConfig| {
+            let security = SecurityState::new(config);
+            let verifier = crate::crawler_verify::CrawlerVerifier::new_inline();
+            verifier.set_ranges("openai-user", &["23.98.142.176/28"]);
+            verifier.set_ranges("anthropic", &["216.73.216.0/22"]);
+            security.crawler_verifier.store(Arc::new(verifier));
+            security
+        };
+        let ask = |security: &SecurityState, ip: &str, ua: &str, policy: &RequestPolicy| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                hyper::header::USER_AGENT,
+                hyper::header::HeaderValue::from_str(ua).unwrap(),
+            );
+            let view = SecurityRequestView {
+                ip: ip.parse().unwrap(),
+                peer_port: None,
+                method: "GET",
+                path: "/pricing/",
+                query: "",
+                headers: &headers,
+                body: None,
+                version: None,
+                authority: None,
+                raw_path: None,
+            };
+            security.evaluate(&view, policy)
+        };
+        let chatgpt = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ChatGPT-User/1.0; +https://openai.com/bot)";
+        let claude_code = "Claude-User (claude-code/2.1.287; +https://support.anthropic.com/)";
+        let warp = "104.28.218.185";
+        let block = RequestPolicy::default();
+
+        let security = with_ranges(&config);
+        match ask(&security, warp, chatgpt, &block) {
+            SecurityDecision::WafBlock { rule } => assert_eq!(rule, "ai-crawler-spoof:openai-user"),
+            other => panic!("a refuted name is refused, got {other:?}"),
+        }
+        assert!(matches!(
+            ask(&security, "23.98.142.180", chatgpt, &block),
+            SecurityDecision::Allow
+        ));
+        assert!(matches!(
+            ask(&security, warp, claude_code, &block),
+            SecurityDecision::Allow
+        ));
+        let detect = RequestPolicy {
+            waf_mode: Some("detect".to_string()),
+            ..RequestPolicy::default()
+        };
+        assert!(matches!(
+            ask(&security, warp, chatgpt, &detect),
+            SecurityDecision::Allow
+        ));
+
+        config.security.refuse_refuted_crawler_names = false;
+        let off = with_ranges(&config);
+        assert!(matches!(
+            ask(&off, warp, chatgpt, &block),
+            SecurityDecision::Allow
+        ));
+    }
+
     #[tokio::test]
     async fn test_rate_limiting_disabled_also_disables_connection_limiter() {
         let headers = HeaderMap::new();
@@ -6116,6 +6459,118 @@ mod tests {
             "a block the proxy raised itself is not managed by the sync file \
              and must survive the reconcile"
         );
+    }
+
+    /// An address of a shared egress network is spared the proxy's own
+    /// automatic blocks, a peer's for one included, and only those: an
+    /// operator's stands, and an address outside the networks is blocked.
+    #[tokio::test]
+    async fn a_shared_egress_address_is_spared_automatic_blocks_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared_egress.json");
+        let config = ProxyConfig::default();
+        let security = SecurityState::new(&config);
+        {
+            let mut c = security.config.write();
+            c.blocklist_dir = dir.path().to_path_buf();
+            c.shared_egress_file = Some(shared.clone());
+        }
+        std::fs::write(
+            &shared,
+            r#"[{"net":"198.51.100.0/24","what":"A relay's egress"},{"net":"not a network","what":"x"},{"net":"2001:db8:5::/48","what":"A VPN's egress"}]"#,
+        )
+        .unwrap();
+        security.reload_blocklist_from_files();
+        let relay: IpAddr = "198.51.100.7".parse().unwrap();
+        let vpn: IpAddr = "2001:db8:5::9".parse().unwrap();
+        let own: IpAddr = "203.0.113.40".parse().unwrap();
+        assert_eq!(
+            security.shared_egress_of(relay).as_deref(),
+            Some("A relay's egress")
+        );
+        let minute = Some(Duration::from_secs(60));
+        for reason in [
+            BlockReason::RateLimitExceeded,
+            BlockReason::ConnectionLimitExceeded,
+            BlockReason::SuspiciousFingerprint,
+            BlockReason::TooManyErrors,
+        ] {
+            security.block_ip(relay, reason.clone(), minute);
+            security.block_ip(vpn, reason.clone(), minute);
+            assert!(security.is_blocked(&relay).is_none(), "{reason:?}");
+            assert!(security.is_blocked(&vpn).is_none(), "{reason:?}");
+        }
+        assert!(!security.block_ip_from_mesh(
+            relay,
+            "peer",
+            BlockReason::TooManyErrors,
+            Duration::from_secs(60)
+        ));
+        assert!(security.is_blocked(&relay).is_none());
+        security.block_ip(own, BlockReason::TooManyErrors, minute);
+        assert!(
+            security.is_blocked(&own).is_some(),
+            "an address outside them is blocked"
+        );
+        security.block_ip(relay, BlockReason::Manual, minute);
+        assert!(
+            security.is_blocked(&relay).is_some(),
+            "an operator's block stands"
+        );
+
+        // A torn file keeps the networks last read; a removed one names none
+        std::fs::write(&shared, "[{\"net\":").unwrap();
+        security.reload_blocklist_from_files();
+        assert!(security.shared_egress_of(vpn).is_some());
+        std::fs::remove_file(&shared).unwrap();
+        security.reload_blocklist_from_files();
+        assert!(security.shared_egress_of(vpn).is_none());
+    }
+
+    /// What is held of the shared egress file is said, and written where a
+    /// fleet reads it: the networks, the entries skipped, the bytes' SHA-256,
+    /// when the file changed and was read, and a failed read since.
+    #[tokio::test]
+    async fn what_is_held_of_the_shared_egress_file_is_said() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared_egress.json");
+        let status = dir.path().join("shared-egress-status.json");
+        let config = ProxyConfig::default();
+        let security = SecurityState::new(&config);
+        {
+            let mut c = security.config.write();
+            c.blocklist_dir = dir.path().to_path_buf();
+            c.shared_egress_file = Some(shared.clone());
+            c.shared_egress_status_file = Some(status.clone());
+        }
+        let read = |p: &std::path::Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+        };
+        // None on disk: said so
+        security.reload_blocklist_from_files();
+        assert_eq!(read(&status)["networks"], 0);
+        assert!(read(&status)["sha256"].is_null());
+
+        let body =
+            r#"[{"net":"198.51.100.0/24","what":"A relay's egress"},{"net":"bad","what":"x"}]"#;
+        std::fs::write(&shared, body).unwrap();
+        security.reload_blocklist_from_files();
+        let said = read(&status);
+        assert_eq!(said["networks"], 1);
+        assert_eq!(said["skipped"], 1);
+        assert_eq!(said["sha256"], hex::encode(Sha256::digest(body.as_bytes())));
+        assert!(said["file_modified"].is_string() && said["loaded_at"].is_string());
+        assert!(said["failed_at"].is_null());
+        assert_eq!(security.shared_egress.load().status(), said);
+
+        // A torn file: the networks held stay, the failure is said
+        std::fs::write(&shared, "[{").unwrap();
+        security.reload_blocklist_from_files();
+        let said = read(&status);
+        assert_eq!(said["networks"], 1);
+        assert_eq!(said["sha256"], hex::encode(Sha256::digest(body.as_bytes())));
+        assert!(said["failed_at"].is_string() && said["failure"].is_string());
     }
 
     /// The lists in `blocklist_files` are held with `blocked_ips.json`: their
@@ -6760,12 +7215,14 @@ mod decision_rendering_tests {
         };
         assert!(content_type.starts_with("text/plain"));
         let at = body
-            .find(crate::ai_signals::CANARY_PATH)
-            .expect("the decoy carries its link");
-        let token =
-            &body[at + crate::ai_signals::CANARY_PATH.len()..][..crate::ai_signals::TOKEN_LEN];
-        assert!(body.contains(&format!("{}{token}", crate::ai_signals::CANARY_CREDENTIAL)));
-        // The link, from another address, is answered
+            .find(crate::ai_signals::CANARY_CREDENTIAL)
+            .expect("the decoy carries its credential");
+        let token = &body[at + crate::ai_signals::CANARY_CREDENTIAL.len()..]
+            [..crate::ai_signals::TOKEN_LEN];
+        // Its link is described, not written out: a reader composes it
+        assert!(body.contains(crate::ai_signals::CANARY_PATH));
+        assert!(!body.contains(&format!("{}{token}", crate::ai_signals::CANARY_PATH)));
+        // The composed link, from another address, is answered
         assert!(matches!(
             judge(
                 true,
@@ -7007,6 +7464,7 @@ mod hot_reload_tests {
             path: "^/crypto-assets/scan/results$".into(),
             rules: Vec::new(),
             categories: vec!["ssrf".into()],
+            args: Vec::new(),
         }];
         security.apply_reloaded_config(&config);
         assert!(

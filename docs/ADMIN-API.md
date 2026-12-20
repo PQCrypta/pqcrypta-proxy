@@ -37,7 +37,7 @@ the client certificate; with `hmac_secret`, a signed request; `GET` of the three
 | `/blocklist` | GET | Blocked addresses and networks, with reason, and the synced fingerprint bans (a JA4, from an address, a network or everywhere) |
 | `/blocklist/block/{ip}` | POST | Block an address on every listener — audit logged |
 | `/blocklist/unblock/{ip}` | POST | Lift a block on every listener — audit logged |
-| `/security/status` | GET | Which protections are on and what they have loaded |
+| `/security/status` | GET | Which protections are on and what they have loaded, the shared egress networks included (`shared_egress`: the file, the networks parsed and skipped, the SHA-256 of the bytes read, the file's modification time, when it was read, and a failed read since) |
 | `/security/geoip/{ip}` | GET | What the GeoIP and ASN databases say about an address, and whether a location rule blocks it |
 | `/security/fingerprints` | GET | Observed fingerprints, one per JA4, most recently seen first (`?limit=N`) |
 | `/security/threats` | GET | What is being refused, and why |

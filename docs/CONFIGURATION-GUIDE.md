@@ -423,6 +423,25 @@ categories = ["sqli", "xss"]
 An exclusion without `host` applies on every host. One whose `host` does not
 compile applies nowhere.
 
+With `args`, an exclusion is scoped to query arguments: its rules and
+categories are lifted from those arguments' values alone, and the path, every
+other argument, the headers and the body are still read by every rule. It is
+for a search over attacks, where people look up `/etc/passwd` and `' OR 1=1`,
+and the application matches the value with bound parameters and prints it
+escaped, never opening, fetching or running it:
+
+```toml
+[[waf.exclusions]]
+path = "^/bot-threat/events$"
+host = "^api\\.example\\.com$"
+args = ["q"]                     # this argument's value alone
+categories = ["path-traversal", "sqli", "xss"]
+```
+
+The Core Rule Set's own exclusions do the same in SecLang
+(`ctl:ruleRemoveTargetByTag=attack-lfi;ARGS:q`), in the file the CRS entry
+includes.
+
 **Metrics.** The Prometheus endpoint exports `pqcrypta_waf_requests_total`,
 `pqcrypta_waf_allowed_total`, `pqcrypta_waf_blocked_total`,
 `pqcrypta_waf_detected_total`, and `pqcrypta_waf_rule_hits_total` labelled by
@@ -446,9 +465,11 @@ scanner_ua_exempt_paths = ['^/robots\.txt$', '^/sitemap\.xml$', '^/\.well-known/
 programmatic_client_paths = ['^/downloads/', '^/api/dataset\.json$']
 ```
 
-A verified crawler's own address skips the user-agent rules too: one inside a range its operator publishes (Google, Bing, Apple, DuckDuckGo, OpenAI, Perplexity, Ahrefs, Common Crawl; fetched every six hours), or proven by an earlier request that named the crawler and passed its DNS check. Search engines render pages in a headless browser from those addresses, and the renderer's User-Agent names no crawler (Bing's sends `HeadlessChrome/...`), so without this the beacons a rendered page fires were refused as a scraper's. Injection, traversal and the other attack rules still run on every request from them.
+A verified crawler's own address skips the user-agent rules too: one inside a range its operator publishes (Google, Bing, Apple, DuckDuckGo, OpenAI, Perplexity, Anthropic, Mistral AI, Amazon, Ahrefs, Common Crawl; fetched every six hours), or proven by an earlier request that named the crawler and passed its DNS check. Search engines render pages in a headless browser from those addresses, and the renderer's User-Agent names no crawler (Bing's sends `HeadlessChrome/...`), so without this the beacons a rendered page fires were refused as a scraper's. Injection, traversal and the other attack rules still run on every request from them.
 
 A client that wears a crawler's name but runs on the person's own machine is neither verified nor taken for a spoofer: no list its operator publishes covers the machines it runs on. Claude Code fetches with `Claude-User (claude-code/<version>; ...)` from wherever it runs, so that name from an address off Anthropic's list is unverifiable, and the request records no impersonation (`CLIENT_TOKENS` in `crawler_verify.rs`). The mark lifts only the address check of that one name; every other rule applies.
+
+A crawler's name its operator refutes is a lie about who sends the request, and where the route's WAF blocks, the request is refused under the rule `ai-crawler-spoof:<family>`, logged and counted like any other WAF block (`refuse_refuted_crawler_names` in `[security]`, on by default). Refuted means the operator's own published list or DNS answers that the address is not theirs; a name that cannot be checked (a list not loaded, one that is not exhaustive, a client on the person's own machine) is never refused for it. In detect mode the name is recorded and the request let through.
 
 A route can declare the same exemption instead: `skip_bot_blocking = true` on a `[[routes]]` entry turns off the scanner/bot User-Agent check for that route only, on both the TCP and HTTP/3 paths. Prefer it over adding hardcoded prefixes.
 

@@ -720,6 +720,13 @@ pub struct WafExclusion {
     /// Whole categories to suppress, e.g. "nosqli"
     #[serde(default)]
     pub categories: Vec<String>,
+    /// Query arguments the rules and categories are lifted from, alone: the
+    /// path, every other argument, the headers and the body are still read by
+    /// every rule. Empty: the whole request. For a search over attacks, where
+    /// people look up "/etc/passwd" and "' OR 1=1", and the value is matched
+    /// with bound parameters and printed escaped, never opened, fetched or run.
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 const fn default_anomaly_threshold() -> u32 {
@@ -3223,6 +3230,27 @@ pub struct SecurityConfig {
     /// nothing. Default: none.
     #[serde(default)]
     pub blocklist_files: Vec<PathBuf>,
+    /// Networks many people share at once (privacy relays' and VPNs'
+    /// egress): a JSON array of `{"net": "<CIDR>", "what": "<name>"}`, such
+    /// as a fleet keeps beside its bans, read with the synced blocklists. An
+    /// address inside one is many people's, so the proxy's own automatic
+    /// blocks (its rate and connection limits, its WAF, a suspicious
+    /// fingerprint, and a peer's mesh block for one of those) are not made
+    /// against it: its requests are still refused one by one and limited,
+    /// and a synced fingerprint ban still refuses a tool from it. An
+    /// operator's block, a configured one, a geo block and a synced list's
+    /// stand. A file that cannot be read keeps the networks last read; one
+    /// that does not exist names none. Default: none.
+    #[serde(default)]
+    pub shared_egress_file: Option<PathBuf>,
+    /// Where the proxy writes what it holds of `shared_egress_file`, as JSON,
+    /// each time that changes: the networks it parsed, the entries it
+    /// skipped, the SHA-256 of the bytes it read, the file's modification
+    /// time, when it read it, and the last read that failed since. A fleet
+    /// compares it with the list it put, so a node holding an older list is
+    /// seen. `GET /security/status` says the same. Default: none.
+    #[serde(default)]
+    pub shared_egress_status_file: Option<PathBuf>,
     /// F-01: Allow backends that resolve to RFC1918 private addresses.
     ///
     /// By default PQCrypta Proxy warns when a backend address falls in an RFC1918
@@ -3319,12 +3347,19 @@ pub struct SecurityConfig {
     #[serde(default = "default_tor_exit_refresh_secs")]
     pub tor_exit_refresh_secs: u64,
     /// Verify crawlers against the address ranges their operators publish
-    /// (Google, Bing, DuckDuckGo, Apple, OpenAI, Perplexity, Common Crawl,
-    /// Ahrefs), fetched every six hours and cached in `crawler_ranges_cache`.
-    /// Off, crawlers are
-    /// verified by reverse DNS alone, which cannot verify DuckDuckBot.
+    /// (Google, Bing, DuckDuckGo, Apple, OpenAI, Perplexity, Anthropic,
+    /// Mistral AI, Amazon, Common Crawl, Ahrefs), fetched every six hours
+    /// and cached in `crawler_ranges_cache`. Off, crawlers are verified by
+    /// reverse DNS alone, which cannot verify DuckDuckBot.
     #[serde(default = "default_true")]
     pub crawler_published_ranges: bool,
+    /// Refuse a request whose AI crawler name its operator's own published
+    /// list (or DNS) refutes: it lies about who sends it. Only where the
+    /// route's WAF blocks (in detect mode it is recorded and let through),
+    /// never from a pentest source, and never for a client on the person's
+    /// own machine, whose name no list covers (crawler_verify CLIENT_TOKENS).
+    #[serde(default = "default_true")]
+    pub refuse_refuted_crawler_names: bool,
     /// Where the published crawler ranges are cached between refreshes and
     /// restarts, in a directory the proxy's account writes.
     /// scripts/detect_bots_from_logs.sh reads the default path.
@@ -3551,6 +3586,8 @@ impl Default for SecurityConfig {
             trusted_internal_cidrs: Vec::new(),
             blocklist_dir: PathBuf::from("/var/lib/pqcrypta-proxy/blocklists"),
             blocklist_files: Vec::new(),
+            shared_egress_file: None,
+            shared_egress_status_file: None,
             allow_internal_backends: false,
             geoip_block_duration_secs: default_geoip_block_duration_secs(),
             zero_trust_mode: false,
@@ -3570,6 +3607,7 @@ impl Default for SecurityConfig {
             tor_exit_list_url: default_tor_exit_list_url(),
             tor_exit_refresh_secs: default_tor_exit_refresh_secs(),
             crawler_published_ranges: true,
+            refuse_refuted_crawler_names: true,
             crawler_ranges_cache: PathBuf::from(crate::crawler_verify::RANGES_CACHE),
         }
     }

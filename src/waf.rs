@@ -644,6 +644,17 @@ const PATH_RULES: &[RuleDef] = &[
     RuleDef::path("PQW-PROBE-121", Severity::Medium, r"(?i)(^|/)\.gitlab-ci\.yml$"),
     RuleDef::path("PQW-PROBE-122", Severity::Medium, r"(?i)(^|/)Jenkinsfile$"),
     RuleDef::path("PQW-PROBE-123", Severity::Medium, r"(?i)(^|/)\.(travis\.yml|circleci)(/|$)?"),
+    // Deployment manifests
+    RuleDef::path("PQW-PROBE-124", Severity::Medium, r"(?i)(^|/)(railway\.(json|toml)|fly\.toml|render\.yaml)$"),
+    // AI and automation platforms: their APIs, and the configs that hold their keys
+    // n8n's REST API (workflows, the credentials it holds, executions)
+    RuleDef::path("PQW-PROBE-130", Severity::Medium, r"(?i)^/(api/v1|rest)/(workflows|credentials|executions)(/|$)"),
+    // Langflow's flows; Flowise's chatflows and API keys
+    RuleDef::path("PQW-PROBE-131", Severity::Medium, r"(?i)^/api/v1/(flows|chatflows|apikey)(/|$)"),
+    // Dify's console API
+    RuleDef::path("PQW-PROBE-132", Severity::Medium, r"(?i)^/console/api(/|$)"),
+    // Model Context Protocol server configs (mcp.json, .mcp.json, Claude Desktop's)
+    RuleDef::path("PQW-PROBE-133", Severity::Medium, r"(?i)(^|/)(\.?mcp|claude_desktop_config)\.json$"),
 ];
 
 /// Known malicious scanner/bot user-agents — matched against the User-Agent
@@ -1263,6 +1274,8 @@ struct CompiledExclusion {
     host: Option<Regex>,
     rules: Vec<String>,
     categories: Vec<String>,
+    /// Query arguments the exclusion is scoped to; empty, the whole request
+    args: Vec<String>,
 }
 
 /// Per-rule and per-verdict counters.
@@ -1565,11 +1578,23 @@ impl WafEngine {
                         return None;
                     }
                 };
+                // An argument name that is empty or not printable names no
+                // argument: the exclusion is not applied anywhere
+                if e.args.iter().any(|n| {
+                    n.is_empty() || n.len() > 128 || !n.chars().all(|c| c.is_ascii_graphic())
+                }) {
+                    tracing::warn!(
+                        "Invalid waf.exclusions args {:?}: each a printable name",
+                        e.args
+                    );
+                    return None;
+                }
                 Some(CompiledExclusion {
                     path,
                     host,
                     rules: e.rules.clone(),
                     categories: e.categories.clone(),
+                    args: e.args.clone(),
                 })
             })
             .collect();
@@ -1736,6 +1761,25 @@ fn crs_layer(config: &WafConfig, previous: Option<&Arc<CrsLayer>>) -> Option<Arc
 }
 
 /// A request's head as CRS reads it.
+/// A query split around the arguments `lifted` names: the rest of the query
+/// as sent, and each named argument's (decoded name, value as sent).
+fn split_query(query: &str, lifted: impl Fn(&str) -> bool) -> (String, Vec<(String, &str)>) {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut out: Vec<(String, &str)> = Vec::new();
+    for part in query.split('&').filter(|p| !p.is_empty()) {
+        let (raw_name, value) = part.split_once('=').unwrap_or((part, ""));
+        let name = percent_encoding::percent_decode_str(&raw_name.replace('+', " "))
+            .decode_utf8_lossy()
+            .into_owned();
+        if lifted(&name) {
+            out.push((name, value));
+        } else {
+            kept.push(part);
+        }
+    }
+    (kept.join("&"), out)
+}
+
 fn crs_head<'a>(req: &WafRequest<'a>) -> CrsHead<'a> {
     CrsHead {
         method: req.method,
@@ -2377,10 +2421,20 @@ impl WafEngine {
         a
     }
 
-    /// The exclusions matching the request's path and host, by index. Almost
-    /// always none, and when the operator has configured none this costs a
-    /// length check.
+    /// The whole-request exclusions matching the request's path and host, by
+    /// index. Almost always none, and when the operator has configured none
+    /// this costs a length check.
     fn exclusions_for(&self, req: &WafRequest<'_>) -> Vec<usize> {
+        self.matching_exclusions(req, false)
+    }
+
+    /// The exclusions scoped to query arguments that match the request's path
+    /// and host, by index: read in [`Self::assess_head`]'s path and query.
+    fn arg_exclusions_for(&self, req: &WafRequest<'_>) -> Vec<usize> {
+        self.matching_exclusions(req, true)
+    }
+
+    fn matching_exclusions(&self, req: &WafRequest<'_>, scoped: bool) -> Vec<usize> {
         if self.exclusions.is_empty() {
             return Vec::new();
         }
@@ -2389,7 +2443,8 @@ impl WafEngine {
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                e.path.is_match(req.path)
+                e.args.is_empty() != scoped
+                    && e.path.is_match(req.path)
                     && e.host
                         .as_ref()
                         .is_none_or(|re| host.is_some_and(|h| re.is_match(h)))
@@ -2454,19 +2509,45 @@ impl WafEngine {
         }
 
         // --- Path and query --------------------------------------------------
+        // An exclusion scoped to query arguments lifts its rules from those
+        // arguments' values alone: the path and the rest of the query are read
+        // by every rule, each lifted value by the rules its exclusions leave.
         if a.score < threshold {
-            let target = if req.query.is_empty() {
+            let scoped = if req.query.is_empty() {
+                Vec::new()
+            } else {
+                self.arg_exclusions_for(req)
+            };
+            let scoped = self.exclusion_refs(&scoped);
+            let (kept, lifted) = split_query(req.query, |name| {
+                scoped.iter().any(|e| e.args.iter().any(|n| n == name))
+            });
+            let target = if kept.is_empty() {
                 req.path.to_string()
             } else {
-                format!("{}?{}", req.path, req.query)
+                format!("{}?{}", req.path, kept)
             };
-            a.scanning = if req.query.is_empty() {
+            a.scanning = if kept.is_empty() {
                 "path"
             } else {
                 "path+query"
             }
             .into();
             self.scan_payload(a, &target, excluded, Filter::ALL, usize::MAX, threshold);
+            for (name, value) in lifted {
+                if a.score >= threshold {
+                    break;
+                }
+                let mut leave: Vec<&CompiledExclusion> = excluded.to_vec();
+                leave.extend(
+                    scoped
+                        .iter()
+                        .copied()
+                        .filter(|e| e.args.iter().any(|n| n == &name)),
+                );
+                a.scanning = format!("query:{name}");
+                self.scan_payload(a, value, &leave, Filter::ALL, usize::MAX, threshold);
+            }
         }
 
         // --- Headers ----------------------------------------------------------
@@ -3222,6 +3303,47 @@ mod tests {
         }
         let v = engine.inspect(&req("GET", "/environment/", &headers));
         assert!(!blocked(&v), "an ordinary path: got {}", rule_of(&v));
+    }
+
+    /// What an AI or automation platform answers on (n8n, Langflow, Flowise,
+    /// Dify) and the files that hold an MCP server's or a deployment's keys
+    /// are probes, from any client; the paths beside them are not
+    #[test]
+    fn ai_and_automation_platform_probes_are_refused() {
+        let engine = engine();
+        let headers = browser_headers();
+        for path in [
+            "/api/v1/workflows",
+            "/api/v1/credentials",
+            "/rest/workflows/1",
+            "/api/v1/executions",
+            "/api/v1/flows",
+            "/api/v1/chatflows",
+            "/api/v1/apikey",
+            "/console/api/apps",
+            "/mcp.json",
+            "/.mcp.json",
+            "/.cursor/mcp.json",
+            "/claude_desktop_config.json",
+            "/railway.json",
+            "/railway.toml",
+            "/fly.toml",
+            "/render.yaml",
+        ] {
+            let v = engine.inspect(&req("GET", path, &headers));
+            assert!(blocked(&v), "{path}: got {}", rule_of(&v));
+        }
+        for path in [
+            "/docs/workflows/",
+            "/api/v1/flowsheet",
+            "/api/v2/workflows",
+            "/blog/mcp-servers/",
+            "/console/",
+            "/fly.html",
+        ] {
+            let v = engine.inspect(&req("GET", path, &headers));
+            assert!(!blocked(&v), "{path}: got {}", rule_of(&v));
+        }
     }
 
     /// A request shaped like a real browser's, used to prove the added header
@@ -4418,6 +4540,63 @@ mod tests {
         assert!(matches!(v, WafVerdict::Detect { .. }));
     }
 
+    /// An exclusion scoped to a query argument lifts its rules from that
+    /// argument's value alone: a search over attacks can be asked for
+    /// "/etc/passwd" and "' OR 1=1", while the path and every other argument
+    /// are still read by every rule; without the exclusion the search is
+    /// refused
+    #[test]
+    fn an_exclusion_scoped_to_an_argument_lifts_that_argument_alone() {
+        let headers = browser_headers();
+        let ask = |engine: &WafEngine, query: &str| {
+            engine.inspect(&WafRequest {
+                method: "GET",
+                path: "/bot-threat/events",
+                query,
+                headers: &headers,
+                body: None,
+                skip_bot_ua_check: false,
+                generic_client_allowed: false,
+                mode_override: None,
+                version: None,
+                authority: None,
+            })
+        };
+        let searches = [
+            "window=7d&q=/etc/passwd",
+            "q=%27%20OR%201%3D1--&window=7d",
+            "q=../../etc/passwd",
+        ];
+        let plain = engine();
+        for q in searches {
+            let v = ask(&plain, q);
+            assert!(
+                blocked(&v),
+                "without the exclusion {q}: got {}",
+                rule_of(&v)
+            );
+        }
+
+        let mut cfg = config();
+        cfg.exclusions = vec![WafExclusion {
+            path: "^/bot-threat/events$".to_string(),
+            host: None,
+            rules: Vec::new(),
+            categories: vec!["path-traversal".into(), "sqli".into(), "xss".into()],
+            args: vec!["q".into()],
+        }];
+        let engine = WafEngine::new(&cfg);
+        for q in searches {
+            let v = ask(&engine, q);
+            assert!(!blocked(&v), "{q}: got {}", rule_of(&v));
+        }
+        // Every other argument is read by every rule
+        for q in ["q=x&window=/etc/passwd", "q=ok&sort=%27%20OR%201%3D1--"] {
+            let v = ask(&engine, q);
+            assert!(blocked(&v), "{q}: got {}", rule_of(&v));
+        }
+    }
+
     /// Tuning a false positive used to mean switching a whole category off for
     /// the entire site.
     #[test]
@@ -4428,6 +4607,7 @@ mod tests {
             host: None,
             rules: vec!["PQW-NOSQL-001".to_string()],
             categories: Vec::new(),
+            args: Vec::new(),
         }];
         let engine = WafEngine::new(&cfg);
         let headers = browser_headers();
@@ -4477,6 +4657,7 @@ mod tests {
             path: "^/regex/".to_string(),
             rules: Vec::new(),
             categories: vec!["xss".to_string()],
+            args: Vec::new(),
         }];
         let engine = WafEngine::new(&cfg);
         let headers = browser_headers();
@@ -4510,6 +4691,7 @@ mod tests {
             host: Some(r"^api\.example\.com$".to_string()),
             rules: Vec::new(),
             categories: vec!["xss".to_string()],
+            args: Vec::new(),
         }];
         let engine = WafEngine::new(&cfg);
         let inspect = |authority: Option<&str>, host_header: Option<&str>| {
