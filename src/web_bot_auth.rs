@@ -1,10 +1,18 @@
 //! Web Bot Auth: a signed agent told from one that only claims a name.
 //!
 //! An agent that signs its requests (HTTP Message Signatures, RFC 9421, as
-//! draft-ietf-webbotauth-httpsig-protocol-01 profiles them, with its keys
-//! published at `<origin>/.well-known/http-message-signatures-directory`) is
-//! checked here, and each signature a request carries is checked on its own
-//! (section 5.2.2 of the draft).
+//! draft-ietf-webbotauth-httpsig-protocol-01 profiles them) is checked here,
+//! and each signature a request carries is checked on its own (section 5.2.2
+//! of the draft).
+//!
+//! Each `Signature-Agent` member is the URL of the agent's JWK Set (section
+//! 5.5): fetched as given, over HTTPS, a 200 the only answer taken and no
+//! redirect followed, and the URL, its query left out, is who the agent is
+//! (section 4): `agent.example/keys.json`, not the host, which may serve
+//! anyone's key set. A bare origin, as earlier deployments send, names the
+//! origin's key directory at `/.well-known/http-message-signatures-directory`
+//! (section 8.1), which only the host's owner serves, and the host is who the
+//! agent is. Keys are looked up on the pair of that URL and the key.
 //!
 //! The signature base is built as RFC 9421 section 2.5 sets it out, over the
 //! request as it arrived: every derived component a request has (`@method`,
@@ -32,13 +40,17 @@
 //! directory proved its keys (Appendix B). Evidence for the audit log, never a
 //! refusal: a verified agent is identified, not admitted.
 //!
-//! The directory is fetched once per origin and kept (an hour, ten minutes
-//! after a failure), at most [`FETCH_BUDGET`] fetches an hour in all, each
+//! A key set is fetched once per URL and kept as long as its answer's
+//! `Cache-Control: max-age` says, within five minutes and a day (an hour
+//! where it says nothing); one that did not answer is asked again after
+//! five minutes (Appendix C.5), and meanwhile the keys it last gave, for up
+//! to a day, still check signatures: a failed fetch does not evict them
+//! (section 6.10). At most [`FETCH_BUDGET`] fetches an hour in all, each
 //! bounded in time and size, and only from a host whose every address is a
-//! public one: a client names the origin, and must not be able to aim the
-//! proxy at an internal address. A request that arrives before its agent's
-//! directory is held (up to [`PENDING_PER_ORIGIN`] per origin) and checked
-//! when it comes.
+//! public one: a client names the URL, and must not be able to aim the proxy
+//! at an internal address. A request that arrives before its agent's key set
+//! is held (up to [`PENDING_PER_ORIGIN`] per key set) and checked when it
+//! comes.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -58,10 +70,18 @@ const DIRECTORY_TYPE: &str = "application/http-message-signatures-directory+json
 const REQUEST_TAG: &str = "web-bot-auth";
 /// The tag of a directory's proof of its keys (Appendix B.1)
 const DIRECTORY_TAG: &str = "http-message-signatures-directory";
-/// How long a directory that answered is kept.
+/// How long a key set that answered is kept where its answer gives no
+/// `max-age`; one that does is kept that long, within [`MIN_KEEP`] and
+/// [`MAX_KEEP`].
 const KEEP: Duration = Duration::from_secs(3600);
-/// How long an origin whose directory did not answer is left alone.
-const RETRY_AFTER: Duration = Duration::from_secs(600);
+const MIN_KEEP: Duration = Duration::from_secs(300);
+const MAX_KEEP: Duration = Duration::from_hours(24);
+/// How long a key set that did not answer is left alone (Appendix C.5: no
+/// more than five minutes).
+const RETRY_AFTER: Duration = Duration::from_secs(300);
+/// How long the keys a key set last gave still check signatures while it
+/// does not answer (section 6.10: a failed fetch does not evict them).
+const STALE_MAX: Duration = Duration::from_hours(24);
 /// Fetches allowed in any hour, across all origins.
 pub const FETCH_BUDGET: usize = 60;
 /// Requests held per origin while its directory is fetched.
@@ -96,7 +116,8 @@ pub struct Detail {
     /// The signature's label in `Signature-Input`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// The agent's origin, or what `Signature-Agent` held where none could be read
+    /// The URL of the agent's key set, or what `Signature-Agent` held where
+    /// none could be read
     pub agent: String,
     /// How `Signature-Agent` named it: dictionary, string, bare (May 2025)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,7 +136,7 @@ pub struct Detail {
     /// `@authority` as the base has it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authority: Option<String>,
-    /// The directory's proof of its keys: bound, unbound or no-proof
+    /// The key set's proof of its keys: bound, unbound or no-proof
     #[serde(skip_serializing_if = "Option::is_none")]
     pub directory: Option<&'static str>,
     /// Where the headers could not be read: `Signature-Input` as sent
@@ -131,9 +152,11 @@ pub struct Detail {
 /// A signed request, parsed: what one of its signatures covers and claims.
 #[derive(Debug, Clone)]
 pub struct SignedRequest {
-    /// The agent's origin, `https://host[:port]`
-    pub origin: String,
-    pub host: String,
+    /// The URL of the agent's key set, fetched as named
+    pub key_set: String,
+    /// Who the agent is: the key set's URL without its scheme and query, or
+    /// the host where it is the host's key directory
+    pub identity: String,
     pub keyid: String,
     /// The `alg` parameter, where given
     pub alg: Option<String>,
@@ -149,15 +172,15 @@ pub struct SignedRequest {
 /// A signature whose headers cannot be read into a base.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unreadable {
-    /// The agent's host, where one could be read
-    pub host: String,
+    /// The agent's identity, where one could be read
+    pub identity: String,
     pub why: &'static str,
     pub detail: Box<Detail>,
 }
 
 impl Unreadable {
     pub fn signal(&self) -> String {
-        format!("bot-auth:unverifiable:{}:{}", self.host, self.why)
+        format!("bot-auth:unverifiable:{}:{}", self.identity, self.why)
     }
 }
 
@@ -175,9 +198,11 @@ pub enum Outcome {
 impl SignedRequest {
     pub fn signal(&self, outcome: &Outcome) -> String {
         match outcome {
-            Outcome::Verified => format!("bot-auth:verified:{}", self.host),
-            Outcome::Forged(why) => format!("bot-auth:forged:{}:{why}", self.host),
-            Outcome::Unverifiable(why) => format!("bot-auth:unverifiable:{}:{why}", self.host),
+            Outcome::Verified => format!("bot-auth:verified:{}", self.identity),
+            Outcome::Forged(why) => format!("bot-auth:forged:{}:{why}", self.identity),
+            Outcome::Unverifiable(why) => {
+                format!("bot-auth:unverifiable:{}:{why}", self.identity)
+            }
         }
     }
 }
@@ -456,27 +481,47 @@ fn signature_base(msg: &dyn Message, covered: &InnerList) -> Result<String, &'st
 
 // ---------------------------------------------------------- Signature-Agent
 
-/// What `Signature-Agent` names: each label's origin, and how it named them.
+/// An agent as `Signature-Agent` names it: where its keys are, and who it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Agent {
+    key_set: String,
+    identity: String,
+}
+
+/// What `Signature-Agent` names: each label's agent, and how it named them.
 struct Agents {
-    members: Vec<(String, String)>,
+    members: Vec<(String, Agent)>,
     /// A bare String or an unquoted host: one agent, whichever label covers it
-    single: Option<String>,
+    single: Option<Agent>,
     form: &'static str,
 }
 
-/// `https://host[:port]` from what an agent names, or `None` where it is
-/// not an HTTPS origin.
-fn normalize_origin(named: &str) -> Option<String> {
+/// The agent an `https` URI names, or `None` where it is not one: a JWK Set's
+/// URL is fetched as given and, its query left out, is who the agent is
+/// (draft -01 sections 4 and 5.5); a bare origin names its key directory at
+/// [`WELL_KNOWN`], and the host is who the agent is. The authority is
+/// lowercased and the default port dropped (RFC 3986 section 6.2.3).
+fn agent_of(named: &str) -> Option<Agent> {
     let rest = named.trim().strip_prefix("https://")?;
-    let authority = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    let rest = rest.split('#').next()?;
+    let cut = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path_query) = rest.split_at(cut);
+    let authority = authority.to_ascii_lowercase();
     if authority.is_empty() || authority.contains('@') {
         return None;
     }
-    Some(format!("https://{}", authority.trim_end_matches(":443")))
-}
-
-fn origin_host(origin: &str) -> String {
-    origin.trim_start_matches("https://").to_string()
+    let authority = authority.trim_end_matches(":443").to_string();
+    let path = path_query.split('?').next().unwrap_or("");
+    if path.is_empty() || path == "/" || path == WELL_KNOWN {
+        return Some(Agent {
+            key_set: format!("https://{authority}{WELL_KNOWN}"),
+            identity: authority,
+        });
+    }
+    Some(Agent {
+        key_set: format!("https://{authority}{path_query}"),
+        identity: format!("{authority}{path}"),
+    })
 }
 
 /// A host name as the May 2025 draft sent it, unquoted (`signer.example.com`).
@@ -499,13 +544,13 @@ fn agents(raw: &str) -> Agents {
     let trimmed = raw.trim();
     if !trimmed.starts_with('"') {
         if let Some(dict) = dictionary(trimmed) {
-            let members: Vec<(String, String)> = dict
+            let members: Vec<(String, Agent)> = dict
                 .iter()
                 .filter_map(|(k, v)| match v {
                     // Section 5.2.1: a member with parameters is ignored
                     ListEntry::Item(item) if item.params.is_empty() => sf_str(item)
-                        .and_then(normalize_origin)
-                        .map(|o| (k.as_str().to_string(), o)),
+                        .and_then(agent_of)
+                        .map(|a| (k.as_str().to_string(), a)),
                     _ => None,
                 })
                 .collect();
@@ -519,16 +564,16 @@ fn agents(raw: &str) -> Agents {
         }
     }
     if let Ok(item) = Parser::new(trimmed).parse::<Item>() {
-        if let Some(origin) = sf_str(&item).and_then(normalize_origin) {
+        if let Some(agent) = sf_str(&item).and_then(agent_of) {
             return Agents {
                 members: Vec::new(),
-                single: Some(origin),
+                single: Some(agent),
                 form: "string",
             };
         }
     }
     // The May 2025 draft: an unquoted URL or host name
-    let single = normalize_origin(trimmed).or_else(|| bare_host(trimmed));
+    let single = agent_of(trimmed).or_else(|| bare_host(trimmed).and_then(|h| agent_of(&h)));
     Agents {
         members: Vec::new(),
         form: if single.is_some() {
@@ -578,7 +623,7 @@ pub fn parse(req: &RequestParts<'_>) -> Vec<Result<SignedRequest, Unreadable>> {
             .take(MAX_SIGNATURES)
             .map(|(label, _)| {
                 Err(Unreadable {
-                    host: String::new(),
+                    identity: String::new(),
                     why: "no-signature-agent",
                     detail: Box::new(Detail {
                         label: Some(label),
@@ -590,14 +635,14 @@ pub fn parse(req: &RequestParts<'_>) -> Vec<Result<SignedRequest, Unreadable>> {
             .collect();
     };
     let named = agents(&agent_raw);
-    let fallback_host = named
+    let fallback_identity = named
         .single
         .clone()
-        .or_else(|| named.members.first().map(|(_, o)| o.clone()))
-        .map(|o| origin_host(&o))
+        .or_else(|| named.members.first().map(|(_, a)| a.clone()))
+        .map(|a| a.identity)
         .unwrap_or_default();
-    let unreadable = |label: Option<String>, host: String, why: &'static str| Unreadable {
-        host,
+    let unreadable = |label: Option<String>, identity: String, why: &'static str| Unreadable {
+        identity,
         why,
         detail: Box::new(Detail {
             label,
@@ -615,21 +660,21 @@ pub fn parse(req: &RequestParts<'_>) -> Vec<Result<SignedRequest, Unreadable>> {
                 vec![(k.as_str().to_string(), list.clone())]
             }
             _ => {
-                return vec![Err(unreadable(None, fallback_host, "malformed"))];
+                return vec![Err(unreadable(None, fallback_identity, "malformed"))];
             }
         }
     } else {
         tagged
     };
     let Some(signatures) = sig_raw.as_deref().and_then(dictionary) else {
-        return vec![Err(unreadable(None, fallback_host, "malformed"))];
+        return vec![Err(unreadable(None, fallback_identity, "malformed"))];
     };
     candidates
         .into_iter()
         .take(MAX_SIGNATURES)
         .map(|(label, covered)| {
             one_signature(req, &named, &label, &covered, &signatures)
-                .map_err(|(host, why)| unreadable(Some(label.clone()), host, why))
+                .map_err(|(identity, why)| unreadable(Some(label.clone()), identity, why))
         })
         .collect()
 }
@@ -647,7 +692,7 @@ fn one_signature(
         .items
         .iter()
         .find(|i| sf_str(i) == Some("signature-agent"));
-    let origin = match (agent_item, named.single.as_ref()) {
+    let agent = match (agent_item, named.single.as_ref()) {
         (Some(item), None) => {
             let key = item
                 .params
@@ -660,22 +705,22 @@ fn one_signature(
                 .iter()
                 .find(|(k, _)| k == wanted)
                 .or_else(|| (key.is_none() && named.members.len() == 1).then(|| &named.members[0]))
-                .map(|(_, o)| o.clone())
+                .map(|(_, a)| a.clone())
                 .ok_or((String::new(), "agent-not-named"))?
         }
         (_, Some(single)) => single.clone(),
         // A Dictionary member the signature does not cover is not its agent
         (None, None) => {
-            let host = named
+            let identity = named
                 .members
                 .iter()
                 .find(|(k, _)| k == label)
-                .map(|(_, o)| origin_host(o))
+                .map(|(_, a)| a.identity.clone())
                 .unwrap_or_default();
-            return Err((host, "agent-not-signed"));
+            return Err((identity, "agent-not-signed"));
         }
     };
-    let host = origin_host(&origin);
+    let host = agent.identity.clone();
     let signature = signatures
         .iter()
         .find(|(k, _)| k.as_str() == label)
@@ -692,7 +737,7 @@ fn one_signature(
     let base = signature_base(req, covered).map_err(|why| (host.clone(), why))?;
     let detail = Detail {
         label: Some(label.to_string()),
-        agent: origin.clone(),
+        agent: agent.key_set.clone(),
         form: Some(named.form),
         keyid: Some(keyid.clone()),
         alg: param("alg")
@@ -707,8 +752,8 @@ fn one_signature(
         base: None,
     };
     Ok(SignedRequest {
-        origin,
-        host,
+        key_set: agent.key_set,
+        identity: host,
         keyid,
         alg: detail.alg.clone(),
         signature,
@@ -1090,6 +1135,8 @@ pub fn is_public(ip: IpAddr) -> bool {
 struct Directory {
     keys: Vec<Key>,
     proof: &'static str,
+    /// How long it is kept, from its answer's `max-age`
+    keep: Duration,
 }
 
 enum Entry {
@@ -1101,10 +1148,13 @@ enum Entry {
 /// Where a check's signal goes, with what it rests on.
 pub type Emit = Box<dyn FnOnce(String, Detail) + Send + Sync>;
 
-/// The key directories fetched, and the requests waiting on one.
+/// The key sets fetched, by URL, and the requests waiting on one.
 #[derive(Default)]
 pub struct Verifier {
     directories: DashMap<String, Entry>,
+    /// Each key set's last keys and when they came: they still check
+    /// signatures while it does not answer (for up to [`STALE_MAX`])
+    last_good: DashMap<String, (Arc<Directory>, Instant)>,
     pending: DashMap<String, Vec<(SignedRequest, Emit)>>,
     fetches: Mutex<Vec<Instant>>,
 }
@@ -1135,17 +1185,16 @@ impl Verifier {
     /// when it arrives, `emit` receiving the signal either way (or nothing,
     /// where the request could not be held).
     pub fn check(self: &Arc<Self>, req: SignedRequest, emit: Emit) {
-        let origin = req.origin.clone();
+        let origin = req.key_set.clone();
         let fresh = match self.directories.get(&origin).as_deref() {
-            Some(Entry::Keys(directory, at)) if at.elapsed() < KEEP => {
+            Some(Entry::Keys(directory, at)) if at.elapsed() < directory.keep => {
                 let directory = Arc::clone(directory);
                 conclude(&req, &directory, now_unix(), emit);
                 return;
             }
             Some(Entry::Failed(why, at)) if at.elapsed() < RETRY_AFTER => {
-                let outcome = failure_outcome(why);
-                let detail = req.detail.clone();
-                emit(req.signal(&outcome), detail);
+                let why = *why;
+                self.fail(&origin, why, &req, emit);
                 return;
             }
             Some(Entry::Fetching) => false,
@@ -1169,6 +1218,10 @@ impl Verifier {
                     Ok(directory) => Entry::Keys(Arc::new(directory), Instant::now()),
                     Err(why) => Entry::Failed(why, Instant::now()),
                 };
+                if let Entry::Keys(directory, at) = &entry {
+                    this.last_good
+                        .insert(origin.clone(), (Arc::clone(directory), *at));
+                }
                 this.settle(&origin, entry);
             });
         } else if fresh {
@@ -1186,14 +1239,31 @@ impl Verifier {
         for (req, emit) in waiting {
             match &entry {
                 Entry::Keys(directory, _) => conclude(&req, directory, now, emit),
-                Entry::Failed(why, _) => {
-                    let detail = req.detail.clone();
-                    emit(req.signal(&failure_outcome(why)), detail);
-                }
+                Entry::Failed(why, _) => self.fail(origin, why, &req, emit),
                 Entry::Fetching => {}
             }
         }
         self.directories.insert(origin.to_string(), entry);
+    }
+
+    /// A key set that did not answer: the keys it last gave check the
+    /// signature where they are a day old at most (a host now at a private
+    /// address is no agent's, whatever it gave before); otherwise the
+    /// failure is the outcome.
+    fn fail(&self, key_set: &str, why: &'static str, req: &SignedRequest, emit: Emit) {
+        if why != "private-origin" {
+            let stale = self
+                .last_good
+                .get(key_set)
+                .filter(|held| held.1.elapsed() < STALE_MAX)
+                .map(|held| Arc::clone(&held.0));
+            if let Some(directory) = stale {
+                conclude(req, &directory, now_unix(), emit);
+                return;
+            }
+        }
+        let detail = req.detail.clone();
+        emit(req.signal(&failure_outcome(why)), detail);
     }
 
     /// One fetch from the hour's budget, if any is left.
@@ -1218,9 +1288,33 @@ fn failure_outcome(why: &'static str) -> Outcome {
     }
 }
 
-/// An origin's key directory, fetched from a public address only.
-async fn fetch(origin: &str) -> Result<Directory, &'static str> {
-    let uri: http::Uri = origin.parse().map_err(|_| "malformed")?;
+/// How long a key set's answer may be kept: its `Cache-Control: max-age`,
+/// within [`MIN_KEEP`] and [`MAX_KEEP`]; [`KEEP`] where it gives none (or
+/// says `no-store` or `no-cache`, which a key set the proxy must hold to use
+/// cannot honour beyond the least).
+fn keep_for(headers: &http::HeaderMap) -> Duration {
+    let mut keep = None;
+    for value in headers.get_all(http::header::CACHE_CONTROL) {
+        for directive in value.to_str().unwrap_or("").split(',') {
+            let directive = directive.trim().to_ascii_lowercase();
+            if directive == "no-store" || directive == "no-cache" {
+                return MIN_KEEP;
+            }
+            if let Some(secs) = directive.strip_prefix("max-age=") {
+                keep = secs
+                    .trim_matches('"')
+                    .parse::<u64>()
+                    .ok()
+                    .map(Duration::from_secs);
+            }
+        }
+    }
+    keep.map_or(KEEP, |k| k.clamp(MIN_KEEP, MAX_KEEP))
+}
+
+/// An agent's key set, fetched from its URL, from a public address only.
+async fn fetch(url: &str) -> Result<Directory, &'static str> {
+    let uri: http::Uri = url.parse().map_err(|_| "malformed")?;
     let host = uri
         .host()
         .ok_or("malformed")?
@@ -1250,7 +1344,7 @@ async fn fetch(origin: &str) -> Result<Directory, &'static str> {
         .build()
         .map_err(|_| "directory-unavailable")?;
     let mut response = client
-        .get(format!("{origin}{WELL_KNOWN}"))
+        .get(url)
         .header(
             http::header::ACCEPT,
             format!("{DIRECTORY_TYPE}, application/json"),
@@ -1258,7 +1352,8 @@ async fn fetch(origin: &str) -> Result<Directory, &'static str> {
         .send()
         .await
         .map_err(|_| "directory-unavailable")?;
-    if !response.status().is_success() {
+    // Section 5.5: a 200 is the only answer taken, and no redirect is followed
+    if response.status() != http::StatusCode::OK {
         return Err("directory-unavailable");
     }
     let headers = response.headers().clone();
@@ -1274,7 +1369,7 @@ async fn fetch(origin: &str) -> Result<Directory, &'static str> {
         }
     }
     let keys = directory_keys(&body);
-    debug!("web-bot-auth: {} key(s) from {origin}", keys.len());
+    debug!("web-bot-auth: {} key(s) from {url}", keys.len());
     if keys.is_empty() {
         return Err("directory-unavailable");
     }
@@ -1283,7 +1378,11 @@ async fn fetch(origin: &str) -> Result<Directory, &'static str> {
         "https",
     );
     let proof = directory_proof(&authority, &headers, &body, &keys, now_unix());
-    Ok(Directory { keys, proof })
+    Ok(Directory {
+        keys,
+        proof,
+        keep: keep_for(&headers),
+    })
 }
 
 #[cfg(test)]
@@ -1383,7 +1482,10 @@ mod tests {
         for dictionary_form in [false, true] {
             let h = signed(&pair, &x, now, dictionary_form);
             let req = only(&request(&h, "pqcrypta.com", "/")).unwrap();
-            assert_eq!(req.origin, "https://agent.example");
+            assert_eq!(
+                req.key_set,
+                "https://agent.example/.well-known/http-message-signatures-directory"
+            );
             assert_eq!(
                 verify_with(&req, &keys, now),
                 Outcome::Verified,
@@ -1452,7 +1554,10 @@ mod tests {
     fn headers_that_cannot_be_read_are_unverifiable() {
         let h = headers(&[("signature-agent", r#""https://agent.example""#)]);
         let err = only(&request(&h, "pqcrypta.com", "/")).unwrap_err();
-        assert_eq!((err.host.as_str(), err.why), ("agent.example", "malformed"));
+        assert_eq!(
+            (err.identity.as_str(), err.why),
+            ("agent.example", "malformed")
+        );
         assert!(parse(&request(&http::HeaderMap::new(), "pqcrypta.com", "/")).is_empty());
         let plain = headers(&[
             ("signature-agent", r#""http://agent.example""#),
@@ -1481,10 +1586,10 @@ mod tests {
 
     #[test]
     fn the_may_2025_draft_s_bare_agent_is_read() {
-        for (sent, origin) in [
-            ("signer.example.com", "https://signer.example.com"),
-            ("https://signer.example.com", "https://signer.example.com"),
-            ("https://signer.example.com/", "https://signer.example.com"),
+        for (sent, identity) in [
+            ("signer.example.com", "signer.example.com"),
+            ("https://signer.example.com", "signer.example.com"),
+            ("https://signer.example.com/", "signer.example.com"),
         ] {
             let h = headers(&[
                 ("signature-agent", sent),
@@ -1495,7 +1600,12 @@ mod tests {
                 ("signature", "sig1=:AA==:"),
             ]);
             let req = only(&request(&h, "pqcrypta.com", "/")).unwrap();
-            assert_eq!(req.origin, origin, "{sent}");
+            assert_eq!(req.identity, identity, "{sent}");
+            assert_eq!(
+                req.key_set,
+                format!("https://{identity}{WELL_KNOWN}"),
+                "{sent}"
+            );
             assert_eq!(req.detail.form, Some("bare"));
             // The covered value is the field as sent
             assert!(
@@ -1518,7 +1628,7 @@ mod tests {
         ]);
         let err = only(&request(&h, "pqcrypta.com", "/")).unwrap_err();
         assert_eq!(
-            (err.host.as_str(), err.why),
+            (err.identity.as_str(), err.why),
             ("agent.example", "agent-not-signed")
         );
         // A member with parameters is ignored (section 5.2.1)
@@ -1565,7 +1675,7 @@ mod tests {
         let one = all[0].as_ref().unwrap();
         let two = all[1].as_ref().unwrap();
         assert_eq!(
-            (one.host.as_str(), two.host.as_str()),
+            (one.identity.as_str(), two.identity.as_str()),
             ("one.example", "two.example")
         );
         assert_eq!(
@@ -1723,7 +1833,7 @@ mod tests {
                 ("signature", v.signature),
             ]);
             let req = only(&request(&h, "example.com", "/")).unwrap();
-            assert_eq!(req.origin, "https://signature-agent.test");
+            assert_eq!(req.identity, "signature-agent.test");
             assert_eq!(
                 verify_with(&req, keys, v.created),
                 Outcome::Verified,
@@ -1803,5 +1913,104 @@ mod tests {
         for public in ["104.16.132.229", "2606:4700::6810:84e5", "8.8.8.8"] {
             assert!(is_public(public.parse().unwrap()), "{public}");
         }
+    }
+
+    #[test]
+    fn a_member_names_a_key_set_fetched_as_given_and_identified_by_its_url() {
+        // Draft -01 section 5.5: the member is the JWK Set's URL; its query
+        // is no part of who the agent is
+        assert_eq!(
+            agent_of("https://Agent.Example:443/keys/jwks.json?v=2#x"),
+            Some(Agent {
+                key_set: "https://agent.example/keys/jwks.json?v=2".into(),
+                identity: "agent.example/keys/jwks.json".into(),
+            })
+        );
+        // A bare origin, as earlier deployments send, and the well-known
+        // path itself: the host's key directory, and the host
+        for named in [
+            "https://agent.example",
+            "https://agent.example/",
+            "https://agent.example?x=1",
+            "https://agent.example/.well-known/http-message-signatures-directory",
+        ] {
+            assert_eq!(
+                agent_of(named),
+                Some(Agent {
+                    key_set: format!("https://agent.example{WELL_KNOWN}"),
+                    identity: "agent.example".into(),
+                }),
+                "{named}"
+            );
+        }
+        assert_eq!(
+            agent_of("https://agent.example:8443/k.json").map(|a| a.identity),
+            Some("agent.example:8443/k.json".into())
+        );
+        assert_eq!(agent_of("http://agent.example/k.json"), None);
+        assert_eq!(agent_of("https://user@agent.example/k.json"), None);
+        assert_eq!(agent_of("https:///k.json"), None);
+    }
+
+    #[test]
+    fn a_key_set_is_kept_as_long_as_its_answer_says_within_bounds() {
+        let with = |v: &str| {
+            let mut h = http::HeaderMap::new();
+            h.insert(http::header::CACHE_CONTROL, v.parse().unwrap());
+            keep_for(&h)
+        };
+        assert_eq!(keep_for(&http::HeaderMap::new()), KEEP);
+        assert_eq!(with("public, max-age=86400"), Duration::from_hours(24));
+        assert_eq!(with("max-age=604800"), MAX_KEEP);
+        assert_eq!(with("max-age=10"), MIN_KEEP);
+        assert_eq!(with("no-store"), MIN_KEEP);
+    }
+
+    #[test]
+    fn a_key_set_that_stops_answering_still_checks_with_the_keys_it_gave() {
+        let (pair, x) = keypair();
+        let now = now_unix();
+        let h = signed(&pair, &x, now, true);
+        let req = only(&request(&h, "pqcrypta.com", "/")).unwrap();
+        let verifier = Verifier::new();
+        let key_set = req.key_set.clone();
+        verifier.last_good.insert(
+            key_set.clone(),
+            (
+                Arc::new(Directory {
+                    keys: ed25519_directory(&x),
+                    proof: "no-proof",
+                    keep: KEEP,
+                }),
+                Instant::now(),
+            ),
+        );
+        verifier.directories.insert(
+            key_set,
+            Entry::Failed("directory-unavailable", Instant::now()),
+        );
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&said);
+        verifier.check(
+            req.clone(),
+            Box::new(move |signal, _| into.lock().push(signal)),
+        );
+        assert_eq!(
+            *said.lock(),
+            ["bot-auth:verified:agent.example".to_string()]
+        );
+        // With nothing held, the failure is the outcome
+        let bare = Verifier::new();
+        bare.directories.insert(
+            req.key_set.clone(),
+            Entry::Failed("directory-unavailable", Instant::now()),
+        );
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&said);
+        bare.check(req, Box::new(move |signal, _| into.lock().push(signal)));
+        assert_eq!(
+            *said.lock(),
+            ["bot-auth:unverifiable:agent.example:directory-unavailable".to_string()]
+        );
     }
 }

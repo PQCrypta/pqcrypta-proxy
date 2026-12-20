@@ -2976,7 +2976,7 @@ impl SecurityState {
                     );
                 }
                 Ok(req) => {
-                    let probe = format!("bot-auth:{}", req.host);
+                    let probe = format!("bot-auth:{}", req.identity);
                     if self.first_sighting(view.ip, &probe) {
                         let audit = self.audit_logger.clone();
                         let (ip, path) = (view.ip.to_string(), view.path.to_string());

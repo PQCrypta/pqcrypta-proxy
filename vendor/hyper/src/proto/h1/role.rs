@@ -117,6 +117,14 @@ fn is_complete_fast(bytes: &[u8], prev_len: usize) -> bool {
     false
 }
 
+/// Whether a head has a line ended by LF alone, not CRLF.
+#[cfg(feature = "server")]
+fn has_bare_line_feed(head: &[u8]) -> bool {
+    head.iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\n' && (i == 0 || head[i - 1] != b'\r'))
+}
+
 pub(super) fn encode_headers<T>(
     enc: Encode<'_, T::Outgoing>,
     dst: &mut Vec<u8>,
@@ -184,6 +192,14 @@ impl Http1Transaction for Server {
                         if parsed_len > max_header_size {
                             return Err(Parse::TooLarge);
                         }
+                    }
+                    // RFC 9112 section 2.2: the head's lines end in CRLF, and a
+                    // recipient MAY take a bare LF for one. pqcrypta-proxy does
+                    // not: no conforming sender sends one, and a line two
+                    // parsers read two ways is one request read as two.
+                    if has_bare_line_feed(&bytes[..parsed_len]) {
+                        debug!("request head with a bare LF line ending, bad request");
+                        return Err(Parse::bare_line_feed());
                     }
                     len = parsed_len;
                     let uri = req.path.expect("httparse completed");
@@ -357,7 +373,13 @@ impl Http1Transaction for Server {
         }
 
         if is_te && is_cl {
-            keep_alive = false;
+            // RFC 9112 section 6.1: a server MAY reject a request that carries
+            // both, or process it by its Transfer-Encoding alone and close the
+            // connection after. pqcrypta-proxy rejects it: no conforming client
+            // sends both (section 6.2: a sender MUST NOT), and what reaches the
+            // proxy's firewall is then never a request framed two ways.
+            debug!("request with both transfer-encoding and content-length, bad request");
+            return Err(Parse::transfer_encoding_unexpected());
         }
 
         let mut extensions = http::Extensions::default();
@@ -2092,32 +2114,27 @@ mod tests {
             DecodedLength::new(10)
         );
 
-        // transfer-encoding and content-length = chunked
-        let msg = parse(
+        // transfer-encoding and content-length together: refused, in either
+        // order (pqcrypta-proxy; RFC 9112 section 6.1 lets a server reject it)
+        parse_err(
             "\
              POST / HTTP/1.1\r\n\
              content-length: 10\r\n\
              transfer-encoding: chunked\r\n\
              \r\n\
              ",
+            "transfer-encoding and content-length",
         );
-        assert_eq!(msg.decode, DecodedLength::CHUNKED);
-        assert!(!msg.head.headers.contains_key(header::CONTENT_LENGTH));
-        assert!(!msg.keep_alive);
-
-        let msg = parse(
+        parse_err(
             "\
              POST / HTTP/1.1\r\n\
              transfer-encoding: chunked\r\n\
              content-length: 10\r\n\
              \r\n\
              ",
+            "transfer-encoding, then content-length",
         );
-        assert_eq!(msg.decode, DecodedLength::CHUNKED);
-        assert!(!msg.head.headers.contains_key(header::CONTENT_LENGTH));
-        assert!(!msg.keep_alive);
-
-        let msg = parse(
+        parse_err(
             "\
              POST / HTTP/1.1\r\n\
              transfer-encoding: gzip\r\n\
@@ -2125,12 +2142,11 @@ mod tests {
              transfer-encoding: chunked\r\n\
              \r\n\
              ",
+            "content-length between two transfer-encodings",
         );
-        assert_eq!(msg.decode, DecodedLength::CHUNKED);
-        assert!(!msg.head.headers.contains_key(header::CONTENT_LENGTH));
-        assert!(!msg.keep_alive);
 
-        let msg = parse(
+        // ... a keep-alive request too (it would have been closed after)
+        parse_err(
             "\
              POST / HTTP/1.1\r\n\
              connection: keep-alive\r\n\
@@ -2138,10 +2154,8 @@ mod tests {
              transfer-encoding: chunked\r\n\
              \r\n\
              ",
+            "keep-alive with transfer-encoding and content-length",
         );
-        assert_eq!(msg.decode, DecodedLength::CHUNKED);
-        assert!(!msg.head.headers.contains_key(header::CONTENT_LENGTH));
-        assert!(!msg.keep_alive);
 
         // multiple content-lengths of same value are fine
         assert_eq!(
@@ -3385,11 +3399,37 @@ mod tests {
 
     #[cfg(feature = "server")]
     #[test]
-    fn test_parse_accepts_lf_crlf_terminator() {
-        // The full parser (httparse) accepts a bare-LF line ending followed
-        // by a CRLF blank line as the end of the head, so the partial-read
-        // fast path must recognize it too.
-        let mut bytes = BytesMut::from("GET / HTTP/1.1\r\na: b\n\r\n");
+    fn test_parse_refuses_bare_lf() {
+        // The partial-read fast path recognizes a head ended by a bare LF
+        // (above), so the full parse runs on it, and refuses it
+        // (pqcrypta-proxy: RFC 9112 section 2.2 lets a recipient refuse a
+        // bare LF), rather than leaving the connection waiting.
+        for head in [
+            "GET / HTTP/1.1\r\na: b\n\r\n",
+            "GET / HTTP/1.1\na: b\n\n",
+            "GET / HTTP/1.1\r\nHost: a\r\nX: y\n\r\n",
+        ] {
+            let mut bytes = BytesMut::from(head);
+            let parsed = Server::parse(
+                &mut bytes,
+                ParseContext {
+                    cached_headers: &mut None,
+                    req_method: &mut None,
+                    h1_parser_config: Default::default(),
+                    h1_max_headers: None,
+                    h1_max_header_size: None,
+                    preserve_header_case: false,
+                    #[cfg(feature = "ffi")]
+                    preserve_header_order: false,
+                    h09_responses: false,
+                    #[cfg(feature = "client")]
+                    on_informational: &mut None,
+                },
+            );
+            assert!(parsed.is_err(), "{head:?} must be refused");
+        }
+        // Every line ended by CRLF parses as before
+        let mut bytes = BytesMut::from("GET / HTTP/1.1\r\na: b\r\n\r\n");
         Server::parse(
             &mut bytes,
             ParseContext {
