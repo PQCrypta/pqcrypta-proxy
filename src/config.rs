@@ -7051,6 +7051,38 @@ mod tests {
         }
     }
 
+    /// `--validate` (and a reload) refuses a configuration whose CRS rule set
+    /// does not load: a directive the parser refuses, or no entry file. One
+    /// that loads is not refused for its CRS.
+    #[test]
+    fn a_crs_that_does_not_load_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("main.conf");
+        let mut config = ProxyConfig::default();
+        config.waf.enabled = true;
+        config.waf.crs.enabled = true;
+        config.waf.crs.mode = "detect".into();
+        config.waf.crs.entry = entry.to_str().unwrap().into();
+        std::fs::write(&entry, "SecRuleEngine On\nSecArgumentsLimit many\n").unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("waf.crs.entry") && err.contains("SecArgumentsLimit"),
+            "{err}"
+        );
+        config.waf.crs.entry = dir.path().join("absent.conf").to_str().unwrap().into();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("waf.crs.entry"), "{err}");
+        config.waf.crs.entry = entry.to_str().unwrap().into();
+        std::fs::write(
+            &entry,
+            "SecRuleEngine On\nSecRule REQUEST_HEADERS:User-Agent \"@contains nikto\" \"id:913100,phase:1,deny,status:403\"\n",
+        )
+        .unwrap();
+        if let Err(e) = config.validate() {
+            assert!(!e.to_string().contains("waf.crs"), "{e}");
+        }
+    }
+
     #[test]
     fn set_cookie_policy_matches_attributes_by_name() {
         let mut r = route(None, Some("/"), None, None, 1);
