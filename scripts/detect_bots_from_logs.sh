@@ -363,7 +363,10 @@ blocked AS (
     ON CONFLICT (ip_address) DO UPDATE
     SET blocked_requests = COALESCE(security_blocklist.blocked_requests, 0) + 1,
         last_seen = NOW(),
-        is_active = (security_blocklist.whitelist_override IS NOT TRUE),
+        -- An operator's exemption stands, and their release stands for a day
+        is_active = (security_blocklist.whitelist_override IS NOT TRUE
+                     AND (security_blocklist.unblocked_at IS NULL
+                          OR security_blocklist.unblocked_at < NOW() - INTERVAL '24 hours')),
         expires_at = CASE
             WHEN security_blocklist.expires_at IS NULL THEN NULL
             ELSE GREATEST(security_blocklist.expires_at, EXCLUDED.expires_at)
