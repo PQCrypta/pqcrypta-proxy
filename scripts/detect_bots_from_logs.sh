@@ -22,6 +22,9 @@
 # SEC-A09: Runs as pqcrypta_user (least-privilege) instead of the postgres superuser.
 
 ACCESS_LOG="/var/log/pqcrypta-proxy/access.log"
+# Which of its 200s were decoys (edge_probes.py)
+AUDIT_LOG="/var/log/pqcrypta-proxy/audit.log"
+HERE=$(dirname "$(readlink -f "$0")")
 DB_NAME="pqcrypta"
 DB_USER="pqcrypta_user"
 DB_HOST="localhost"
@@ -148,13 +151,27 @@ LAST_BYTE=${LAST_BYTE:-0}
 
 CURRENT_INODE=$(stat -c%i "${ACCESS_LOG}" 2>/dev/null || echo "")
 CURRENT_SIZE=$(stat -c%s "${ACCESS_LOG}" 2>/dev/null || echo "0")
-: > "${TEMP_DIR}/new_lines.txt"
+
+# Nothing is read before the database answers: what this run cannot record,
+# the next one reads again
+if ! psql -h "${DB_HOST}" -U "${DB_USER}" -d "${DB_NAME}" -q -t -A -c 'SELECT 1' >/dev/null; then
+    log "The database does not answer; the log is read from the same place next run"
+    exit 1
+fi
+
+# read_probes LOG START END: the refused requests between two offsets, added to
+# all_probes.tsv (edge_probes.py); prints where the last whole line ended
+read_probes() {
+    "${HERE}/edge_probes.py" "$1" "$2" "$3" "${TEMP_DIR}/all_probes.tsv" "${AUDIT_LOG}.1" "${AUDIT_LOG}"
+}
+: > "${TEMP_DIR}/all_probes.tsv"
 
 if [ -n "${LAST_INODE}" ] && [ "${LAST_INODE}" != "${CURRENT_INODE}" ]; then
     # Rotated since the last run: the rest of the rotated log first (if it is
     # the file the last run read), then the new one from its start
     if [ "$(stat -c%i "${ACCESS_LOG}.1" 2>/dev/null)" = "${LAST_INODE}" ]; then
-        tail -c "+$((LAST_BYTE + 1))" "${ACCESS_LOG}.1" >> "${TEMP_DIR}/new_lines.txt" 2>/dev/null || true
+        read_probes "${ACCESS_LOG}.1" "${LAST_BYTE}" "$(stat -c%s "${ACCESS_LOG}.1")" >/dev/null \
+            || { log "access.log.1 could not be read"; exit 1; }
         log "Log rotated: finished access.log.1 from byte ${LAST_BYTE}"
     fi
     LAST_BYTE=0
@@ -164,75 +181,33 @@ elif [ "${CURRENT_SIZE}" -lt "${LAST_BYTE}" ]; then
 fi
 
 BYTES_TO_PROCESS=$((CURRENT_SIZE - LAST_BYTE))
-if [ "${BYTES_TO_PROCESS}" -le 0 ] && [ ! -s "${TEMP_DIR}/new_lines.txt" ]; then
-    printf '%s %s\n' "${CURRENT_INODE}" "${CURRENT_SIZE}" > "${STATE_FILE}"
+log "Processing ${BYTES_TO_PROCESS} bytes (from byte ${LAST_BYTE} to ${CURRENT_SIZE})"
+
+# ---------------------------------------------------------------------------
+# Honeypot feed: a probe the proxy's WAF refuses never reaches the API's own
+# traps. Every refused request, those answered with a decoy included, is
+# matched against the honeypot_endpoints catalog and recorded in
+# honeypot_interactions (dashboard intelligence) and security_blocklist
+# (persistent enforcement), skipping whitelisted addresses. Each row carries
+# the request's own time: a hit is recorded when it happened, not when this
+# run read it, up to five minutes later.
+# ---------------------------------------------------------------------------
+READ_TO=$(read_probes "${ACCESS_LOG}" "${LAST_BYTE}" "${CURRENT_SIZE}") \
+    || { log "The access log could not be read"; exit 1; }
+
+if [ "${READ_TO}" -eq "${LAST_BYTE}" ] && [ ! -s "${TEMP_DIR}/all_probes.tsv" ]; then
+    printf '%s %s\n' "${CURRENT_INODE}" "${READ_TO}" > "${STATE_FILE}"
     log "No new data to process"
     exit 0
 fi
 
-log "Processing ${BYTES_TO_PROCESS} bytes (from byte ${LAST_BYTE} to ${CURRENT_SIZE})"
-
-# Extract new data once; both the suspicious-pattern pass and the honeypot
-# feed below consume the same slice
-tail -c "+$((LAST_BYTE + 1))" "${ACCESS_LOG}" >> "${TEMP_DIR}/new_lines.txt" 2>/dev/null || true
-
-# ---------------------------------------------------------------------------
-# Honeypot feed: the proxy WAF blocks scanner probes at the edge, so they never
-# reach the API's honeypot middleware anymore. Match every new request against
-# the honeypot_endpoints catalog and record hits in honeypot_interactions
-# (dashboard intelligence) + security_blocklist (persistent enforcement),
-# skipping whitelisted IPs.
-# ---------------------------------------------------------------------------
-# Parse combined log format into TAB-separated: ip method path query ua host
-# at, the last the request's own time as the log line has it
-# (19/Dec/2026:00:42:27 -0600): a hit is recorded when it happened, not when
-# this run read it, up to five minutes later
-awk '
-BEGIN { FS = "\"" }
-{
-    n = split($1, pre, " ");
-    ip = pre[1];
-    if (ip !~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ && ip !~ /^[0-9a-fA-F:]+$/) next;
-    if (ip == "127.0.0.1" || ip == "::1") next;
-    at = substr(pre[4], 2) " " substr(pre[5], 1, length(pre[5]) - 1);
-    if (at !~ /^[0-9][0-9]\/[A-Z][a-z][a-z]\/[0-9][0-9][0-9][0-9]:[0-9][0-9]:[0-9][0-9]:[0-9][0-9] [-+][0-9][0-9][0-9][0-9]$/) next;
-
-    split($2, req, " ");
-    method = req[1]; path = req[2];
-    if (method !~ /^[A-Z]+$/ || path !~ /^\//) next;
-
-    qs = "";
-    qpos = index(path, "?");
-    if (qpos > 0) { qs = substr(path, qpos + 1); path = substr(path, 1, qpos - 1); }
-
-    # Paths every legitimate crawler/browser requests blindly — a 404 on these
-    # is normal traffic, not a probe, even though they sit in the honeypot catalog
-    if (path == "/robots.txt" || path == "/favicon.ico" || path == "/sitemap.xml") next;
-
-    # Only failed requests are probe candidates — a 2xx/3xx means the path
-    # legitimately exists on that host (e.g. /images/... on the main site)
-    split($3, st, " ");
-    status = st[1] + 0;
-    if (status < 400) next;
-
-    ua = (NF >= 6) ? $6 : "";
-    # The Host the proxy wrote: at its place at the end of the line, before
-    # time=. The logger writes a quote inside a field as \x22, so the fields
-    # before it are read as fields.
-    host = "";
-    if (match($0, / host="[^"]*" time=[0-9]+ms/)) {
-        host = substr($0, RSTART + 7);
-        host = substr(host, 1, index(host, "\"") - 1);
-    }
-
-    # Cut to length first, then escaped for COPY text format, so a cut never
-    # falls inside an escape
-    path = substr(path, 1, 500); qs = substr(qs, 1, 500); ua = substr(ua, 1, 500); host = substr(host, 1, 255);
-    gsub(/\\/, "\\\\", path); gsub(/\\/, "\\\\", qs); gsub(/\\/, "\\\\", ua); gsub(/\\/, "\\\\", host);
-    gsub(/\t/, " ", path); gsub(/\t/, " ", qs); gsub(/\t/, " ", ua); gsub(/\t/, " ", host);
-
-    print ip "\t" method "\t" path "\t" qs "\t" ua "\t" host "\t" at;
-}' "${TEMP_DIR}/new_lines.txt" > "${TEMP_DIR}/all_probes.tsv" 2>/dev/null || true
+# What PostgreSQL refused: said, and the run fails, so a feed that stopped
+# writing is not read as a quiet day
+REFUSED=0
+refused() {
+    REFUSED=$((REFUSED + 1))
+    log "NOT RECORDED: $1"
+}
 
 # Our own servers' requests are neither probes nor suspicious, and a honeypot
 # ban already on one is lifted.
@@ -294,7 +269,7 @@ PROBE_LINES=$(wc -l < "${TEMP_DIR}/probes.tsv" 2>/dev/null || echo "0")
 if [ "${PROBE_LINES}" -gt 0 ]; then
     # NOTE: \copy performs no psql variable interpolation, so the TSV path is
     # the literal TEMP_DIR value (constant defined at the top of this script)
-    HONEYPOT_HITS=$(psql -h "${DB_HOST}" -U "${DB_USER}" -d "${DB_NAME}" -q -t -A << 'ENDSQL' || echo "0"
+    HONEYPOT_HITS=$(psql -h "${DB_HOST}" -U "${DB_USER}" -d "${DB_NAME}" -q -t -A -v ON_ERROR_STOP=1 << 'ENDSQL'
 CREATE TEMP TABLE edge_probes (ip text, method text, path text, qs text, ua text, host text, at text);
 \copy edge_probes FROM '/run/pqcrypta-bot-detect/probes.tsv' WITH (FORMAT text)
 
@@ -315,6 +290,9 @@ WITH matched AS (
                OR (p.host ~ '^api[0-9]*\.pqcrypta\.com$'
                    AND p.path LIKE endpoint_path || '%'
                    AND endpoint_path LIKE '%/'))
+        -- The most specific entry, as the API matches: the path itself, then
+        -- the deepest directory
+        ORDER BY (p.path = endpoint_path) DESC, length(endpoint_path) DESC
         LIMIT 1
     ) h
     WHERE NOT EXISTS (
@@ -322,6 +300,16 @@ WITH matched AS (
         WHERE w.is_active = true
           AND (w.ip_address = p.ip::inet
                OR (w.ip_range IS NOT NULL AND w.ip_range >>= p.ip::inet))
+    )
+    -- A trap the API answered it recorded itself (api_trap), with the path as
+    -- asked for, and banned where that is due: not a second hit
+    AND NOT EXISTS (
+        SELECT 1 FROM honeypot_interactions a
+        WHERE a.honeypot_type = 'api_trap'
+          AND a.ip_address = p.ip::inet
+          AND a.interaction_data ->> 'path' = p.path
+          AND a.created_at BETWEEN to_timestamp(p.at, 'DD/Mon/YYYY:HH24:MI:SS TZHTZM')::timestamp - interval '2 seconds'
+                               AND to_timestamp(p.at, 'DD/Mon/YYYY:HH24:MI:SS TZHTZM')::timestamp + interval '3 seconds'
     )
 ),
 logged AS (
@@ -375,10 +363,10 @@ blocked AS (
 )
 SELECT COUNT(*) FROM logged;
 ENDSQL
-)
+) || refused "the honeypot feed's hits and bans (${PROBE_LINES} refused requests read)"
     HONEYPOT_HITS=$(printf '%s' "${HONEYPOT_HITS}" | tr -dc '0-9')
     [ -n "${HONEYPOT_HITS}" ] && [ "${HONEYPOT_HITS}" -gt 0 ] && \
-        log "Honeypot feed: recorded ${HONEYPOT_HITS} edge-blocked probe(s)"
+        log "Honeypot feed: recorded ${HONEYPOT_HITS} probe(s) refused at the edge"
 
     # -----------------------------------------------------------------------
     # bot_ip_tracking feed: the threat dashboard's stats / top-threats /
@@ -392,7 +380,7 @@ ENDSQL
     # -----------------------------------------------------------------------
     if [ -s "${CREDENTIALS}/BOT_THREAT_INGEST_KEY" ]; then
         INGEST_COUNT=$(python3 - <<'PYEOF' || echo 0
-import os, re, json, urllib.request
+import os, re, sys, json, urllib.request
 from datetime import datetime
 
 TSV = "/run/pqcrypta-bot-detect/probes.tsv"
@@ -407,7 +395,7 @@ PAT = re.compile(r"wp-admin|wp-login|wp-content|wp-includes|xmlrpc|\.env|\.git|\
                  r"install\.php|/admin|/manager|actuator|jolokia|eval-stdin|/\.\.|passwd|"
                  r"union.*select|/vendor/|composer\.|\.htaccess|id_rsa|/cgi-bin|/boaform", re.I)
 
-sent = 0
+sent = failed = 0
 cap = 300
 try:
     with open(TSV, encoding="utf-8", errors="replace") as fh:
@@ -430,7 +418,7 @@ try:
                 "ip_address": ip,
                 "user_agent": ua or "-",
                 "request_path": path[:500],
-                "request_method": (method or "GET")[:10],
+                "request_method": method or "GET",
                 "query_string": (qs or None),
                 "referer": None,
                 "target_domain": host or "",
@@ -444,10 +432,12 @@ try:
             try:
                 urllib.request.urlopen(req, timeout=5).read()
                 sent += 1
-            except Exception:
-                pass
+            except OSError:
+                failed += 1
 except FileNotFoundError:
     pass
+if failed:
+    print(f"bot_ip_tracking feed: {failed} probe(s) the API did not take", file=sys.stderr)
 print(sent)
 PYEOF
 )
@@ -492,7 +482,7 @@ if [ "${SUSPICIOUS_COUNT}" -gt 0 ]; then
             -v "ip=${ip}" \
             -v "path=${SAMPLE_PATH}" \
             -v "count=${count}" \
-            << 'ENDSQL' 2>/dev/null || true
+            -v ON_ERROR_STOP=1 << 'ENDSQL' || refused "the detection of ${ip}"
 INSERT INTO proxy_detections (ip_address, path, method, detection_type, blocked, request_count, timestamp)
 VALUES (:'ip', :'path', 'GET', 'suspicious_path', true, :count::int, NOW());
 ENDSQL
@@ -510,7 +500,7 @@ ENDSQL
                 -v "reason=${REASON}" \
                 -v "threat=${THREAT_LEVEL}" \
                 -v "count=${count}" \
-                << 'ENDSQL' 2>/dev/null || true
+                -v ON_ERROR_STOP=1 << 'ENDSQL' || refused "the block of ${ip}"
 INSERT INTO bot_blocklist (ip_address, reason, detection_source, threat_level, request_count, expires_at)
 VALUES (:'ip', :'reason', 'proxy', :'threat', :count::int, NOW() + INTERVAL '24 hours')
 ON CONFLICT (ip_address) DO UPDATE
@@ -533,10 +523,11 @@ ENDSQL
     log "Processed ${UNIQUE_IPS} unique IPs, blocked ${BLOCKED_IPS}"
 fi
 
-# Where this run stopped
-printf '%s %s\n' "${CURRENT_INODE}" "${CURRENT_SIZE}" > "${STATE_FILE}"
+# Where this run stopped: the end of the last whole line it read
+printf '%s %s\n' "${CURRENT_INODE}" "${READ_TO}" > "${STATE_FILE}"
 
 # Cleanup
 rm -f "${TEMP_DIR}/suspicious.txt" "${TEMP_DIR}/ip_counts.txt" "${TEMP_DIR}/all_probes.tsv" "${TEMP_DIR}/crawlers.txt"
 
+[ "${REFUSED}" -eq 0 ] || { log "${REFUSED} write(s) refused"; exit 1; }
 log "Bot detection complete"

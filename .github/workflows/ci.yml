@@ -557,7 +557,7 @@ jobs:
   # against its published digest, following what each one sources
   # (.shellcheckrc). The pentest configuration template, config.demo.sh, is
   # only ever sourced, so it is read through the scripts that source it, where
-  # its settings are used.
+  # its settings are used. Then the unit tests of what a script calls.
   shellcheck:
     name: ShellCheck
     runs-on: ubuntu-latest
@@ -583,6 +583,8 @@ jobs:
             case "$f" in *.sh) echo "$f"; continue ;; esac
             head -1 "$f" | grep -qE '^#!(/bin/(ba)?sh|/usr/bin/env (ba)?sh)' && echo "$f"
           done | xargs -r shellcheck
+      - name: The access-log reader's parser
+        run: python3 -m unittest discover -v -s scripts
 
   # =============================================================================
   # Workflow security
