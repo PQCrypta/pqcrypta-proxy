@@ -176,7 +176,8 @@ fn retry_then_use_token() {
 fn use_token_then_retry() {
     let _guard = subscribe();
     let mut pair = Pair::default();
-    let client_config = client_config();
+    // One `Incoming` per attempt: the ClientHello fits one datagram
+    let client_config = super::util::client_config_one_datagram();
     let (client_ch, _server_ch) = pair.connect_with(client_config.clone());
     pair.client
         .connections

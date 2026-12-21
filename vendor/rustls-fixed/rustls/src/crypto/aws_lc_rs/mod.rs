@@ -260,39 +260,26 @@ pub mod kx_group {
 /// This does not contain MLKEM768; by default MLKEM768 is only offered
 /// in hybrid with X25519.
 pub static DEFAULT_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
-    #[cfg(feature = "prefer-post-quantum")]
     kx_group::X25519MLKEM768,
+    kx_group::SECP384R1,
     kx_group::X25519,
     kx_group::SECP256R1,
-    kx_group::SECP384R1,
-    #[cfg(not(feature = "prefer-post-quantum"))]
-    kx_group::X25519MLKEM768,
 ];
 
 /// A list of all the key exchange groups supported by this provider.
 pub static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
-    #[cfg(feature = "prefer-post-quantum")]
     kx_group::X25519MLKEM768,
-    #[cfg(feature = "prefer-post-quantum")]
     kx_group::SECP256R1MLKEM768,
-    #[cfg(feature = "prefer-post-quantum")]
     kx_group::SECP384R1MLKEM1024,
-    #[cfg(all(feature = "prefer-post-quantum", feature = "sm2"))]
+    #[cfg(feature = "sm2")]
     kx_group::CURVESM2MLKEM768,
+    kx_group::SECP384R1,
     kx_group::X25519,
     kx_group::SECP256R1,
-    kx_group::SECP384R1,
-    #[cfg(not(feature = "prefer-post-quantum"))]
-    kx_group::X25519MLKEM768,
-    #[cfg(not(feature = "prefer-post-quantum"))]
-    kx_group::SECP256R1MLKEM768,
-    #[cfg(not(feature = "prefer-post-quantum"))]
-    kx_group::SECP384R1MLKEM1024,
-    #[cfg(all(not(feature = "prefer-post-quantum"), feature = "sm2"))]
-    kx_group::CURVESM2MLKEM768,
-    kx_group::MLKEM512,
     kx_group::MLKEM768,
     kx_group::MLKEM1024,
+    // The fork's: NIST level 1, after every other post-quantum group
+    kx_group::MLKEM512,
 ];
 
 #[cfg(feature = "std")]

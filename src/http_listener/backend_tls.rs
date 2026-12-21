@@ -145,15 +145,30 @@ pub fn backend_client_config(
         // server's: the same roots as the non-mTLS case, native plus the
         // configured CA. This used an empty store, so no server certificate
         // could ever verify and mTLS worked only with verification off.
-        ClientConfig::builder()
+        backend_tls_builder()?
             .with_root_certificates(root_store)
             .with_client_auth_cert(certs, key)?
     } else {
-        ClientConfig::builder()
+        backend_tls_builder()?
             .with_root_certificates(root_store)
             .with_no_client_auth()
     };
 
     config.alpn_protocols = alpn;
     Ok(config)
+}
+
+/// A backend connection's TLS, on the provider main.rs installs for the
+/// process (aws-lc-rs: X25519MLKEM768 first), named rather than taken from
+/// the process default, which rustls 0.23.49 deprecates.
+fn backend_tls_builder() -> Result<
+    rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    Ok(
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?,
+    )
 }

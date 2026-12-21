@@ -945,9 +945,10 @@ const KEY_PHASE_BIT: u8 = 0x04;
 
 /// Packet number space identifiers
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) enum SpaceId {
+pub enum SpaceId {
     /// Unprotected packets, used to bootstrap the handshake
     Initial = 0,
+    /// Packets protected with handshake keys
     Handshake = 1,
     /// Application data space, used for 0-RTT and post-handshake/1-RTT packets
     Data = 2,
@@ -1031,16 +1032,19 @@ mod tests {
     #[test]
     fn header_encoding() {
         use crate::Side;
-        use crate::crypto::rustls::{
-            configured_provider, initial_keys, initial_suite_from_provider,
-        };
-        use rustls::quic::Version;
+        use crate::crypto::rustls::{configured_provider, initial_keys};
+        use rustls::{CipherSuite, quic::Version};
         use std::{print, println};
 
         let dcid = ConnectionId::new(&hex!("06b858ec6f80452b"));
         let provider = configured_provider();
 
-        let suite = initial_suite_from_provider(&provider).unwrap();
+        let suite = provider
+            .cipher_suites
+            .iter()
+            .find(|suite| suite.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256)
+            .and_then(|suite| suite.tls13()?.quic_suite())
+            .unwrap();
         let client = initial_keys(Version::V1, dcid, Side::Client, &suite);
         let mut buf = Vec::new();
         let header = Header::Initial(InitialHeader {

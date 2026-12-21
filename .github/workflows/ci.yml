@@ -356,8 +356,13 @@ jobs:
           key: noq-fork
           workspaces: vendor/noq
 
+      # With the features the proxy builds them with (Cargo.toml): aws-lc-rs
+      # and not ring, so what is tested is what serves
       - name: Run noq-proto's and noq's tests
-        run: cargo test --manifest-path vendor/noq/Cargo.toml -p noq-proto -p noq --lib
+        run: >-
+          cargo test --manifest-path vendor/noq/Cargo.toml -p noq-proto -p noq --lib
+          --no-default-features
+          --features noq-proto/rustls,noq-proto/aws-lc-rs,noq-proto/bloom,noq-proto/tracing-log,noq-proto/platform-verifier,noq/runtime-tokio,noq/rustls,noq/aws-lc-rs,noq/bloom,noq/platform-verifier
 
   # The vendored wtransport's tests: the WebTransport client of the examples
   # (speedtest-probe, wt-sessions); the proxy's own WebTransport is the QUIC
@@ -644,7 +649,7 @@ jobs:
         with:
           key: coverage
 
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-llvm-cov
 

@@ -180,10 +180,10 @@ impl fmt::Debug for EndpointConfig {
 #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 impl Default for EndpointConfig {
     fn default() -> Self {
-        #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+        #[cfg(feature = "aws-lc-rs")]
         use aws_lc_rs::hmac;
         use rand::Rng;
-        #[cfg(feature = "ring")]
+        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
         use ring::hmac;
 
         let mut reset_key = [0; 64];

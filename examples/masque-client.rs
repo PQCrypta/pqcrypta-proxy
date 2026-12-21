@@ -78,17 +78,15 @@ async fn main() -> Result<()> {
 
     // ── 1. QUIC connection to the relay ────────────────────────────────
     //
-    // rustls will not pick a provider for you when more than one could apply, and
-    // the resulting panic happens deep inside the first handshake rather than
-    // here, so install it explicitly before anything touches TLS.
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .map_err(|_| anyhow!("a rustls CryptoProvider was already installed"))?;
+    // The provider is named, aws-lc-rs (X25519MLKEM768 first): rustls deprecates
+    // taking the process default (0.23.49).
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let mut tls = rustls::ClientConfig::builder()
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];

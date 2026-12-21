@@ -68,12 +68,23 @@ fn non_zero_length_cids() {
     };
     pair.begin_connect(client_cfg);
     pair.drive();
-    let accept_err = pair
+    let accepted = pair
         .server
         .accepted
         .take()
-        .expect("server didn't try connecting")
-        .expect_err("server did not raise error for connection");
+        .expect("server didn't try connecting");
+    // A ClientHello in one datagram is refused as it is accepted; one in two (a post-quantum
+    // key share) once the second completes the client's transport parameters
+    let accept_err = match accepted {
+        Err(error) => error,
+        Ok(handle) => loop {
+            match pair.server_conn_mut(handle).poll() {
+                Some(Event::ConnectionLost { reason }) => break reason,
+                Some(_) => continue,
+                None => panic!("server did not raise error for connection: {handle:?}"),
+            }
+        },
+    };
     match accept_err {
         crate::ConnectionError::TransportError(error) => {
             assert_eq!(error.code, TransportErrorCode::PROTOCOL_VIOLATION);

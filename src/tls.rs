@@ -3165,10 +3165,12 @@ pub fn build_pqc_provider() -> rustls::crypto::CryptoProvider {
 ///
 /// TLS_AES_128_GCM_SHA256 is not among them. QUIC protects its Initial
 /// packets with AES-128-GCM whatever the handshake agrees (RFC 9001 section
-/// 5.2), and takes that suite on its own ([`quic_server_config`]), so the
-/// handshake's choice and the Initial packets' are separate. It was kept in
-/// the list on the belief that QUIC could not do without it, and ranked last:
-/// a QUIC client offering only AES-128 got it, where TCP refused it.
+/// 5.2), and its config names that suite on its own (`quic_initial`, the
+/// rustls fork's; [`quic_server_config`]), so the handshake's choice and the
+/// Initial packets' are separate. It was kept in the list on the belief that
+/// QUIC could not do without it, and ranked last: a QUIC client offering only
+/// AES-128 got it, where TCP refused it. Upstream rustls (since 0.23.48)
+/// asks for it among the provider's suites, so the fork carries the field.
 fn negotiable_aeads(provider: &mut rustls::crypto::CryptoProvider) {
     provider.cipher_suites.retain(|cs| {
         matches!(
@@ -3184,19 +3186,28 @@ fn negotiable_aeads(provider: &mut rustls::crypto::CryptoProvider) {
     });
 }
 
+/// TLS_AES_128_GCM_SHA256, for a QUIC config's Initial packets alone
+/// (RFC 9001 section 5.2): never among the suites a handshake agrees
+/// ([`negotiable_aeads`]).
+fn quic_initial_suite() -> anyhow::Result<&'static rustls::Tls13CipherSuite> {
+    rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .ok_or_else(|| anyhow::anyhow!("TLS_AES_128_GCM_SHA256 is not a TLS 1.3 suite"))
+}
+
 /// A QUIC server configuration from `config`.
 ///
 /// Initial packets are protected with TLS_AES_128_GCM_SHA256, as RFC 9001
-/// section 5.2 fixes, taken on its own, and the handshake agrees one of
-/// `config`'s suites ([`negotiable_aeads`]).
+/// section 5.2 fixes, named on its own (`quic_initial`), and the handshake
+/// agrees one of `config`'s suites ([`negotiable_aeads`]). The conversion
+/// makes every check a connection would (TLS 1.3, the Initial suite, an early
+/// data limit of 0 or 2^32-1), so a config that fails them is refused here,
+/// not at its first connection.
 pub fn quic_server_config(
-    config: RustlsServerConfig,
+    mut config: RustlsServerConfig,
 ) -> anyhow::Result<quinn::crypto::rustls::QuicServerConfig> {
-    let initial = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
-        .tls13()
-        .and_then(|suite| suite.quic_suite())
-        .ok_or_else(|| anyhow::anyhow!("TLS_AES_128_GCM_SHA256 has no QUIC suite"))?;
-    quinn::crypto::rustls::QuicServerConfig::with_initial(Arc::new(config), initial)
+    config.quic_initial = Some(quic_initial_suite()?);
+    quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(config))
         .map_err(|e| anyhow::anyhow!("failed to build the QUIC config: {e}"))
 }
 
@@ -3206,13 +3217,10 @@ pub fn quic_server_config(
 /// their own, so a client built from [`build_pqc_provider`] offers
 /// AES-256-GCM and ChaCha20 alone.
 pub fn quic_client_config(
-    config: rustls::ClientConfig,
+    mut config: rustls::ClientConfig,
 ) -> anyhow::Result<quinn::crypto::rustls::QuicClientConfig> {
-    let initial = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
-        .tls13()
-        .and_then(|suite| suite.quic_suite())
-        .ok_or_else(|| anyhow::anyhow!("TLS_AES_128_GCM_SHA256 has no QUIC suite"))?;
-    quinn::crypto::rustls::QuicClientConfig::with_initial(Arc::new(config), initial)
+    config.quic_initial = Some(quic_initial_suite()?);
+    quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(config))
         .map_err(|e| anyhow::anyhow!("failed to build the QUIC client config: {e}"))
 }
 

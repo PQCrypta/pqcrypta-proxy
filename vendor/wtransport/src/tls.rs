@@ -605,12 +605,14 @@ pub fn build_native_cert_store() -> RootCertStore {
 }
 
 fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
-    #[cfg(feature = "ring")]
+    // aws-lc-rs where both are enabled: ring's provider has no post-quantum
+    // key exchange
+    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
     {
         rustls::crypto::ring::default_provider()
     }
 
-    #[cfg(not(feature = "ring"))]
+    #[cfg(any(feature = "aws-lc-rs", not(feature = "ring")))]
     {
         rustls::crypto::aws_lc_rs::default_provider()
     }

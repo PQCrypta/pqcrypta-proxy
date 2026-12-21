@@ -1633,6 +1633,13 @@ pub(super) fn client_config() -> ClientConfig {
     ClientConfig::new(Arc::new(client_crypto()))
 }
 
+/// A client whose ClientHello fits one datagram (`client_crypto_one_datagram`), for tests of
+/// what a server decides per `Incoming`: after a stateless Retry, a ClientHello's second datagram
+/// is an `Incoming` of its own
+pub(super) fn client_config_one_datagram() -> ClientConfig {
+    ClientConfig::new(Arc::new(client_crypto_one_datagram(Vec::new())))
+}
+
 pub(super) fn client_config_with_deterministic_pns() -> ClientConfig {
     let mut cfg = ClientConfig::new(Arc::new(client_crypto()));
     let mut transport = TransportConfig::default();
@@ -1672,6 +1679,31 @@ fn client_crypto_inner(
         inner.alpn_protocols = alpn;
     }
 
+    inner.try_into().unwrap()
+}
+
+/// A client whose ClientHello fits one datagram: X25519 its only key share. With the
+/// default provider's post-quantum key share first, a ClientHello takes two, and what is read
+/// off the first datagram alone (`Incoming::decrypt`) holds only part of it
+pub(super) fn client_crypto_one_datagram(alpn: Vec<Vec<u8>>) -> QuicClientConfig {
+    let mut provider = (*configured_provider()).clone();
+    provider
+        .kx_groups
+        .retain(|group| group.name() == rustls::NamedGroup::X25519);
+    let provider = Arc::new(provider);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CERTIFIED_KEY.cert.der().clone()).unwrap();
+    let mut inner = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_webpki_verifier(
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap(),
+        )
+        .with_no_client_auth();
+    inner.enable_early_data = true;
+    inner.alpn_protocols = alpn;
     inner.try_into().unwrap()
 }
 

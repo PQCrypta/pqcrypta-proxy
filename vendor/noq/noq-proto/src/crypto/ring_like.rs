@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
-#[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+#[cfg(feature = "aws-lc-rs")]
 use aws_lc_rs::{aead, hkdf, hmac};
-#[cfg(feature = "ring")]
+#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring::{aead, hkdf, hmac};
 
 use crate::crypto::{self, CryptoError};

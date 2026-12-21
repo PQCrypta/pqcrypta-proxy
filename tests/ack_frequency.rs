@@ -87,10 +87,14 @@ fn server_endpoint(ack_frequency: bool) -> (Endpoint, u16) {
     let key_der =
         rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
 
-    let crypto = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
+    let crypto = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
     let mut server_config =
         ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(crypto).unwrap()));
     server_config.transport = transport(ack_frequency);
@@ -101,8 +105,10 @@ fn server_endpoint(ack_frequency: bool) -> (Endpoint, u16) {
 }
 
 fn client_endpoint(ack_frequency: bool) -> Endpoint {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let crypto = rustls::ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(SkipVerify(provider)))
         .with_no_client_auth();
@@ -118,9 +124,6 @@ fn client_endpoint(ack_frequency: bool) -> Endpoint {
 /// Drive a short bidirectional exchange and return the `ACK_FREQUENCY` frames
 /// each side received.
 async fn run_exchange(ack_frequency: bool) -> (u64, u64) {
-    // rustls needs a process-level crypto provider before any config is built.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let (server, port) = server_endpoint(ack_frequency);
 
     let server_task = tokio::spawn(async move {

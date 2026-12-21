@@ -1,8 +1,8 @@
 #![cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
 
-#[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+#[cfg(feature = "aws-lc-rs")]
 use rustls::crypto::aws_lc_rs::default_provider;
-#[cfg(feature = "ring")]
+#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use rustls::crypto::ring::default_provider;
 use testresult::TestResult;
 use tokio_stream::StreamExt;

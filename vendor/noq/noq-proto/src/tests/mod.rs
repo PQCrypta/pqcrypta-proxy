@@ -9,12 +9,12 @@ use core::{
 };
 
 use assert_matches::assert_matches;
-#[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+#[cfg(feature = "aws-lc-rs")]
 use aws_lc_rs::hmac;
 use bytes::{Bytes, BytesMut};
 use hex_literal::hex;
 use rand::Rng;
-#[cfg(feature = "ring")]
+#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring::hmac;
 use rustls::{
     AlertDescription, RootCertStore,
@@ -1152,11 +1152,11 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
     // caller sets the server limit to 4000 bytes
     // the client writes 8000 bytes
     const CLIENT_WRITES: usize = 8000;
-    // this gets split across 8 packets
-    // the first packet is stored in the Incoming
+    // this gets split across 8 packets, sent with the ClientHello
+    // the first datagram is stored in the Incoming
     // the next three are incoming-buffered, bringing the incoming buffer size to 3600 bytes
-    // the last four are dropped due to the buffering limit and must be retransmitted
-    const EXPECTED_DROPPED: u64 = 4;
+    // the rest are dropped due to the buffering limit and must be retransmitted
+    const BUFFERED: u64 = 4;
 
     let _guard = subscribe();
 
@@ -1194,6 +1194,8 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
     pair.client_send(client_ch, s)
         .write(&vec![0; CLIENT_WRITES])
         .unwrap();
+    pair.drive_client();
+    let expected_dropped = pair.server.inbound.len() as u64 - BUFFERED;
     pair.drive();
     info!("accepting connection");
     let incoming = pair.server.waiting_incoming.pop().unwrap();
@@ -1252,7 +1254,7 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
             .path_stats(PathId::ZERO)
             .unwrap()
             .lost_packets,
-        EXPECTED_DROPPED
+        expected_dropped
     );
 }
 
@@ -1366,7 +1368,8 @@ fn incoming_alpns() {
         IncomingConnectionBehavior::Accept
     });
 
-    let client_config = ClientConfig::new(Arc::new(client_crypto_with_alpn(client_alpns)));
+    // Read off the first datagram alone, best effort: the ClientHello must fit it
+    let client_config = ClientConfig::new(Arc::new(util::client_crypto_one_datagram(client_alpns)));
     pair.begin_connect(client_config);
     pair.drive();
     pair.server.assert_accept();
@@ -3524,17 +3527,19 @@ fn server_can_send_3_inital_packets() {
 
     let (cert, key) = big_cert_and_key();
     let mut server = server_config_with_cert(cert.clone(), key);
-    server.transport_config(transport);
-    let client = client_config_with_certs(vec![cert]);
+    server.transport_config(transport.clone());
+    let mut client = client_config_with_certs(vec![cert]);
+    client.transport_config(transport);
     let mut pair = Pair::new(Default::default(), server);
 
     let client_ch = pair.begin_connect(client);
-    // Client sends initial
+    // Client sends its ClientHello
     pair.drive_client();
+    let received = pair.server.inbound.len();
     // Server sends first flight, gets blocked on anti-amplification
     pair.drive_server();
-    // Server should have queued 3 packets at this time
-    assert_eq!(pair.client.inbound.len(), 3);
+    // Server should have queued 3 packets for each one it received at this time
+    assert_eq!(pair.client.inbound.len(), 3 * received);
 
     pair.drive();
     assert_matches!(
@@ -4492,8 +4497,9 @@ fn validate_then_reject_manually() {
         }
     });
 
-    // The server should now retry and reject incoming connections.
-    let client_ch = pair.begin_connect(client_config());
+    // The server should now retry and reject incoming connections. One `Incoming` each: the
+    // ClientHello fits one datagram.
+    let client_ch = pair.begin_connect(util::client_config_one_datagram());
     pair.drive();
     pair.server.assert_no_accept();
     let client = pair.client.connections.get_mut(&client_ch).unwrap();
@@ -6056,12 +6062,17 @@ fn sent_packets_stats_snapshot_test() {
 
     let client_stats = pair.client_conn_mut(client_ch).stats();
     let server_stats = pair.server_conn_mut(server_ch).stats();
-    assert_eq!(client_stats.sent_packets, 13);
     // Before the first RTT sample the pacer lets the initial window go out in
     // one burst (`pacing::optimal_capacity`), so the server's
     // NEW_CONNECTION_IDs leave as 0.5-RTT data right behind its Handshake
     // flight, instead of waiting for the packet that carries HANDSHAKE_DONE.
-    assert_eq!(server_stats.sent_packets, 11);
+    // With the X25519MLKEM768 key share each side sends one packet more than
+    // with a classical one: the ClientHello takes two datagrams, and the
+    // server's first flight one more packet for its larger key share.
+    assert_eq!(
+        (client_stats.sent_packets, server_stats.sent_packets),
+        (14, 12)
+    );
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     const MSG: &[u8] = b"Hello, World!";
@@ -6070,8 +6081,10 @@ fn sent_packets_stats_snapshot_test() {
 
     let client_stats2 = pair.client_conn_mut(client_ch).stats();
     let server_stats2 = pair.server_conn_mut(server_ch).stats();
-    assert_eq!(client_stats2.sent_packets, 14);
-    assert_eq!(server_stats2.sent_packets, 12);
+    assert_eq!(
+        (client_stats2.sent_packets, server_stats2.sent_packets),
+        (15, 13)
+    );
 }
 
 #[cfg(feature = "qlog")]
@@ -6173,6 +6186,71 @@ fn qlog_packet_lost_trigger() {
             PacketLostTrigger::TimeThreshold,
             PacketLostTrigger::ReorderingThreshold
         ]
+    );
+}
+
+/// A server config whose `max_early_data_size` QUIC prohibits (other than 0 or 2^32-1)
+/// fails at conversion, where it had failed at its first connection (quinn-rs/quinn#3134's
+/// test)
+#[test]
+fn server_crypto_with_bounded_early_data() {
+    let _guard = subscribe();
+    let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
+    let cert = CERTIFIED_KEY.cert.der().clone();
+    let mut crypto = QuicServerConfig::inner(vec![cert], key.into()).unwrap();
+    crypto.max_early_data_size = 1;
+
+    assert_matches!(
+        QuicServerConfig::try_from(crypto).err(),
+        Some(rustls::Error::General(e)) if e.contains("max early data")
+    );
+}
+
+/// A handshake message must not span two packet number spaces (RFC 9001 section 4.1.3):
+/// the session is told each piece's space and refuses one continued in the next
+/// (quinn-rs/quinn#3128's test)
+#[test]
+fn handshake_message_split_across_spaces() {
+    let _guard = subscribe();
+    let version = DEFAULT_SUPPORTED_VERSIONS[0];
+    let params = TransportParameters::default();
+    let mut client = crate::crypto::ClientConfig::start_session(
+        &util::client_crypto(),
+        version,
+        "localhost",
+        &params,
+    )
+    .unwrap();
+    let mut server =
+        crate::crypto::ServerConfig::start_session(&util::server_crypto(), version, &params);
+
+    let mut client_hello = Vec::new();
+    assert!(client.write_handshake(&mut client_hello).is_none());
+    server
+        .read_handshake(crate::SpaceId::Initial, &client_hello)
+        .unwrap();
+    let (mut initial, mut handshake) = (Vec::new(), Vec::new());
+    assert!(server.write_handshake(&mut initial).is_some());
+    assert!(server.write_handshake(&mut handshake).is_some());
+
+    let mut finished = Vec::new();
+    client
+        .read_handshake(crate::SpaceId::Initial, &initial)
+        .unwrap();
+    assert!(client.write_handshake(&mut finished).is_some());
+    client
+        .read_handshake(crate::SpaceId::Handshake, &handshake)
+        .unwrap();
+    assert!(client.write_handshake(&mut finished).is_some());
+
+    // The client's Finished starts in the Handshake space and continues in the Data space
+    let (head, tail) = finished.split_at(2);
+    server
+        .read_handshake(crate::SpaceId::Handshake, head)
+        .unwrap();
+    assert_matches!(
+        server.read_handshake(crate::SpaceId::Data, tail),
+        Err(e) if e.code == TransportErrorCode::crypto(AlertDescription::UnexpectedMessage.into())
     );
 }
 
