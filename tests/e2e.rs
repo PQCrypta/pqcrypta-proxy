@@ -4554,6 +4554,15 @@ async fn wait_for_tls_status_via_proxy_protocol(
     }
 }
 
+/// A classical client's groups: X25519 shared, P-256 offered, which a FIPS
+/// build (no X25519, `pqc_tls::fips_approved_group`) asks for instead
+fn classical_groups() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+    vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+    ]
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn shadow_posture_predicts_exact_hard_block_enforcement() {
     let (backend, _) = backend().await;
@@ -4570,7 +4579,7 @@ async fn shadow_posture_predicts_exact_hard_block_enforcement() {
 
     let pqc_tls = Arc::new(proxy.client_tls(b"http/1.1"));
     let mut classical_provider = build_pqc_provider();
-    classical_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    classical_provider.kx_groups = classical_groups();
     let mut classical_cfg =
         rustls::ClientConfig::builder_with_provider(Arc::new(classical_provider))
             .with_protocol_versions(&[&rustls::version::TLS13])

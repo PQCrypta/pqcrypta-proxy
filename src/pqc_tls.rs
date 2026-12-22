@@ -2453,7 +2453,7 @@ mod tests {
     /// `expected` as a build offers it: in a FIPS build, the approved groups of
     /// [`statement`] alone ([`fips_allows`]), empty tuples dropped
     #[cfg(feature = "pqc")]
-    fn as_built<'a>(expected: Vec<Vec<&'a str>>) -> Vec<Vec<&'a str>> {
+    fn as_built(expected: Vec<Vec<&str>>) -> Vec<Vec<&str>> {
         let stated = statement();
         let id = |name: &str| {
             stated
