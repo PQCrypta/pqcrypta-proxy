@@ -89,16 +89,18 @@ const fn reserved(frame_type: u64) -> bool {
 
 #[tokio::test]
 async fn the_grease_frame_is_not_the_last_on_a_response_stream() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
     let key_der =
         rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
-    let mut crypto = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
+    let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
     crypto.alpn_protocols = vec![b"h3".to_vec()];
     let server = Endpoint::server(
         ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(crypto).unwrap())),
@@ -129,8 +131,10 @@ async fn the_grease_frame_is_not_the_last_on_a_response_stream() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     });
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut client_crypto = rustls::ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(SkipVerify(provider)))
         .with_no_client_auth();

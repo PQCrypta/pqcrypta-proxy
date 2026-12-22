@@ -113,6 +113,32 @@ when the proxy builds noq as a dependency.
 - `multipath_cid_rotation` counts the rounds that completed: this fork's
   acknowledgements leave earlier than upstream's, so one more does.
 
+- `crypto::Session::read_handshake` is told the packet number space the
+  `CRYPTO` data came in (`SpaceId`, now public), and the rustls session reads
+  it with `read_hs_in_space`: a handshake message split across two spaces
+  ends the handshake (RFC 9001 section 4.1.3), which rustls checks since
+  0.23.47 only when told the space. As quinn-rs/quinn#3128 (open on
+  2026-12-21) does, with its test; upstream noq still calls `read_hs`.
+- `QuicClientConfig` and `QuicServerConfig` take the Initial suite from rustls
+  (`check_quic`, `quic_initial_suite`), `TryFrom` returns rustls's error, and
+  `with_initial()` and `NoInitialCipherSuite` are gone, as in
+  quinn-rs/quinn#3134 (open on 2026-12-21): since rustls 0.23.48 a config whose
+  provider lacks AES-128-GCM fails at its first connection, where a server's
+  `start_session` unwrapped it. The proxy's configs name the Initial suite
+  apart from the handshake's (`quic_initial`, the rustls fork's), so AES-128
+  protects Initial packets and is never agreed (`src/tls.rs`). A server config
+  with a `max_early_data_size` QUIC prohibits fails at conversion.
+- `aws-lc-rs` is used wherever both it and `ring` are enabled (upstream gave
+  `ring` the tie; quinn 6f67fa789 made the same change on 2026-12-18): `ring`'s
+  provider has no post-quantum key exchange, and rustls 0.23.48 deprecates it
+  for that. The proxy builds noq-proto without `ring`, and CI tests the crates
+  with the proxy's features.
+- With the aws-lc-rs provider's X25519MLKEM768 key share first, a ClientHello
+  takes two datagrams. Tests that counted one count the datagrams (as quinn's
+  do); those that test what a server decides per `Incoming`, or reads off the
+  first datagram (`Incoming::decrypt`, best effort), use a client whose
+  ClientHello fits one (X25519 only).
+
 ## Updating it
 
 The fork was taken at upstream 5cf07f4 (1.1.0 and four commits) on 2026-07-24

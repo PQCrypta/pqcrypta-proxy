@@ -34,7 +34,7 @@ use crate::time_provider::DefaultTimeProvider;
 use crate::time_provider::TimeProvider;
 use crate::vecbuf::ChunkVecBuffer;
 use crate::{
-    DistinguishedName, KeyLog, NamedGroup, WantsVersions, compress, sign, verify, versions,
+    DistinguishedName, KeyLog, NamedGroup, WantsVersions, compress, quic, sign, verify, versions,
 };
 
 /// A trait for the ability to store server session data.
@@ -520,6 +520,16 @@ pub struct ServerConfig {
     /// `None`, the default, is ordinary conformant behaviour, and every code
     /// path below is a no-op unless it is set.
     pub key_share_impairment: Option<KeyShareImpairment>,
+
+    /// The TLS 1.3 suite that protects QUIC Initial packets, where the
+    /// provider's suites, which a handshake agrees from, leave
+    /// `TLS13_AES_128_GCM_SHA256` out (a CNSA 2.0 endpoint's AES-256-GCM and
+    /// ChaCha20-Poly1305 alone). QUIC protects its Initial packets with
+    /// AES-128-GCM whatever the handshake agrees (RFC 9001 section 5.2), so
+    /// the suite is needed for them and not among the handshake's. It must be
+    /// a QUIC-compatible `TLS13_AES_128_GCM_SHA256`. `None`, the default:
+    /// the provider's own, as upstream. (PQ Crypta fork.)
+    pub quic_initial: Option<&'static crate::Tls13CipherSuite>,
 }
 
 /// How to damage the server's `key_share` in ServerHello.
@@ -612,7 +622,9 @@ impl ServerConfig {
     ///
     /// For more information, see the [`ConfigBuilder`] documentation.
     #[cfg(feature = "std")]
+    #[deprecated(since = "0.23.49", note = "use `builder_with_provider()` instead")]
     pub fn builder() -> ConfigBuilder<Self, WantsVerifier> {
+        #[allow(deprecated)]
         Self::builder_with_protocol_versions(versions::DEFAULT_VERSIONS)
     }
 
@@ -629,6 +641,7 @@ impl ServerConfig {
     ///
     /// For more information, see the [`ConfigBuilder`] documentation.
     #[cfg(feature = "std")]
+    #[deprecated(since = "0.23.49", note = "use `builder_with_provider()` instead")]
     pub fn builder_with_protocol_versions(
         versions: &[&'static versions::SupportedProtocolVersion],
     ) -> ConfigBuilder<Self, WantsVerifier> {
@@ -688,6 +701,39 @@ impl ServerConfig {
         }
     }
 
+    /// Check that this configuration can be used for QUIC connections.
+    #[deprecated(since = "0.23.48", note = "Use `quic_initial_suite()` instead")]
+    pub fn check_quic(&self) -> Result<(), Error> {
+        self.quic_initial_suite().map(|_| ())
+    }
+
+    /// Check that this configuration can be used for QUIC connections.
+    ///
+    /// QUIC requires TLS 1.3 with at least one QUIC-compatible cipher suite, and a
+    /// [`ServerConfig::max_early_data_size`] of either 0 or 2^32-1. It also requires a
+    /// QUIC-compatible `TLS13_AES_128_GCM_SHA256` to protect initial packets
+    /// (<https://www.rfc-editor.org/info/rfc9001#name-initial-secrets>). These are the
+    /// same checks made when creating a QUIC server connection.
+    pub fn quic_initial_suite(&self) -> Result<quic::Suite, Error> {
+        if !self.supports_version(ProtocolVersion::TLSv1_3, Protocol::Quic) {
+            return Err(Error::General(
+                "TLS 1.3 support is required for QUIC".into(),
+            ));
+        }
+
+        let suite = self
+            .provider
+            .quic_initial(self.quic_initial)?;
+
+        if self.max_early_data_size != 0 && self.max_early_data_size != 0xffff_ffff {
+            return Err(Error::General(
+                "QUIC sessions must set a max early data of 0 or 2^32-1".into(),
+            ));
+        }
+
+        Ok(suite)
+    }
+
     /// Return `true` if connections made with this `ServerConfig` will
     /// operate in FIPS mode.
     ///
@@ -722,14 +768,6 @@ impl ServerConfig {
                 .iter()
                 .any(|cs| cs.version().version == v)
             && protocol.supports_version(v)
-    }
-
-    #[cfg(feature = "std")]
-    pub(crate) fn supports_protocol(&self, proto: Protocol) -> bool {
-        self.provider
-            .cipher_suites
-            .iter()
-            .any(|cs| cs.usable_for_protocol(proto))
     }
 
     pub(super) fn current_time(&self) -> Result<UnixTime, Error> {

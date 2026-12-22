@@ -4354,7 +4354,11 @@ impl Connection {
             .map_err(|_| TransportError::INTERNAL_ERROR("too many gaps in crypto stream buffer"))?;
         while let Some(chunk) = crypto_space.crypto_stream.read(usize::MAX, true) {
             trace!("consumed {} CRYPTO bytes", chunk.bytes.len());
-            if self.crypto_state.session.read_handshake(&chunk.bytes)? {
+            if self
+                .crypto_state
+                .session
+                .read_handshake(space, &chunk.bytes)?
+            {
                 self.events.push_back(Event::HandshakeDataReady);
             }
         }
@@ -8417,9 +8421,9 @@ mod tests {
         use crate::crypto::rustls::{QuicClientConfig, QuicServerConfig};
         use alloc::{string::ToString, vec};
 
-        #[cfg(feature = "ring")]
+        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
         let provider = Arc::new(crate::rustls::crypto::ring::default_provider());
-        #[cfg(all(not(feature = "ring"), feature = "aws-lc-rs"))]
+        #[cfg(feature = "aws-lc-rs")]
         let provider = Arc::new(crate::rustls::crypto::aws_lc_rs::default_provider());
 
         let key_pair = rcgen::KeyPair::generate().unwrap();

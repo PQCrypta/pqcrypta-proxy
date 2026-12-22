@@ -38,6 +38,21 @@ pub static SECP256R1MLKEM768: &dyn SupportedKxGroup = &hybrid::Hybrid {
     },
 };
 
+/// This is the [SECP384R1MLKEM1024] key exchange.
+///
+/// [SECP384R1MLKEM1024]: <https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/>
+pub static SECP384R1MLKEM1024: &dyn SupportedKxGroup = &hybrid::Hybrid {
+    classical: kx_group::SECP384R1,
+    post_quantum: MLKEM1024,
+    name: NamedGroup::secp384r1MLKEM1024,
+    layout: hybrid::Layout {
+        classical_share_len: SECP384R1_LEN,
+        post_quantum_client_share_len: MLKEM1024_ENCAP_LEN,
+        post_quantum_server_share_len: MLKEM1024_CIPHERTEXT_LEN,
+        post_quantum_first: false,
+    },
+};
+
 /// This is the [MLKEM] key encapsulation mechanism in NIST with security category 3.
 ///
 /// [MLKEM]: https://datatracker.ietf.org/doc/draft-ietf-tls-mlkem
@@ -58,22 +73,6 @@ pub static MLKEM1024: &dyn SupportedKxGroup = &MlKem {
 pub static MLKEM512: &dyn SupportedKxGroup = &MlKem {
     alg: &kem::ML_KEM_512,
     group: NamedGroup::MLKEM512,
-};
-
-/// This is the [SECP384R1MLKEM1024] key exchange: P-384 and ML-KEM-1024, the
-/// ECDH share first as for SecP256r1MLKEM768.
-///
-/// [SECP384R1MLKEM1024]: <https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/>
-pub static SECP384R1MLKEM1024: &dyn SupportedKxGroup = &hybrid::Hybrid {
-    classical: kx_group::SECP384R1,
-    post_quantum: MLKEM1024,
-    name: NamedGroup::secp384r1MLKEM1024,
-    layout: hybrid::Layout {
-        classical_share_len: SECP384R1_LEN,
-        post_quantum_client_share_len: MLKEM1024_ENCAP_LEN,
-        post_quantum_server_share_len: MLKEM1024_CIPHERTEXT_LEN,
-        post_quantum_first: false,
-    },
 };
 
 /// This is the [curveSM2MLKEM768] key exchange: curveSM2 ECDHE and ML-KEM-768,
@@ -99,7 +98,7 @@ const INVALID_KEY_SHARE: Error = Error::PeerMisbehaved(PeerMisbehaved::InvalidKe
 const X25519_LEN: usize = 32;
 const SECP256R1_LEN: usize = 65;
 const SECP384R1_LEN: usize = 97;
-const MLKEM1024_CIPHERTEXT_LEN: usize = 1568;
-const MLKEM1024_ENCAP_LEN: usize = 1568;
 const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 const MLKEM768_ENCAP_LEN: usize = 1184;
+const MLKEM1024_CIPHERTEXT_LEN: usize = 1568;
+const MLKEM1024_ENCAP_LEN: usize = 1568;

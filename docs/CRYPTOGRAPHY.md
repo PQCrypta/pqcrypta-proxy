@@ -39,7 +39,10 @@ The `fips` build feature links AWS-LC's FIPS 140-3 module instead.
 QUIC Initial packets are protected with AES-128-GCM under keys derived from
 the connection ID, as RFC 9001 §5.2 requires of every QUIC endpoint. They
 carry the handshake's first flight; everything after it is under the
-negotiated suite.
+negotiated suite, which AES-128-GCM never is: the QUIC configuration names the
+Initial packets' suite on its own (`quic_initial`, the rustls fork's). A TLS
+handshake message split across packet number spaces ends the connection
+(RFC 9001 §4.1.3).
 
 ## Key lengths
 

@@ -30,8 +30,10 @@ patched; upstream's version is the one kept.
 - `ServerConfigBuilder::build` and `ClientConfigBuilder::build` take a TLS
   configuration whose own suites leave TLS_AES_128_GCM_SHA256 out (the proxy
   negotiates AES-256-GCM and ChaCha20 alone): its QUIC Initial packets take
-  AES-128-GCM on their own (`with_initial`, RFC 9001 section 5.2), where
-  upstream's `try_from` panicked.
+  AES-128-GCM on their own (RFC 9001 section 5.2), named in the rustls fork's
+  `quic_initial` (since rustls 0.23.48 a config's provider is otherwise asked
+  for it, and noq's `with_initial` is gone), where upstream's `try_from`
+  panicked.
 
 ## Updating it
 

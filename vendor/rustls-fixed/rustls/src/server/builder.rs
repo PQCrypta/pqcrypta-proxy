@@ -133,6 +133,7 @@ impl ConfigBuilder<ServerConfig, WantsServerCert> {
             cert_decompressors: compress::default_cert_decompressors().to_vec(),
             // Conformant by default; only the conformance suite ever sets this.
             key_share_impairment: None,
+            quic_initial: None,
         }
     }
 }

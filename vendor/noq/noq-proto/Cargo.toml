@@ -19,14 +19,16 @@ arbitrary = ["dep:arbitrary"]
 # enabling the `rustls` feature, this also enables the `aws-lc-rs` crypto provider
 # for the rustls TLS backend, making `Endpoint::client` and `Endpoint::server` available,
 # except when compiling to Wasm.
-# If both `aws-lc-rs` and `ring` are enabled, `ring` will actually be used.
+# If both `aws-lc-rs` and `ring` are enabled, `aws-lc-rs` is used: `ring`'s provider has no
+# post-quantum key exchange (as quinn since 2026-12-18).
 aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs?/aws-lc-sys", "aws-lc-rs?/prebuilt-nasm", "rustls?/aws-lc-rs"] # TODO: Once released, we'll want to depend on the rustls-aws-lc-rs crate instead of rustls' aws-lc-rs feature.
 aws-lc-rs-fips = ["aws-lc-rs", "aws-lc-rs?/fips"]
 # Enables conveniences like `EndpointConfig::default`, and together with
 # enabling the `rustls` feature, this also enables the `ring` crypto provider
 # for the rustls TLS backend, making `Endpoint::client` and `Endpoint::server` available,
 # except when compiling to Wasm.
-# If both `aws-lc-rs` and `ring` are enabled, `ring` will actually be used.
+# If both `aws-lc-rs` and `ring` are enabled, `aws-lc-rs` is used: `ring`'s provider has no
+# post-quantum key exchange (as quinn since 2026-12-18).
 ring = ["dep:ring", "rustls?/ring"] # TODO: Once released, we'll want to depend on the rustls-ring crate instead of rustls' ring feature.
 # Enables BloomTokenLog, and uses it by default
 bloom = ["dep:fastbloom"]

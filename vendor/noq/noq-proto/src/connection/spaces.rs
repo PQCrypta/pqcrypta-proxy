@@ -1699,9 +1699,9 @@ mod test {
 
     #[test]
     fn pending_new_cids() {
-        #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+        #[cfg(feature = "aws-lc-rs")]
         use aws_lc_rs::hmac;
-        #[cfg(feature = "ring")]
+        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
         use ring::hmac;
 
         let mut cid_generator = RandomConnectionIdGenerator::new(8);

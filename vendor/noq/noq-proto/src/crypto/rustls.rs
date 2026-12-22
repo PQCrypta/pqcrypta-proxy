@@ -12,7 +12,7 @@ use aes_gcm::{Aes128Gcm, KeyInit, aead::AeadInOut};
 use bytes::BytesMut;
 pub use rustls::Error;
 use rustls::{
-    self, CipherSuite,
+    self,
     pki_types::{CertificateDer, ServerName},
     quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
 };
@@ -20,7 +20,7 @@ use rustls::{
 use rustls::{client::danger::ServerCertVerifier, pki_types::PrivateKeyDer};
 
 use crate::{
-    ConnectError, ConnectionId, PathId, Side, TransportError, TransportErrorCode,
+    ConnectError, ConnectionId, PathId, Side, SpaceId, TransportError, TransportErrorCode,
     crypto::{
         self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, UnsupportedVersion,
     },
@@ -127,8 +127,13 @@ impl crypto::Session for TlsSession {
         self.inner.is_handshaking()
     }
 
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        self.inner.read_hs(buf).map_err(|e| {
+    fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
+        let space = match space {
+            SpaceId::Initial => rustls::quic::Space::Initial,
+            SpaceId::Handshake => rustls::quic::Space::Handshake,
+            SpaceId::Data => rustls::quic::Space::ApplicationData,
+        };
+        self.inner.read_hs_in_space(buf, space).map_err(|e| {
             if let Some(alert) = self.inner.alert() {
                 TransportError {
                     code: TransportErrorCode::crypto(alert.into()),
@@ -355,6 +360,10 @@ pub struct HandshakeData {
 /// - If `enable_early_data` is not set to true, then sending 0-RTT data will not be possible on
 ///   outgoing connections.
 /// - The [`rustls::ClientConfig`] must have TLS 1.3 support enabled for conversion to succeed.
+/// - Its [`CryptoProvider`][provider] must include [`rustls::CipherSuite::TLS13_AES_128_GCM_SHA256`],
+///   which protects Initial packets (RFC 9001 section 5.2).
+///
+/// [provider]: rustls::crypto::CryptoProvider
 ///
 /// The object in the `resumption` field of the inner [`rustls::ClientConfig`] determines whether
 /// calling `into_0rtt` on outgoing connections returns `Ok` or `Err`. It typically allows
@@ -385,12 +394,7 @@ impl QuicClientConfig {
             .with_no_client_auth();
 
         inner.enable_early_data = true;
-        Ok(Self {
-            // We're confident that the *ring* default provider contains TLS13_AES_128_GCM_SHA256
-            initial: initial_suite_from_provider(inner.crypto_provider())
-                .expect("no initial cipher suite found"),
-            inner: Arc::new(inner),
-        })
+        Self::try_from(inner)
     }
 
     /// Initialize a sane QUIC-compatible TLS client configuration
@@ -399,26 +403,8 @@ impl QuicClientConfig {
     /// that satisfies this requirement.
     #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
     pub(crate) fn new(verifier: Arc<dyn ServerCertVerifier>) -> Self {
-        let inner = Self::inner(verifier);
-        Self {
-            // We're confident that the *ring* default provider contains TLS13_AES_128_GCM_SHA256
-            initial: initial_suite_from_provider(inner.crypto_provider())
-                .expect("no initial cipher suite found"),
-            inner: Arc::new(inner),
-        }
-    }
-
-    /// Initialize a QUIC-compatible TLS client configuration with a separate initial cipher suite
-    ///
-    /// This is useful if you want to avoid the initial cipher suite for traffic encryption.
-    pub fn with_initial(
-        inner: Arc<rustls::ClientConfig>,
-        initial: Suite,
-    ) -> Result<Self, NoInitialCipherSuite> {
-        match initial.suite.common.suite {
-            CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(Self { inner, initial }),
-            _ => Err(NoInitialCipherSuite { specific: true }),
-        }
+        Self::try_from(Self::inner(verifier))
+            .expect("the default providers have TLS 1.3 and AES-128-GCM")
     }
 
     /// Updates the set of ALPN protocols configured in the client config.
@@ -471,7 +457,7 @@ impl crypto::ClientConfig for QuicClientConfig {
 }
 
 impl TryFrom<rustls::ClientConfig> for QuicClientConfig {
-    type Error = NoInitialCipherSuite;
+    type Error = Error;
 
     fn try_from(inner: rustls::ClientConfig) -> Result<Self, Self::Error> {
         Arc::new(inner).try_into()
@@ -479,51 +465,31 @@ impl TryFrom<rustls::ClientConfig> for QuicClientConfig {
 }
 
 impl TryFrom<Arc<rustls::ClientConfig>> for QuicClientConfig {
-    type Error = NoInitialCipherSuite;
+    type Error = Error;
 
     fn try_from(inner: Arc<rustls::ClientConfig>) -> Result<Self, Self::Error> {
         Ok(Self {
-            initial: initial_suite_from_provider(inner.crypto_provider())
-                .ok_or(NoInitialCipherSuite { specific: false })?,
+            initial: inner.check_quic()?,
             inner,
         })
     }
 }
 
-/// The initial cipher suite (AES-128-GCM-SHA256) is not available
-///
-/// When the cipher suite is supplied `with_initial()`, it must be
-/// [`CipherSuite::TLS13_AES_128_GCM_SHA256`]. When the cipher suite is derived from a config's
-/// [`CryptoProvider`][provider], that provider must reference a cipher suite with the same ID.
-///
-/// [provider]: rustls::crypto::CryptoProvider
-#[derive(Clone, Debug)]
-pub struct NoInitialCipherSuite {
-    /// Whether the initial cipher suite was supplied by the caller
-    specific: bool,
-}
-
-impl core::fmt::Display for NoInitialCipherSuite {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self.specific {
-            true => "invalid cipher suite specified",
-            false => "no initial cipher suite found",
-        })
-    }
-}
-
-impl core::error::Error for NoInitialCipherSuite {}
-
 /// A QUIC-compatible TLS server configuration
 ///
 /// noq implicitly constructs a `QuicServerConfig` with reasonable defaults within
 /// [`ServerConfig::with_single_cert()`][single]. Alternatively, `QuicServerConfig`'s [`TryFrom`]
-/// implementation or `with_initial` method can be used to wrap around a custom
-/// [`rustls::ServerConfig`], in which case care should be taken around certain points:
+/// implementation can be used to wrap around a custom [`rustls::ServerConfig`], in which case care
+/// should be taken around certain points:
 ///
 /// - If `max_early_data_size` is not set to `u32::MAX`, the server will not be able to accept
-///   incoming 0-RTT data. QUIC prohibits `max_early_data_size` values other than 0 or `u32::MAX`.
+///   incoming 0-RTT data. QUIC prohibits `max_early_data_size` values other than 0 or `u32::MAX`,
+///   and conversion fails for them.
 /// - The `rustls::ServerConfig` must have TLS 1.3 support enabled for conversion to succeed.
+/// - Its [`CryptoProvider`][provider] must include [`rustls::CipherSuite::TLS13_AES_128_GCM_SHA256`],
+///   which protects Initial packets (RFC 9001 section 5.2).
+///
+/// [provider]: rustls::crypto::CryptoProvider
 ///
 /// [single]: crate::config::ServerConfig::with_single_cert()
 #[derive(Clone)] // clone is cheap: Just an Arc clone and some copied pointers
@@ -538,26 +504,7 @@ impl QuicServerConfig {
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<Self, Error> {
-        let inner = Self::inner(cert_chain, key)?;
-        Ok(Self {
-            // We're confident that the *ring* default provider contains TLS13_AES_128_GCM_SHA256
-            initial: initial_suite_from_provider(inner.crypto_provider())
-                .expect("no initial cipher suite found"),
-            inner: Arc::new(inner),
-        })
-    }
-
-    /// Initialize a QUIC-compatible TLS client configuration with a separate initial cipher suite
-    ///
-    /// This is useful if you want to avoid the initial cipher suite for traffic encryption.
-    pub fn with_initial(
-        inner: Arc<rustls::ServerConfig>,
-        initial: Suite,
-    ) -> Result<Self, NoInitialCipherSuite> {
-        match initial.suite.common.suite {
-            CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(Self { inner, initial }),
-            _ => Err(NoInitialCipherSuite { specific: true }),
-        }
+        Self::try_from(Self::inner(cert_chain, key)?)
     }
 
     /// Updates the set of ALPN protocols configured in the server config.
@@ -588,7 +535,7 @@ impl QuicServerConfig {
 }
 
 impl TryFrom<rustls::ServerConfig> for QuicServerConfig {
-    type Error = NoInitialCipherSuite;
+    type Error = Error;
 
     fn try_from(inner: rustls::ServerConfig) -> Result<Self, Self::Error> {
         Arc::new(inner).try_into()
@@ -596,12 +543,11 @@ impl TryFrom<rustls::ServerConfig> for QuicServerConfig {
 }
 
 impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
-    type Error = NoInitialCipherSuite;
+    type Error = Error;
 
     fn try_from(inner: Arc<rustls::ServerConfig>) -> Result<Self, Self::Error> {
         Ok(Self {
-            initial: initial_suite_from_provider(inner.crypto_provider())
-                .ok_or(NoInitialCipherSuite { specific: false })?,
+            initial: inner.quic_initial_suite()?,
             inner,
         })
     }
@@ -658,25 +604,14 @@ impl crypto::ServerConfig for QuicServerConfig {
     }
 }
 
-pub(crate) fn initial_suite_from_provider(
-    provider: &Arc<rustls::crypto::CryptoProvider>,
-) -> Option<Suite> {
-    provider
-        .cipher_suites
-        .iter()
-        .find_map(|cs| match (cs.suite(), cs.tls13()) {
-            (CipherSuite::TLS13_AES_128_GCM_SHA256, Some(suite)) => Some(suite.quic_suite()),
-            _ => None,
-        })
-        .flatten()
-}
-
-#[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+// aws-lc-rs where both are enabled: ring's provider has no post-quantum key
+// exchange (quinn 6f67fa789 made the same choice, 2026-12-18)
+#[cfg(feature = "aws-lc-rs")]
 pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
-#[cfg(feature = "ring")]
+#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

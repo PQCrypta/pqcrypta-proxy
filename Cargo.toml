@@ -72,7 +72,8 @@ tokio-stream = { version = "0.1", features = ["net"] }
 # PATH_ACK/PATH_ABANDON/PATH_STATUS_*, per-path loss recovery), superseding the
 # earlier narrow single-path probe fork.
 quinn = { package = "noq", path = "vendor/noq/noq", default-features = false, features = ["runtime-tokio", "rustls", "aws-lc-rs", "bloom", "platform-verifier"] }
-quinn-proto = { package = "noq-proto", path = "vendor/noq/noq-proto" }
+# Without its default ring provider (no post-quantum key exchange), as noq above
+quinn-proto = { package = "noq-proto", path = "vendor/noq/noq-proto", default-features = false, features = ["rustls", "aws-lc-rs", "bloom", "tracing-log"] }
 h3 = "0.0.8"
 h3-quinn = { package = "h3-noq", path = "vendor/h3-noq" }
 # Explicit UDP socket buffer sizing (SO_RCVBUF/SO_SNDBUF) for the QUIC listener.
@@ -281,7 +282,8 @@ signal-hook-tokio = { version = "0.4", features = ["futures-v0_3"] }
 tokio-test = "0.4"
 # The WebTransport client of examples/speedtest-probe.rs and
 # examples/wt-sessions.rs (the proxy's own WebTransport is the QUIC listener's)
-wtransport = { path = "vendor/wtransport", features = ["quinn"] }
+# aws-lc-rs, not the default ring: the gate's WebTransport sessions offer X25519MLKEM768 first
+wtransport = { path = "vendor/wtransport", default-features = false, features = ["quinn", "self-signed", "aws-lc-rs"] }
 # HTTP/2 interim responses read by a client (tests/early_hints_h2.rs)
 h2 = "0.4"
 assert_matches = "1.5"
@@ -326,6 +328,11 @@ debug = true
 # skR operation) - no new cryptography was written for this, only protocol-
 # level ClientHello reconstruction wired in ahead of the existing, unmodified
 # handshake pipeline. See vendor/rustls-fixed/rustls/src/server/ech.rs.
+# Merged onto 0.23.49 on 2026-12-21. `ServerConfig::quic_initial` and
+# `ClientConfig::quic_initial` (the fork's) name the suite that protects QUIC
+# Initial packets apart from the provider's, which a handshake agrees from:
+# since 0.23.48 upstream asks for AES-128-GCM among those, where the proxy
+# agrees AES-256-GCM and ChaCha20 alone (src/tls.rs, `negotiable_aeads`).
 [patch.crates-io]
 rustls = { path = "vendor/rustls-fixed/rustls" }
 # h3: forked to fix the QPACK string encoder. Upstream always sets the Huffman

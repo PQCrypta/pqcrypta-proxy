@@ -2042,9 +2042,9 @@ pub(crate) struct NewConnectionId {
 #[cfg(test)]
 fn connection_id_and_reset_token() -> impl Strategy<Value = (ConnectionId, ResetToken)> {
     (any::<ConnectionId>(), any::<[u8; 64]>()).prop_map(|(id, reset_key)| {
-        #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+        #[cfg(feature = "aws-lc-rs")]
         use aws_lc_rs::hmac;
-        #[cfg(feature = "ring")]
+        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
         use ring::hmac;
         let key = hmac::Key::new(hmac::HMAC_SHA256, &reset_key);
         (id, ResetToken::new(&key, id))
