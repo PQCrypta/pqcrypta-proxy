@@ -314,13 +314,10 @@ See the documentation of the CryptoProvider type for more information.
     /// QUIC requires at least one QUIC-compatible cipher suite, and a QUIC-compatible
     /// `TLS13_AES_128_GCM_SHA256` to protect initial packets
     /// (<https://www.rfc-editor.org/info/rfc9001#name-initial-secrets>).
-    pub(crate) fn quic_initial(&self) -> Result<quic::Suite, Error> {
-        self.quic_initial_or(None)
-    }
-
-    /// As [`Self::quic_initial`], or `explicit` where a config names the Initial
-    /// packets' suite apart from its handshake's (`quic_initial`, PQ Crypta fork).
-    pub(crate) fn quic_initial_or(
+    ///
+    /// `explicit` is a config's own Initial suite, where it names one apart from the
+    /// suites its handshake agrees (`quic_initial`, PQ Crypta fork).
+    pub(crate) fn quic_initial(
         &self,
         explicit: Option<&'static crate::Tls13CipherSuite>,
     ) -> Result<quic::Suite, Error> {

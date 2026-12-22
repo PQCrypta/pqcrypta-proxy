@@ -453,7 +453,7 @@ impl ClientConfig {
         }
 
         self.provider
-            .quic_initial_or(self.quic_initial)
+            .quic_initial(self.quic_initial)
     }
 
     pub(super) fn needs_key_share(&self) -> bool {

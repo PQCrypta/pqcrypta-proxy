@@ -554,18 +554,15 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// See the documentation of [`Self::with_custom_tls`] for the TLS 1.3 requirement.
     #[must_use]
     pub fn build(self) -> ServerConfig {
-        let tls = Arc::new(self.0.tls_config);
-        // A configuration whose own suites leave AES-128-GCM out takes it on its
-        // own for Initial packets ([`initial_suite`])
+        let mut tls = self.0.tls_config;
+        // A configuration whose own suites leave AES-128-GCM out names it on its
+        // own for Initial packets (`quic_initial`, the rustls fork's; [`initial_suite`])
+        if tls.quic_initial.is_none() && !offers_initial_suite(tls.crypto_provider()) {
+            tls.quic_initial = initial_suite();
+        }
         let crypto: Arc<quinn::crypto::rustls::QuicServerConfig> = Arc::new(
-            match quinn::crypto::rustls::QuicServerConfig::try_from(Arc::clone(&tls)) {
-                Ok(crypto) => crypto,
-                Err(_) => quinn::crypto::rustls::QuicServerConfig::with_initial(
-                    tls,
-                    initial_suite().expect("CipherSuite::TLS13_AES_128_GCM_SHA256 missing"),
-                )
+            quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls))
                 .expect("CipherSuite::TLS13_AES_128_GCM_SHA256 missing"),
-            },
         );
 
         let mut quic_config = quinn::ServerConfig::with_crypto(crypto);
@@ -1090,15 +1087,14 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// See the documentation of [`Self::with_custom_tls`] for the TLS 1.3 requirement.
     #[must_use]
     pub fn build(self) -> ClientConfig {
-        let tls = Arc::new(self.0.tls_config);
-        let crypto = match quinn::crypto::rustls::QuicClientConfig::try_from(Arc::clone(&tls)) {
-            Ok(crypto) => crypto,
-            Err(_) => quinn::crypto::rustls::QuicClientConfig::with_initial(
-                tls,
-                initial_suite().expect("CipherSuite::TLS13_AES_128_GCM_SHA256 missing"),
-            )
-            .expect("CipherSuite::TLS13_AES_128_GCM_SHA256 missing"),
-        };
+        let mut tls = self.0.tls_config;
+        // As the server's: AES-128-GCM named for Initial packets where the
+        // configuration's own suites leave it out
+        if tls.quic_initial.is_none() && !offers_initial_suite(tls.crypto_provider()) {
+            tls.quic_initial = initial_suite();
+        }
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls))
+            .expect("CipherSuite::TLS13_AES_128_GCM_SHA256 missing");
 
         let mut quic_config = quinn::ClientConfig::new(Arc::new(crypto));
         quic_config.transport_config(Arc::new(self.0.transport_config));
@@ -1307,19 +1303,16 @@ impl Display for InvalidIdleTimeout {
 ///
 /// For a TLS configuration whose own suites leave it out: one that lets a
 /// handshake agree only AES-256-GCM or ChaCha20 still protects its Initial
-/// packets as QUIC requires.
-fn initial_suite() -> Option<rustls::quic::Suite> {
+/// packets as QUIC requires, naming the suite in `quic_initial` (the rustls
+/// fork's), which rustls 0.23.48 otherwise asks of the provider's suites.
+fn initial_suite() -> Option<&'static rustls::Tls13CipherSuite> {
     #[cfg(feature = "aws-lc-rs")]
     {
-        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
-            .tls13()
-            .and_then(|suite| suite.quic_suite())
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256.tls13()
     }
     #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
     {
-        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
-            .tls13()
-            .and_then(|suite| suite.quic_suite())
+        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256.tls13()
     }
     #[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
     {
@@ -1329,7 +1322,14 @@ fn initial_suite() -> Option<rustls::quic::Suite> {
                 .iter()
                 .filter(|cs| cs.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
                 .find_map(|cs| cs.tls13())
-                .and_then(|suite| suite.quic_suite())
         })
     }
+}
+
+/// Whether `provider`'s own suites include the one Initial packets take.
+fn offers_initial_suite(provider: &rustls::crypto::CryptoProvider) -> bool {
+    provider
+        .cipher_suites
+        .iter()
+        .any(|cs| cs.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
 }

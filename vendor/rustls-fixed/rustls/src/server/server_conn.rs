@@ -723,7 +723,7 @@ impl ServerConfig {
 
         let suite = self
             .provider
-            .quic_initial_or(self.quic_initial)?;
+            .quic_initial(self.quic_initial)?;
 
         if self.max_early_data_size != 0 && self.max_early_data_size != 0xffff_ffff {
             return Err(Error::General(
