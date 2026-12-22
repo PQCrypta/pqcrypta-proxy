@@ -39,7 +39,6 @@ pub fn backend_client_config(
     alpn: Vec<Vec<u8>>,
 ) -> Result<rustls::ClientConfig, Box<dyn std::error::Error + Send + Sync>> {
     use rustls::pki_types::CertificateDer;
-    use rustls::ClientConfig;
     use std::fs::File;
     use std::io::BufReader;
 

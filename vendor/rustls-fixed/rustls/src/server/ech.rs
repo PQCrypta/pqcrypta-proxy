@@ -891,9 +891,13 @@ mod tests {
             seen_sni: seen_sni.clone(),
         });
 
-        let mut server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(resolver);
+        let mut server_config = ServerConfig::builder_with_provider(Arc::new(
+            crate::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
         server_config.ech = Some(Arc::new(
             ServerEchConfigs::new(vec![keypair.server_config]).unwrap(),
         ));
@@ -944,7 +948,7 @@ mod tests {
     /// instead of completing the connection - real client applications are
     /// expected to open a fresh connection using those `retry_configs`.
     /// ECH across a HelloRetryRequest (RFC 9849 sections 6.1.5, 7.1.1 and
-    /// 7.2.1). The server takes only P-384, which the client offered without a
+    /// 7.2.1). The server takes only P-256, which the client offered without a
     /// share, so it asks again: the HelloRetryRequest must confirm the offer
     /// it accepted, and the second ClientHello's offer - an empty `enc`, the
     /// payload sealed at the next sequence number - must open with the
@@ -960,7 +964,10 @@ mod tests {
             .key_provider
             .load_private_key(key)
             .unwrap();
-        server_provider.kx_groups = vec![crate::crypto::aws_lc_rs::kx_group::SECP384R1];
+        // P-256 alone: the client sends shares for its first post-quantum and its
+        // first classical group (X25519MLKEM768 and P-384 since 0.23.49) and
+        // offers P-256 without one, so the server must ask again
+        server_provider.kx_groups = vec![crate::crypto::aws_lc_rs::kx_group::SECP256R1];
         let seen_sni = Arc::new(Mutex::new(None));
         let resolver = Arc::new(RecordingResolver {
             key: Arc::new(CertifiedKey::new(chain, signing_key)),
@@ -995,7 +1002,7 @@ mod tests {
         assert_eq!(
             client.handshake_kind(),
             Some(crate::HandshakeKind::FullWithHelloRetryRequest),
-            "the server must have asked again for a P-384 share"
+            "the server must have asked again for a P-256 share"
         );
         assert_eq!(client.ech_status(), ClientEchStatus::Accepted);
         assert_eq!(
@@ -1021,9 +1028,13 @@ mod tests {
             seen_sni: seen_sni.clone(),
         });
 
-        let mut server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(resolver);
+        let mut server_config = ServerConfig::builder_with_provider(Arc::new(
+            crate::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
         server_config.ech = Some(Arc::new(
             ServerEchConfigs::new(vec![server_keypair.server_config]).unwrap(),
         ));
@@ -1123,9 +1134,13 @@ mod tests {
             key: Arc::new(CertifiedKey::new(chain, signing_key)),
             seen_sni: Arc::new(Mutex::new(None)),
         });
-        let mut server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(resolver);
+        let mut server_config = ServerConfig::builder_with_provider(Arc::new(
+            crate::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
         server_config.ech = Some(Arc::new(
             ServerEchConfigs::with_current(
                 vec![retained.server_config, current.server_config],
@@ -1199,9 +1214,13 @@ mod tests {
             key: Arc::new(CertifiedKey::new(chain, signing_key)),
             seen_sni: Arc::new(Mutex::new(None)),
         });
-        let mut server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(resolver);
+        let mut server_config = ServerConfig::builder_with_provider(Arc::new(
+            crate::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
         server_config.ech = Some(Arc::new(
             ServerEchConfigs::new(vec![server_keypair.server_config]).unwrap(),
         ));
@@ -1257,9 +1276,13 @@ mod tests {
             key: Arc::new(CertifiedKey::new(chain, signing_key)),
             seen_sni: Arc::new(Mutex::new(None)),
         });
-        let mut server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(resolver);
+        let mut server_config = ServerConfig::builder_with_provider(Arc::new(
+            crate::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
         server_config.ech = Some(Arc::new(
             ServerEchConfigs::new(vec![keypair.server_config]).unwrap(),
         ));
