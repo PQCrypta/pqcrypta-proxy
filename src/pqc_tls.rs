@@ -282,8 +282,10 @@ pub fn standard_pq_group(id: u16) -> Option<(u8, bool)> {
 /// The NIST curves (SP 800-186), the safe-prime finite-field groups (SP 800-56A),
 /// ML-KEM (FIPS 203), and a hybrid whose first component is approved, which
 /// SP 800-56C rev 2 lets control approval and rustls rates its own groups by
-/// (X25519MLKEM768 sends its ML-KEM share first). Not X25519, X448, the
-/// brainpool curves, curveSM2 and its hybrid, nor an experimental KEM.
+/// (X25519MLKEM768 sends its ML-KEM share first), the three the FIPS module
+/// implements. Not X25519, X448, the brainpool curves, curveSM2 and its
+/// hybrid, nor a group an OpenSSL provider adds (oqs-provider's
+/// SecP256r1MLKEM512 among them: its ML-KEM is not the module's).
 pub const fn fips_approved_group(id: u16) -> bool {
     matches!(
         id,
@@ -294,8 +296,8 @@ pub const fn fips_approved_group(id: u16) -> bool {
             ..=0x0104
         // ML-KEM-512, -768, -1024
         | 0x0200 | 0x0201 | 0x0202
-        // SecP256r1MLKEM512, SecP256r1MLKEM768, X25519MLKEM768, SecP384r1MLKEM1024
-        | 0x11E9 | 0x11EB | 0x11EC | 0x11ED
+        // SecP256r1MLKEM768, X25519MLKEM768, SecP384r1MLKEM1024
+        | 0x11EB | 0x11EC | 0x11ED
     )
 }
 

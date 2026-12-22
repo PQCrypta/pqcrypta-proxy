@@ -2127,8 +2127,9 @@ mod server_policy_tests {
         ] {
             assert!(approved(id), "0x{id:04X}");
         }
-        // X25519, X448, curveSM2, its hybrid, brainpoolP256r1tls13, X25519MLKEM512
-        for id in [0x001Du16, 0x001E, 0x0029, 0x11EE, 0x001F, 0x11EA] {
+        // X25519, X448, curveSM2, its hybrid, brainpoolP256r1tls13, and
+        // oqs-provider's X25519MLKEM512 and SecP256r1MLKEM512
+        for id in [0x001Du16, 0x001E, 0x0029, 0x11EE, 0x001F, 0x11EA, 0x11E9] {
             assert!(!approved(id), "0x{id:04X}");
         }
     }
@@ -2320,6 +2321,17 @@ mod server_policy_tests {
             })
             .map(|g| g.name.clone())
             .collect();
+        // Those a build may offer: all, or in a FIPS build none, as no
+        // provider's KEM is the FIPS module's (`pqc_tls::fips_approved_group`)
+        let stated = crate::provider_kx::provider_groups();
+        let allowed = carried
+            .iter()
+            .filter(|name| {
+                stated
+                    .iter()
+                    .any(|g| g.name == **name && crate::pqc_tls::fips_allows(g.id))
+            })
+            .count();
         let pqc = PqcConfig {
             experimental_groups: carried
                 .iter()
@@ -2335,7 +2347,7 @@ mod server_policy_tests {
             .copied()
             .filter(|g| is_experimental_group(*g))
             .collect();
-        assert_eq!(experimental.len(), carried.len(), "{offered:?}");
+        assert_eq!(experimental.len(), allowed, "{offered:?}");
         let tuples = group_tuples(&provider);
         if !experimental.is_empty() {
             let at = tuples
