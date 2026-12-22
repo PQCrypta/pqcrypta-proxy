@@ -21,7 +21,13 @@ reconstructs the inner ClientHello and calls rustls's own HPKE to open it.
 HPKE suites behind rustls's HPKE trait; its tests open the HPKE working
 group's published test vectors. Neither implements a primitive.
 
-The `fips` build feature links AWS-LC's FIPS 140-3 module instead.
+The `fips` build feature links AWS-LC's FIPS 140-3 module instead, and both
+listeners, rustls (QUIC, TCP) and OpenSSL (TCP), offer only the key exchange
+groups FIPS 140-3 approves: the NIST curves, ML-KEM, and the hybrids whose
+first component is approved (X25519MLKEM768, SecP256r1MLKEM768,
+SecP384r1MLKEM1024; SP 800-56C rev 2). X25519, X448, the brainpool curves,
+the SM2 groups and the experimental KEMs are left out, so a client without
+ML-KEM gets P-384 or P-256.
 
 ## Defaults
 
