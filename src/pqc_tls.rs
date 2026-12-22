@@ -87,8 +87,9 @@ impl PqcKemAlgorithm {
         }
     }
 
-    /// Whether a FIPS build may offer it ([`fips_approved_group`]): ML-KEM,
-    /// and the hybrids whose first component is approved.
+    /// Whether a FIPS build may offer it ([`fips_approved_group`]).
+    ///
+    /// ML-KEM, and the hybrids whose first component is approved.
     pub fn fips_approved(&self) -> bool {
         match self {
             Self::X25519MlKem768
@@ -276,8 +277,9 @@ pub fn standard_pq_group(id: u16) -> Option<(u8, bool)> {
     }
 }
 
-/// Whether FIPS 140-3 approves the key exchange of TLS group `id`: the NIST
-/// curves (SP 800-186), the safe-prime finite-field groups (SP 800-56A),
+/// Whether FIPS 140-3 approves the key exchange of TLS group `id`.
+///
+/// The NIST curves (SP 800-186), the safe-prime finite-field groups (SP 800-56A),
 /// ML-KEM (FIPS 203), and a hybrid whose first component is approved, which
 /// SP 800-56C rev 2 lets control approval and rustls rates its own groups by
 /// (X25519MLKEM768 sends its ML-KEM share first). Not X25519, X448, the
@@ -297,18 +299,21 @@ pub const fn fips_approved_group(id: u16) -> bool {
     )
 }
 
-/// The classical tuple the OpenSSL listener offers: P-384, P-256 and X25519
-/// (RFC 8446 section 9.1: P-256 MUST, X25519 SHOULD), and in a FIPS build
-/// P-384 and P-256 alone ([`fips_approved_group`])
+/// The classical tuple the OpenSSL listener offers.
+///
+/// P-384, P-256 and X25519 (RFC 8446 section 9.1: P-256 MUST, X25519 SHOULD),
+/// and in a FIPS build P-384 and P-256 alone ([`fips_approved_group`])
 pub const CLASSICAL_TUPLE: &str = if cfg!(feature = "fips") {
     "P-384:P-256"
 } else {
     "P-384:P-256:X25519"
 };
 
-/// The groups a listener may offer: in a FIPS build (`--features fips`) the
-/// approved ones ([`fips_approved_group`]), on both listeners alike, so the
-/// FIPS mode the proxy announces holds for key exchange; in any other, all.
+/// Whether a listener may offer TLS group `id` in this build.
+///
+/// In a FIPS build (`--features fips`) the approved ones ([`fips_approved_group`]),
+/// on both listeners alike, so the FIPS mode the proxy announces holds for key
+/// exchange; in any other, all.
 pub const fn fips_allows(id: u16) -> bool {
     !cfg!(feature = "fips") || fips_approved_group(id)
 }

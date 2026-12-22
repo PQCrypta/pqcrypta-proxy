@@ -2072,8 +2072,9 @@ mod server_policy_tests {
         assert_eq!(group, NamedGroup::X25519MLKEM768);
     }
 
-    /// A FIPS build does not offer curveSM2MLKEM768 (SM2 first, not approved):
-    /// a client that offers only it finds no group, and one that also offers
+    /// A FIPS build does not offer curveSM2MLKEM768 (SM2 first, not approved).
+    ///
+    /// A client that offers only it finds no group, and one that also offers
     /// X25519MLKEM768 gets that.
     #[cfg(feature = "fips")]
     #[test]
@@ -2101,8 +2102,9 @@ mod server_policy_tests {
         assert_eq!(group, NamedGroup::X25519MLKEM768);
     }
 
-    /// The code points a FIPS build offers are the groups rustls's FIPS
-    /// module approves, wherever rustls implements one
+    /// The code points a FIPS build offers are the FIPS module's approved groups.
+    ///
+    /// Wherever rustls implements the group.
     #[cfg(feature = "fips")]
     #[test]
     fn the_approved_groups_are_the_fips_modules() {
