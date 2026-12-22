@@ -386,10 +386,14 @@ jobs:
 
       # Warnings fail it: a method left unused when its callers moved to
       # reject() reached main because nothing compiled the fork with them on
+      # With the features the proxy builds it with (Cargo.toml): aws-lc-rs and
+      # not the default ring, so what is tested is what the gate's probes run
       - name: Run the fork's tests
         env:
           RUSTFLAGS: -D warnings
-        run: cargo test --manifest-path vendor/wtransport/Cargo.toml --lib
+        run: >-
+          cargo test --manifest-path vendor/wtransport/Cargo.toml --lib
+          --no-default-features --features quinn,self-signed,aws-lc-rs
 
   # =============================================================================
   # Integration Tests

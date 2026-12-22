@@ -2636,12 +2636,11 @@ mod server_policy_tests {
                 server.max_early_data_size,
                 if enable_0rtt { u32::MAX } else { 0 }
             );
-            rustls::quic::ServerConnection::new(
-                Arc::new(server),
-                rustls::quic::Version::V1,
-                Vec::new(),
-            )
-            .expect("rustls accepts the configuration for a QUIC session");
+            // As the listener builds it: the QUIC config names the Initial
+            // packets' suite, and its conversion makes every check a QUIC
+            // connection makes (the early data limit among them)
+            super::quic_server_config(server)
+                .expect("rustls accepts the configuration for a QUIC session");
         }
     }
 
