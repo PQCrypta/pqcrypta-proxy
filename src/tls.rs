@@ -1951,7 +1951,8 @@ mod server_policy_tests {
     }
 
     /// `negotiate` with a client that offers `client_groups`, in that order,
-    /// with a key share for the first only (rustls's client), when given.
+    /// when given: rustls's client (since 0.23.49) sends key shares for its
+    /// first post-quantum and its first classical group.
     fn negotiate_offering(
         policy: &ServerTlsPolicy,
         client_versions: &[&'static rustls::SupportedProtocolVersion],
@@ -2553,7 +2554,20 @@ mod server_policy_tests {
         )
         .unwrap();
         assert!(!policy.post_quantum);
-        let (group, _) = negotiate(&policy, TLS13).unwrap();
+        // A browser's offer, named: X25519MLKEM768 and X25519 shared, P-256 and
+        // P-384 offered (rustls's own client shares P-384 since 0.23.49)
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let (group, _) = negotiate_offering(
+            &policy,
+            TLS13,
+            Some(vec![
+                kx_group::X25519MLKEM768,
+                kx_group::X25519,
+                kx_group::SECP256R1,
+                kx_group::SECP384R1,
+            ]),
+        )
+        .unwrap();
         assert!(!is_post_quantum_group(group), "{group:?}");
         // One classical tuple: the client's own X25519 share is used, as the
         // OpenSSL listener uses it, rather than a HelloRetryRequest for
