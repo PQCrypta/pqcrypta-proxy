@@ -3338,6 +3338,7 @@ pub fn server_provider(post_quantum: bool, pqc: &PqcConfig) -> CryptoProvider {
                     .or_else(|| crate::provider_kx::group(&g.name))
             })
             .collect();
+        approved_only(&mut provider);
         return provider;
     }
 
@@ -3379,7 +3380,21 @@ pub fn server_provider(post_quantum: bool, pqc: &PqcConfig) -> CryptoProvider {
         }
     });
     provider.kx_groups = groups;
+    approved_only(&mut provider);
     provider
+}
+
+/// A FIPS build negotiates only the groups rustls counts as FIPS 140-3
+/// approved in the module's FIPS mode: not X25519, nor curveSM2 and its
+/// hybrid, nor an OpenSSL provider's KEMs. X25519MLKEM768 stays, approved by
+/// its ML-KEM half (SP 800-56C rev 2). The groups came from `ALL_KX_GROUPS`,
+/// which carries X25519 whatever the build, so a FIPS build agreed X25519 with
+/// any client that offered it. With the module out of FIPS mode none is left,
+/// and the policy refuses to start (`ServerTlsPolicy::from_config`).
+fn approved_only(provider: &mut CryptoProvider) {
+    if cfg!(feature = "fips") {
+        provider.kx_groups.retain(|g| g.fips());
+    }
 }
 
 /// A negotiated group as a handshake's facts name it.
