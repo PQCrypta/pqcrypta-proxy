@@ -2448,6 +2448,30 @@ mod tests {
             .collect()
     }
 
+    /// `expected` as a build offers it: in a FIPS build, the approved groups of
+    /// [`statement`] alone ([`fips_allows`]), empty tuples dropped
+    #[cfg(feature = "pqc")]
+    fn as_built<'a>(expected: Vec<Vec<&'a str>>) -> Vec<Vec<&'a str>> {
+        let stated = statement();
+        let id = |name: &str| {
+            stated
+                .iter()
+                .find(|g| g.name == name)
+                .map(|g| g.id)
+                .unwrap_or_else(|| panic!("{name} is not in the statement"))
+        };
+        expected
+            .into_iter()
+            .map(|tuple| {
+                tuple
+                    .into_iter()
+                    .filter(|n| fips_allows(id(n)))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|tuple| !tuple.is_empty())
+            .collect()
+    }
+
     /// A statement shaped like OpenSSL 4.1's default provider and
     /// oqs-provider 0.12's: aliases, TLS 1.2-only and disabled groups among
     /// them, out of order
@@ -2500,7 +2524,7 @@ mod tests {
         let plan = plan_every_group(&statement(), &config);
         assert_eq!(
             names(&plan),
-            vec![
+            as_built(vec![
                 vec!["MLKEM1024", "SecP384r1MLKEM1024"],
                 vec![
                     "X25519MLKEM768",
@@ -2524,7 +2548,7 @@ mod tests {
                     // ffdhe2048, stated, is not offered: see plan_every_group
                     "brainpoolP256r1tls13"
                 ],
-            ]
+            ])
         );
     }
 
@@ -2555,14 +2579,18 @@ mod tests {
                 ..every.clone()
             },
         );
+        // (a FIPS build offers no experimental KEM: none is approved)
+        let experimental = vec![
+            "frodo976shake",
+            "hqc5",
+            "frodo1344shake",
+            "p384_frodo976shake",
+        ];
         assert_eq!(
-            names(&listed)[3],
-            vec![
-                "frodo976shake",
-                "hqc5",
-                "frodo1344shake",
-                "p384_frodo976shake"
-            ]
+            names(&listed)
+                .into_iter()
+                .find(|tuple| tuple.iter().any(|n| experimental.contains(n))),
+            as_built(vec![experimental.clone()]).into_iter().next()
         );
         // require_hybrid: hybrids alone, no classical tuple
         let hybrid = plan_every_group(
@@ -2574,12 +2602,12 @@ mod tests {
         );
         assert_eq!(
             names(&hybrid),
-            vec![
+            as_built(vec![
                 vec!["SecP384r1MLKEM1024"],
                 vec!["X25519MLKEM768", "SecP256r1MLKEM768", "curveSM2MLKEM768"],
                 vec!["x25519_mlkem512", "SecP256r1MLKEM512"],
                 vec!["p384_frodo976shake"],
-            ]
+            ])
         );
         // fallback_to_classical off: no classical tuple
         let no_classical = plan_every_group(

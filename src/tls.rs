@@ -2377,7 +2377,9 @@ mod server_policy_tests {
         assert_eq!(tuples, planned, "QUIC's tuples are the plan's");
         let mut stated: Vec<u16> = crate::provider_kx::provider_groups()
             .iter()
-            .filter(|g| g.tls13 && !crate::pqc_tls::is_ffdhe(g.id))
+            .filter(|g| {
+                g.tls13 && !crate::pqc_tls::is_ffdhe(g.id) && crate::pqc_tls::fips_allows(g.id)
+            })
             .map(|g| g.id)
             .collect();
         stated.sort_unstable();
@@ -2386,7 +2388,8 @@ mod server_policy_tests {
         offered.sort_unstable();
         assert_eq!(
             offered, stated,
-            "every group the providers state but the finite-field ones, once"
+            "every group the providers state but the finite-field ones (a FIPS build's \
+             approved ones), once"
         );
     }
 
