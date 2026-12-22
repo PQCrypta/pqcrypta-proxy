@@ -1831,7 +1831,7 @@ pub mod openssl_pqc {
             }
         }
         let groups = if accepted.is_empty() {
-            CLASSICAL_TUPLE.to_string()
+            crate::pqc_tls::CLASSICAL_TUPLE.to_string()
         } else {
             accepted.join("/")
         };
