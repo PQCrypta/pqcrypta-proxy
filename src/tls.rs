@@ -2045,6 +2045,7 @@ mod server_policy_tests {
     /// A client that offers only curveSM2MLKEM768 (an SM2 deployment) gets it,
     /// in the level-3 tuple beside the other 768 hybrids, and one that also
     /// offers X25519MLKEM768 with its share gets that, as before.
+    #[cfg(not(feature = "fips"))]
     #[test]
     fn an_sm2_client_gets_curve_sm2_mlkem768() {
         use rustls::crypto::aws_lc_rs::kx_group::{CURVESM2MLKEM768, X25519MLKEM768};
@@ -2069,6 +2070,65 @@ mod server_policy_tests {
             negotiate_offering(&policy, TLS13, Some(vec![X25519MLKEM768, CURVESM2MLKEM768]))
                 .unwrap();
         assert_eq!(group, NamedGroup::X25519MLKEM768);
+    }
+
+    /// A FIPS build does not offer curveSM2MLKEM768 (SM2 first, not approved):
+    /// a client that offers only it finds no group, and one that also offers
+    /// X25519MLKEM768 gets that.
+    #[cfg(feature = "fips")]
+    #[test]
+    fn a_fips_build_offers_no_sm2() {
+        use rustls::crypto::aws_lc_rs::kx_group::{CURVESM2MLKEM768, X25519MLKEM768};
+        let policy = ServerTlsPolicy::from_config(
+            &tls("1.3"),
+            &PqcConfig::default(),
+            true,
+            ClientAuth::None,
+        )
+        .unwrap();
+        let tuples = super::group_tuples(&policy.provider);
+        assert!(
+            !tuples
+                .iter()
+                .flatten()
+                .any(|g| *g == NamedGroup::curveSM2MLKEM768),
+            "{tuples:?}"
+        );
+        assert!(negotiate_offering(&policy, TLS13, Some(vec![CURVESM2MLKEM768])).is_err());
+        let (group, _) =
+            negotiate_offering(&policy, TLS13, Some(vec![X25519MLKEM768, CURVESM2MLKEM768]))
+                .unwrap();
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+    }
+
+    /// The code points a FIPS build offers are the groups rustls's FIPS
+    /// module approves, wherever rustls implements one
+    #[cfg(feature = "fips")]
+    #[test]
+    fn the_approved_groups_are_the_fips_modules() {
+        for g in rustls::crypto::aws_lc_rs::ALL_KX_GROUPS {
+            assert_eq!(
+                crate::pqc_tls::fips_approved_group(u16::from(g.name())),
+                g.fips(),
+                "{:?}",
+                g.name()
+            );
+        }
+    }
+
+    /// What a FIPS build counts as approved, in every build
+    #[test]
+    fn fips_approved_groups() {
+        use crate::pqc_tls::fips_approved_group as approved;
+        for id in [
+            0x0017u16, 0x0018, 0x0019, 0x0200, 0x0201, 0x0202, 0x11EB, 0x11EC, 0x11ED,
+        ] {
+            assert!(approved(id), "0x{id:04X}");
+        }
+        // X25519, X448, curveSM2, its hybrid, brainpoolP256r1tls13, X25519MLKEM512
+        for id in [0x001Du16, 0x001E, 0x0029, 0x11EE, 0x001F, 0x11EA] {
+            assert!(!approved(id), "0x{id:04X}");
+        }
     }
 
     /// With pure ML-KEM-1024 offered, a CNSA 2.0 client -- ML-KEM-1024 listed
@@ -2199,8 +2259,14 @@ mod server_policy_tests {
             .filter(|g| !is_post_quantum_group(*g))
             .collect();
         assert_eq!(on_classical, off);
-        // X25519 is offered (RFC 8446 section 9.1, SHOULD), the last classical group
-        assert_eq!(off.last(), Some(&NamedGroup::X25519));
+        // X25519 is offered (RFC 8446 section 9.1, SHOULD), the last classical
+        // group, but not by a FIPS build (`pqc_tls::fips_approved_group`)
+        let last = if cfg!(feature = "fips") {
+            NamedGroup::secp256r1
+        } else {
+            NamedGroup::X25519
+        };
+        assert_eq!(off.last(), Some(&last));
     }
 
     /// The handshake agrees AES-256-GCM or ChaCha20 on every rustls
@@ -2572,12 +2638,15 @@ mod server_policy_tests {
         // One classical tuple: the client's own X25519 share is used, as the
         // OpenSSL listener uses it, rather than a HelloRetryRequest for
         // secp384r1, which a client sharing X25519 (Safari 18 and earlier)
-        // paid for in a round trip. The same in a FIPS build: the feature
-        // links AWS-LC's FIPS module, and the groups are the one plan both
-        // listeners offer (`every_group_is_offered_in_the_plans_tuples`). This
-        // asked for secp384r1 there only because rustls's own FIPS client, which
-        // the test used, offered no X25519.
-        assert_eq!(group, NamedGroup::X25519);
+        // paid for in a round trip. A FIPS build offers no X25519
+        // (`pqc_tls::fips_approved_group`, on both listeners): it asks for
+        // secp384r1, the tuple's first.
+        let expected = if cfg!(feature = "fips") {
+            NamedGroup::secp384r1
+        } else {
+            NamedGroup::X25519
+        };
+        assert_eq!(group, expected);
     }
 
     #[test]
@@ -3344,6 +3413,11 @@ pub fn server_provider(post_quantum: bool, pqc: &PqcConfig) -> CryptoProvider {
             .copied()
             .filter(|g| {
                 let name = g.name();
+                // A FIPS build offers the approved groups alone, as the
+                // OpenSSL listener's offer does (`pqc_tls::fips_allows`)
+                if !crate::pqc_tls::fips_allows(u16::from(name)) {
+                    return false;
+                }
                 if !is_post_quantum_group(name) {
                     return keep_classical;
                 }
@@ -3358,9 +3432,11 @@ pub fn server_provider(post_quantum: bool, pqc: &PqcConfig) -> CryptoProvider {
     // where that listener puts them
     #[cfg(feature = "pqc")]
     if post_quantum {
-        groups.extend(crate::provider_kx::groups(
-            crate::pqc_tls::offered_experimental_groups(pqc),
-        ));
+        groups.extend(
+            crate::provider_kx::groups(crate::pqc_tls::offered_experimental_groups(pqc))
+                .into_iter()
+                .filter(|g| crate::pqc_tls::fips_allows(u16::from(g.name()))),
+        );
     }
     groups.sort_by_key(|g| {
         let name = g.name();

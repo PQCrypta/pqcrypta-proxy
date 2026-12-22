@@ -87,6 +87,22 @@ impl PqcKemAlgorithm {
         }
     }
 
+    /// Whether a FIPS build may offer it ([`fips_approved_group`]): ML-KEM,
+    /// and the hybrids whose first component is approved.
+    pub fn fips_approved(&self) -> bool {
+        match self {
+            Self::X25519MlKem768
+            | Self::SecP256r1MlKem768
+            | Self::SecP384r1MlKem1024
+            | Self::MlKem512
+            | Self::MlKem768
+            | Self::MlKem1024 => true,
+            Self::X448MlKem1024 | Self::CurveSm2MlKem768 => false,
+            #[cfg(feature = "legacy-pqc")]
+            Self::Kyber768 | Self::X25519Kyber768 => false,
+        }
+    }
+
     /// Is this a hybrid algorithm (classical + PQC)?
     pub fn is_hybrid(&self) -> bool {
         match self {
@@ -260,6 +276,43 @@ pub fn standard_pq_group(id: u16) -> Option<(u8, bool)> {
     }
 }
 
+/// Whether FIPS 140-3 approves the key exchange of TLS group `id`: the NIST
+/// curves (SP 800-186), the safe-prime finite-field groups (SP 800-56A),
+/// ML-KEM (FIPS 203), and a hybrid whose first component is approved, which
+/// SP 800-56C rev 2 lets control approval and rustls rates its own groups by
+/// (X25519MLKEM768 sends its ML-KEM share first). Not X25519, X448, the
+/// brainpool curves, curveSM2 and its hybrid, nor an experimental KEM.
+pub const fn fips_approved_group(id: u16) -> bool {
+    matches!(
+        id,
+        // P-256, P-384, P-521
+        0x0017 | 0x0018 | 0x0019
+        // ffdhe2048 to ffdhe8192
+        | 0x0100
+            ..=0x0104
+        // ML-KEM-512, -768, -1024
+        | 0x0200 | 0x0201 | 0x0202
+        // SecP256r1MLKEM512, SecP256r1MLKEM768, X25519MLKEM768, SecP384r1MLKEM1024
+        | 0x11E9 | 0x11EB | 0x11EC | 0x11ED
+    )
+}
+
+/// The classical tuple the OpenSSL listener offers: P-384, P-256 and X25519
+/// (RFC 8446 section 9.1: P-256 MUST, X25519 SHOULD), and in a FIPS build
+/// P-384 and P-256 alone ([`fips_approved_group`])
+pub const CLASSICAL_TUPLE: &str = if cfg!(feature = "fips") {
+    "P-384:P-256"
+} else {
+    "P-384:P-256:X25519"
+};
+
+/// The groups a listener may offer: in a FIPS build (`--features fips`) the
+/// approved ones ([`fips_approved_group`]), on both listeners alike, so the
+/// FIPS mode the proxy announces holds for key exchange; in any other, all.
+pub const fn fips_allows(id: u16) -> bool {
+    !cfg!(feature = "fips") || fips_approved_group(id)
+}
+
 /// The order within an ML-KEM tier, strongest first: pure ML-KEM-1024 leads
 /// (the CNSA 2.0 TLS profile admits nothing else), then the hybrids, the
 /// most deployed first, then pure ML-KEM.
@@ -310,7 +363,7 @@ pub fn plan_every_group(
     let mut seen = std::collections::HashSet::new();
     let unique: Vec<&crate::provider_kx::ProviderGroup> = groups
         .iter()
-        .filter(|g| g.tls13 && seen.insert(g.id))
+        .filter(|g| g.tls13 && fips_allows(g.id) && seen.insert(g.id))
         .collect();
     let planned = |g: &crate::provider_kx::ProviderGroup| PlannedGroup {
         name: g.name.clone(),
@@ -816,6 +869,15 @@ impl PqcTlsProvider {
             if groups.iter().any(|(g, _, _)| *g == name) {
                 continue;
             }
+            if cfg!(feature = "fips") && !kem.fips_approved() {
+                if explicit {
+                    warn!(
+                        "{} is not FIPS-approved; a FIPS build does not offer it",
+                        name
+                    );
+                }
+                continue;
+            }
             if !kem.is_hybrid() && (config.require_hybrid || !explicit) {
                 if explicit {
                     warn!(
@@ -895,12 +957,19 @@ impl PqcTlsProvider {
         // before the classical fallback, so a client that offers one of these
         // and a classical group gets post-quantum.
         let experimental = offered_experimental_groups(config);
-        if !experimental.is_empty() {
+        if cfg!(feature = "fips") {
+            if !experimental.is_empty() {
+                warn!(
+                    "experimental_groups: none is FIPS-approved; a FIPS build offers none of {}",
+                    experimental.join(", ")
+                );
+            }
+        } else if !experimental.is_empty() {
             tuples.push(experimental.join(":"));
         }
 
         if config.fallback_to_classical && !config.require_hybrid {
-            tuples.push("P-384:P-256:X25519".to_string());
+            tuples.push(CLASSICAL_TUPLE.to_string());
         } else {
             // Warn whichever setting caused it. `require_hybrid` used to warn and
             // `fallback_to_classical = false` did not, so the more obscure of the
@@ -1757,7 +1826,7 @@ pub mod openssl_pqc {
             }
         }
         let groups = if accepted.is_empty() {
-            "P-384:P-256:X25519".to_string()
+            CLASSICAL_TUPLE.to_string()
         } else {
             accepted.join("/")
         };
@@ -2155,7 +2224,9 @@ mod tests {
         );
         assert_eq!(
             groups,
-            "MLKEM1024:SecP384r1MLKEM1024/X25519MLKEM768:SecP256r1MLKEM768:MLKEM768/P-384:P-256:X25519"
+            format!(
+                "MLKEM1024:SecP384r1MLKEM1024/X25519MLKEM768:SecP256r1MLKEM768:MLKEM768/{CLASSICAL_TUPLE}"
+            )
         );
 
         // require_hybrid: no pure ML-KEM and no classical tuple
@@ -2193,10 +2264,20 @@ mod tests {
             ..PqcConfig::default()
         };
         let x25519 = PqcKemAlgorithm::from_str("X25519MLKEM768");
+        // A FIPS build offers none of them: no experimental KEM is approved
+        let experimental = |offered: &str| {
+            if cfg!(feature = "fips") {
+                String::new()
+            } else {
+                format!("{offered}/")
+            }
+        };
         assert_eq!(
             PqcTlsProvider::build_groups_string(&config, &all, x25519),
-            "MLKEM1024:SecP384r1MLKEM1024/X25519MLKEM768:SecP256r1MLKEM768:MLKEM768/\
-             frodo1344shake:p384_frodo976shake/P-384:P-256:X25519"
+            format!(
+                "MLKEM1024:SecP384r1MLKEM1024/X25519MLKEM768:SecP256r1MLKEM768:MLKEM768/{}{CLASSICAL_TUPLE}",
+                experimental("frodo1344shake:p384_frodo976shake")
+            )
         );
         let hybrid_only = PqcConfig {
             require_hybrid: true,
@@ -2204,7 +2285,14 @@ mod tests {
         };
         assert_eq!(
             PqcTlsProvider::build_groups_string(&hybrid_only, &all, x25519),
-            "SecP384r1MLKEM1024/X25519MLKEM768:SecP256r1MLKEM768/p384_frodo976shake"
+            format!(
+                "SecP384r1MLKEM1024/X25519MLKEM768:SecP256r1MLKEM768{}",
+                if cfg!(feature = "fips") {
+                    ""
+                } else {
+                    "/p384_frodo976shake"
+                }
+            )
         );
     }
 
