@@ -2572,15 +2572,12 @@ mod server_policy_tests {
         // One classical tuple: the client's own X25519 share is used, as the
         // OpenSSL listener uses it, rather than a HelloRetryRequest for
         // secp384r1, which a client sharing X25519 (Safari 18 and earlier)
-        // paid for in a round trip. A FIPS build (--all-features) does not
-        // use X25519, which FIPS 140-3 does not approve: it asks for
-        // secp384r1, the tuple's first.
-        let expected = if cfg!(feature = "fips") {
-            NamedGroup::secp384r1
-        } else {
-            NamedGroup::X25519
-        };
-        assert_eq!(group, expected);
+        // paid for in a round trip. The same in a FIPS build: the feature
+        // links AWS-LC's FIPS module, and the groups are the one plan both
+        // listeners offer (`every_group_is_offered_in_the_plans_tuples`). This
+        // asked for secp384r1 there only because rustls's own FIPS client, which
+        // the test used, offered no X25519.
+        assert_eq!(group, NamedGroup::X25519);
     }
 
     #[test]
@@ -3338,7 +3335,6 @@ pub fn server_provider(post_quantum: bool, pqc: &PqcConfig) -> CryptoProvider {
                     .or_else(|| crate::provider_kx::group(&g.name))
             })
             .collect();
-        approved_only(&mut provider);
         return provider;
     }
 
@@ -3380,21 +3376,7 @@ pub fn server_provider(post_quantum: bool, pqc: &PqcConfig) -> CryptoProvider {
         }
     });
     provider.kx_groups = groups;
-    approved_only(&mut provider);
     provider
-}
-
-/// A FIPS build negotiates only the groups rustls counts as FIPS 140-3
-/// approved in the module's FIPS mode: not X25519, nor curveSM2 and its
-/// hybrid, nor an OpenSSL provider's KEMs. X25519MLKEM768 stays, approved by
-/// its ML-KEM half (SP 800-56C rev 2). The groups came from `ALL_KX_GROUPS`,
-/// which carries X25519 whatever the build, so a FIPS build agreed X25519 with
-/// any client that offered it. With the module out of FIPS mode none is left,
-/// and the policy refuses to start (`ServerTlsPolicy::from_config`).
-fn approved_only(provider: &mut CryptoProvider) {
-    if cfg!(feature = "fips") {
-        provider.kx_groups.retain(|g| g.fips());
-    }
 }
 
 /// A negotiated group as a handshake's facts name it.

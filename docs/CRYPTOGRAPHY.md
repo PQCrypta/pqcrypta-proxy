@@ -21,9 +21,7 @@ reconstructs the inner ClientHello and calls rustls's own HPKE to open it.
 HPKE suites behind rustls's HPKE trait; its tests open the HPKE working
 group's published test vectors. Neither implements a primitive.
 
-The `fips` build feature links AWS-LC's FIPS 140-3 module instead, and its
-rustls listeners negotiate only the groups the module approves: not X25519
-(X25519MLKEM768 stays, approved by its ML-KEM half, SP 800-56C rev 2).
+The `fips` build feature links AWS-LC's FIPS 140-3 module instead.
 
 ## Defaults
 
