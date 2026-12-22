@@ -331,11 +331,9 @@ See the documentation of the CryptoProvider type for more information.
             };
         }
 
-        for cs in &self.cipher_suites {
-            let SupportedCipherSuite::Tls13(cs) = cs else {
-                continue;
-            };
-
+        // `tls13()` rather than a `let ... else` on the variant: without the `tls12`
+        // feature that pattern is irrefutable, which `-D warnings` refuses
+        for cs in self.cipher_suites.iter().filter_map(|cs| cs.tls13()) {
             if cs.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256 {
                 if let Some(quic_suite) = cs.quic_suite() {
                     return Ok(quic_suite);
