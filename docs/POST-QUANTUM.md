@@ -86,12 +86,14 @@ Whichever setting removes the classical group, the proxy now logs a warning sayi
 
 > **Important**: PQC support is read from the OpenSSL the proxy links, not from a binary: at startup it asks that library for its version and offers each post-quantum group to a scratch context, the call the listeners make, so the answer is about the library that serves the handshakes. With `require_pqc_provider = true` (the default) a library without ML-KEM stops startup; with it false the proxy falls back to a standard rustls listener that accepts TLS 1.2 and does not negotiate X25519MLKEM768. It used to run an `openssl` binary named by `openssl_path` and `openssl_lib_path`, `/usr/local/openssl-3.5` by default, which spoke for that build rather than the linked one, and a host without the path refused to start under the default `require_pqc_provider` unless it named its own. Both settings are gone; a configuration that still sets them is told they are ignored.
 
-**OpenSSL 4.0.** The deployment's TCP listener links OpenSSL 4.0.3, with
-liboqs 0.16.0 and oqs-provider 0.12.0 for the FrodoKEM and HQC groups, from its
-own prefix, `/usr/local/openssl-4.0.3`. 4.0 is what adds curveSM2MLKEM768 to
+**OpenSSL 4.x.** The deployment's TCP listener links OpenSSL 4.1.1, with
+liboqs 0.17.0 and oqs-provider (its main branch at 9850e3e4b7; 0.12.0 does not
+build against liboqs 0.17) for the FrodoKEM and HQC groups, from its own prefix,
+`/usr/local/openssl-4.1.1`. That provider withdraws SecP256r1MLKEM512 on
+OpenSSL 4, so the listener no longer offers it. 4.0 is what adds curveSM2MLKEM768 to
 TCP (QUIC has it through the vendored rustls). 4.0's library soname is
 `libssl.so.4`, so the binary carries the prefix as `DT_RPATH`
-(`RUSTFLAGS="-C link-arg=-Wl,--disable-new-dtags,-rpath,/usr/local/openssl-4.0.3/lib64"`
+(`RUSTFLAGS="-C link-arg=-Wl,--disable-new-dtags,-rpath,/usr/local/openssl-4.1.1/lib64"`
 with `OPENSSL_DIR` pointing at the prefix) and loads it whatever
 `LD_LIBRARY_PATH` says. That leaves the system's OpenSSL 3, and everything
 else linked against it, as it was. The `openssl` crate has to be 0.10.81 or
