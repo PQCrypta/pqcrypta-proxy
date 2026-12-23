@@ -1,7 +1,7 @@
 name: Setup OpenSSL (Linux)
 description: >
   Build and cache OpenSSL on a Linux runner and export the env the openssl
-  crate reads: 4.0.3, the version the production nodes link, with zlib, brotli
+  crate reads: 4.1.1, the version the production nodes link, with zlib, brotli
   and zstd for RFC 8879 certificate compression, as theirs has. ubuntu-latest
   ships OpenSSL 3.0, which lacks symbols the proxy links (SSL_get0_group_name,
   SSL_CTX_compress_certs) and native ML-KEM. macOS/Windows CI install a recent
@@ -10,10 +10,10 @@ description: >
 inputs:
   version:
     description: OpenSSL version to build
-    default: "4.0.3"
+    default: "4.1.1"
   sha256:
     description: SHA-256 of openssl-<version>.tar.gz, as the OpenSSL project publishes it
-    default: "325b5c806167c13b40b1ffeadfe0248197c00eccc4cf123ec1e28d2d2fd216d9"
+    default: "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62"
 
 runs:
   using: composite

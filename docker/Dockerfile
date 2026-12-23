@@ -27,7 +27,7 @@
 #         defaultMode: 0400
 
 # Stage 1: Build
-# OpenSSL 4.0.3, the version production links, built here as CI builds it
+# OpenSSL 4.1.1, the version production links, built here as CI builds it
 # (.github/actions/setup-openssl-linux): the archive checked against its
 # published SHA-256, zlib, brotli and zstd for RFC 8879 certificate
 # compression, and all of it linked statically into the binary. Trixie's own
@@ -52,8 +52,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libzstd-dev \
     && rm -rf /var/lib/apt/lists/*
 
-ARG OPENSSL_VERSION=4.0.3
-ARG OPENSSL_SHA256=325b5c806167c13b40b1ffeadfe0248197c00eccc4cf123ec1e28d2d2fd216d9
+ARG OPENSSL_VERSION=4.1.1
+ARG OPENSSL_SHA256=cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
 # The configuration directory is Debian's, where ca-certificates puts the CA
 # store. libcrypto's archive needs the compression libraries' archives at
 # link time: beside it, where openssl-sys looks for what OPENSSL_LIBS names.

@@ -1257,7 +1257,7 @@ pub mod openssl_pqc {
     /// "unknown algorithms in algs are ignored"
     /// (`SSL_CTX_set1_cert_comp_preference(3)`), so one list fits every build. The
     /// client's order then picks among the algorithms both sides have. The stack
-    /// under `/usr/local/openssl-4.0.3` has all three
+    /// under `/usr/local/openssl-<version>` has all three
     /// (`pqcrypta-configs/openssl/build-openssl-stack.sh`). Built with zlib alone,
     /// it sent a plain Certificate to a client offering only brotli, as BoringSSL's
     /// clients do.

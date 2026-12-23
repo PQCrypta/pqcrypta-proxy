@@ -45,7 +45,7 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-  # The binary, built the way CI builds it: against OpenSSL 4.0.3, the version
+  # The binary, built the way CI builds it: against OpenSSL 4.1.1, the version
   # production links, because the runner's OpenSSL 3.0 lacks the 3.2+ symbols
   # the proxy links (SSL_get0_group_name, SSL_CTX_compress_certs) and the
   # release build failed to link against it. Linked statically, with the
