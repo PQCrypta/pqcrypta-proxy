@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.37.0](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.6...v0.37.0) (2026-12-23)
+
+
+### Features
+
+* **crawler-verify:** say when each operator's list was last fetched ([7380a56](https://github.com/PQCrypta/pqcrypta-proxy/commit/7380a56b6af4e9fe6abdef50c6e826e4d42dae1f))
+* **http1:** refuse a request that carries both Content-Length and Transfer-Encoding, or a head line ended by a bare LF (RFC 9112 sections 6.1 and 2.2) ([7380a56](https://github.com/PQCrypta/pqcrypta-proxy/commit/7380a56b6af4e9fe6abdef50c6e826e4d42dae1f))
+* **pqc:** end-to-end HNDL exposure telemetry and shadow PQC enforcement simulator ([#426](https://github.com/PQCrypta/pqcrypta-proxy/issues/426)) ([0486ec7](https://github.com/PQCrypta/pqcrypta-proxy/commit/0486ec740851678c723fc94bcebeeaca7f518580))
+* **quic:** opt-in transport-aware origin steering with guardrails ([#428](https://github.com/PQCrypta/pqcrypta-proxy/issues/428)) ([1abde0b](https://github.com/PQCrypta/pqcrypta-proxy/commit/1abde0b6eaeb64caa04658877b666124712fe336))
+* **security:** AI signals, canary decoys and Web Bot Auth at the edge ([#433](https://github.com/PQCrypta/pqcrypta-proxy/issues/433)) ([684561b](https://github.com/PQCrypta/pqcrypta-proxy/commit/684561bf95593e25030e7189baa6ad6b32e10417))
+* **security:** authenticated QUIC security gossip mesh ([#427](https://github.com/PQCrypta/pqcrypta-proxy/issues/427)) ([d61fba2](https://github.com/PQCrypta/pqcrypta-proxy/commit/d61fba2320eaa61167b87c13b7ff26bf51e35611))
+* **security:** refuted crawler names refused, argument-scoped WAF exclusions, shared egress spared automatic blocks ([#450](https://github.com/PQCrypta/pqcrypta-proxy/issues/450)) ([133de7a](https://github.com/PQCrypta/pqcrypta-proxy/commit/133de7a27bb0746683057baad8e09a8a773f5a5f))
+* **security:** Web Bot Auth verified as the draft profiles it; SAIL and published crawler lists ([#434](https://github.com/PQCrypta/pqcrypta-proxy/issues/434)) ([3b12b9e](https://github.com/PQCrypta/pqcrypta-proxy/commit/3b12b9e2684603f9e6fde39f89d368e5965aea10))
+* **tls:** a FIPS build offers only FIPS-approved key exchange groups, on both listeners ([#459](https://github.com/PQCrypta/pqcrypta-proxy/issues/459)) ([d6f4cce](https://github.com/PQCrypta/pqcrypta-proxy/commit/d6f4cce28411cffafd0c02efe1cf3c4272ec7246))
+
+
+### Bug Fixes
+
+* **build:** OpenSSL 4.1.1 in CI, the release binaries and the container image ([#460](https://github.com/PQCrypta/pqcrypta-proxy/issues/460)) ([98d5b39](https://github.com/PQCrypta/pqcrypta-proxy/commit/98d5b39f0e4e599d98cdbedfae52d1f7002b5d40))
+* **scripts:** the log reader counts a decoy as a refused request, and reads each line once ([17f68c8](https://github.com/PQCrypta/pqcrypta-proxy/commit/17f68c85e07b5cff9ea228846333ae96b2e41d03))
+* **scripts:** the log reader's ban leaves an operator's release standing for a day ([7c53ddf](https://github.com/PQCrypta/pqcrypta-proxy/commit/7c53ddf02075cfa8e9df26249d5db4d9b6b63875))
+* **security:** a client on the person's own machine wearing a crawler's name is unverifiable, not a spoofer ([#449](https://github.com/PQCrypta/pqcrypta-proxy/issues/449)) ([b59143d](https://github.com/PQCrypta/pqcrypta-proxy/commit/b59143d732b522bd8c24dc137df9492dcbd7dc34))
+* **security:** a validation run writes no state, and the state files others read are readable whatever the umask ([f68f2f0](https://github.com/PQCrypta/pqcrypta-proxy/commit/f68f2f075b56fb611d776126868b58a619b6289b))
+* **tls:** rustls fork on 0.23.49; QUIC keeps each handshake message in one packet number space ([#458](https://github.com/PQCrypta/pqcrypta-proxy/issues/458)) ([1ca6d9e](https://github.com/PQCrypta/pqcrypta-proxy/commit/1ca6d9ee3b79d53b705ba138392213c7c2a5295a))
+* **web-bot-auth:** a Signature-Agent member is its JWK Set's URL, fetched as given and identifying the agent (draft-ietf-webbotauth-httpsig-protocol-01) ([7380a56](https://github.com/PQCrypta/pqcrypta-proxy/commit/7380a56b6af4e9fe6abdef50c6e826e4d42dae1f))
+
 ## [0.36.6](https://github.com/PQCrypta/pqcrypta-proxy/compare/v0.36.5...v0.36.6) (2026-12-16)
 
 
