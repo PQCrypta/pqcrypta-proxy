@@ -1316,8 +1316,9 @@ pub mod openssl_pqc {
         // only the preference set, and the call reporting success, pqcrypta.com
         // went on answering a zlib-offering client with a plain 3,435-byte
         // Certificate. Safe to call here: the certificate is loaded before this
-        // point at every call site. Algorithm 0 compresses with each one the
-        // preference kept.
+        // point at every call site, except a default one `pqc.enable_signatures`
+        // refuses, which leaves nothing to compress. Algorithm 0 compresses with
+        // each one the preference kept.
         //
         // It returns 0 for two different reasons: the compression failed (an
         // error on OpenSSL's queue), or no chain came out smaller, in which
@@ -1325,7 +1326,8 @@ pub mod openssl_pqc {
         // signatures are close to random and do not shrink. The queue is
         // emptied first, so what is on it afterwards is this call's.
         drop(openssl::error::ErrorStack::get());
-        // SAFETY: `ctx` is the live SSL_CTX, its certificate already loaded.
+        // SAFETY: `ctx` is the live SSL_CTX, its certificate, if it has one,
+        // already loaded.
         let compressed = unsafe { SSL_CTX_compress_certs(ctx, 0) };
         let errors = openssl::error::ErrorStack::get();
 
@@ -1620,15 +1622,25 @@ pub mod openssl_pqc {
         }
         .map_err(|e| format!("Failed to create SSL acceptor: {}", e))?;
         apply_tls_settings(&mut builder, pqc_provider)?;
-        builder
-            .set_certificate_chain_file(default_cert_path)
-            .map_err(|e| format!("Failed to load default certificate chain: {}", e))?;
-        builder
-            .set_private_key_file(default_key_path, SslFiletype::PEM)
-            .map_err(|e| format!("Failed to load default private key: {}", e))?;
         // The names the default certificate covers: a server name among them
         // is answered with it, whether or not the SNI map has a context for it
-        let default_names = default_certificate_names(default_cert_path)?;
+        let default_names = match refuse_ml_dsa_certificate(default_cert_path) {
+            Ok(()) => {
+                builder
+                    .set_certificate_chain_file(default_cert_path)
+                    .map_err(|e| format!("Failed to load default certificate chain: {}", e))?;
+                builder
+                    .set_private_key_file(default_key_path, SslFiletype::PEM)
+                    .map_err(|e| format!("Failed to load default private key: {}", e))?;
+                default_certificate_names(default_cert_path)?
+            }
+            // The other hosts are still served, as by the rustls resolver:
+            // only a client the default certificate would answer is refused
+            Err(e) => {
+                warn!("Default certificate not loaded — {}", e);
+                HashMap::new()
+            }
+        };
         apply_pqc_groups(&mut builder, pqc_provider);
         enable_cert_compression(builder.as_ptr());
         builder
@@ -1666,6 +1678,37 @@ pub mod openssl_pqc {
         });
 
         Ok(builder.build())
+    }
+
+    /// An error if `pqc.enable_signatures` is false and `cert_path` holds a
+    /// certificate for an ML-DSA key of any level, where the rustls listeners'
+    /// `tls::load_certified_key` refuses ML-DSA-87 alone. The certificate is
+    /// read rather than the key, which may be encrypted. A file that does not
+    /// parse is left to the caller's own load to report.
+    fn refuse_ml_dsa_certificate(cert_path: &Path) -> Result<(), String> {
+        use openssl::pkey::KeyType;
+        if crate::tls::ml_dsa_signing_enabled() {
+            return Ok(());
+        }
+        let Some(key) = std::fs::read(cert_path)
+            .ok()
+            .and_then(|pem| openssl::x509::X509::from_pem(&pem).ok())
+            .and_then(|leaf| leaf.public_key().ok())
+        else {
+            return Ok(());
+        };
+        if [KeyType::ML_DSA_44, KeyType::ML_DSA_65, KeyType::ML_DSA_87]
+            .into_iter()
+            .any(|ml_dsa| key.is_a(ml_dsa))
+        {
+            return Err(format!(
+                "{:?} is an ML-DSA certificate but pqc.enable_signatures is false. \
+                 Set it true to serve post-quantum certificate signatures, or \
+                 point this host at a classical certificate.",
+                cert_path
+            ));
+        }
+        Ok(())
     }
 
     /// A domain's ML-DSA companion, `{domain}.mldsa.crt` / `.mldsa.key` beside
@@ -1720,6 +1763,7 @@ pub mod openssl_pqc {
         let mut builder = openssl::ssl::SslContext::builder(SslMethod::tls_server())
             .map_err(|e| format!("Failed to create SslContext builder: {}", e))?;
         apply_tls_settings(&mut builder, pqc_provider)?;
+        refuse_ml_dsa_certificate(cert_path)?;
         builder
             .set_certificate_chain_file(cert_path)
             .map_err(|e| format!("Failed to load cert {:?}: {}", cert_path, e))?;
@@ -1755,6 +1799,7 @@ pub mod openssl_pqc {
         let mut builder = openssl::ssl::SslContext::builder(SslMethod::tls_server())
             .map_err(|e| format!("Failed to create SslContext builder: {}", e))?;
         apply_tls_settings(&mut builder, pqc_provider)?;
+        refuse_ml_dsa_certificate(cert_path)?;
         builder
             .set_certificate_chain_file(cert_path)
             .map_err(|e| format!("Failed to load cert {:?}: {}", cert_path, e))?;
