@@ -1450,12 +1450,33 @@ pub fn zero_rtt_accept_server_config(
     crate::cert_compression::apply(&mut config);
     // Advertised in the ticket, and honoured rather than declined.
     config.max_early_data_size = u32::MAX;
+    // A retry would refuse the early data this port exists to accept
+    take_the_clients_share(&mut config);
 
     Ok(Arc::new(quic_server_config(config).map_err(|e| {
         anyhow::anyhow!("failed to build the 0-RTT QUIC config: {e}")
     })?))
 }
 
+/// The configuration behind `q-zero-rtt-reject`: early data offered in the
+/// ticket and refused when it arrives, with the handshake otherwise as
+/// ordinary as it can be.
+///
+/// **Offering it.** A client only sends early data if a previous session
+/// ticket said it could. Production sets `max_early_data_size` to zero unless
+/// 0-RTT is explicitly enabled -- a sound default, and one that would make this
+/// test permanently unexercisable. Here it is opened up, and resumption is left
+/// stateful: rustls advertises early data only beside it (RFC 8446 §8.1).
+///
+/// **Refusing it.** `refuse_early_data` (the rustls fork's) declines the offer
+/// in EncryptedExtensions, so the client learns of the refusal exactly where
+/// RFC 9001 §4.6.2 has it learn, and the handshake carries on.
+///
+/// **Nothing else.** The client's own key share is taken
+/// ([`take_the_clients_share`]). Without that, a client whose first share is
+/// not the group this server ranks best is sent a HelloRetryRequest, and the
+/// retry, not this port, refuses its early data: the test then measures how
+/// the client follows a retry, which `q-zero-rtt-hrr` asks on its own.
 pub fn zero_rtt_reject_server_config(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
 ) -> anyhow::Result<Arc<quinn::crypto::rustls::QuicServerConfig>> {
@@ -1471,10 +1492,63 @@ pub fn zero_rtt_reject_server_config(
     config.max_early_data_size = u32::MAX;
     // ...and declined every time, which is what the test is about.
     config.refuse_early_data = true;
+    take_the_clients_share(&mut config);
 
     Ok(Arc::new(quic_server_config(config).map_err(|e| {
         anyhow::anyhow!("failed to build the 0-RTT QUIC config: {e}")
     })?))
+}
+
+/// The configuration behind `q-zero-rtt-hrr`: early data offered in the ticket,
+/// and every resumption answered with a HelloRetryRequest.
+///
+/// RFC 8446 §4.2.10 has early data rejected whenever a HelloRetryRequest is
+/// sent, and §4.1.2 has the client's second ClientHello remove "early_data":
+/// early data is not permitted after one. A client that keeps it is refused
+/// with `illegal_parameter` (`EarlyDataAttemptedInSecondClientHello`).
+///
+/// The retry carries a cookie (`hello_retry_on_resumption`, the rustls
+/// fork's), which asks nothing of the key exchange, so every client can follow
+/// it: one that already sent a share for the group chosen is asked only to
+/// return the cookie. Within that, the client's own share is taken, as on the
+/// rejecting port, so the retry is the one thing this port changes.
+pub fn zero_rtt_hello_retry_server_config(
+    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+) -> anyhow::Result<Arc<quinn::crypto::rustls::QuicServerConfig>> {
+    let mut config = RustlsServerConfig::builder_with_provider(Arc::new(build_pqc_provider()))
+        .with_protocol_versions(&[&TLS13])
+        .map_err(|e| anyhow::anyhow!("failed to set protocol versions: {e}"))?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    crate::cert_compression::apply(&mut config);
+    // Advertised in the ticket, so a client offers early data...
+    config.max_early_data_size = u32::MAX;
+    // ...and refused by the retry, before the server could take any
+    config.hello_retry_on_resumption = true;
+    config.refuse_early_data = true;
+    take_the_clients_share(&mut config);
+
+    Ok(Arc::new(quic_server_config(config).map_err(|e| {
+        anyhow::anyhow!("failed to build the 0-RTT retry QUIC config: {e}")
+    })?))
+}
+
+/// One tuple holding every group the provider offers, so a group the client
+/// sent a share for is taken and no HelloRetryRequest is sent for a better one.
+///
+/// The 0-RTT ports need it since the rustls fork moved to 0.23.49 (#458), whose
+/// servers rank the groups and retry a client that shared a group below the
+/// best one it lists. ngtcp2 lists X25519MLKEM768 but shares X25519, so it was
+/// retried, and the retry, not the port, refused its early data.
+fn take_the_clients_share(config: &mut RustlsServerConfig) {
+    config.kx_group_tuples = vec![config
+        .crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|group| group.name())
+        .collect()];
 }
 
 /// A provider offering exactly one key-exchange group.
@@ -3862,33 +3936,23 @@ impl TlsProvider {
     /// A QUIC server configuration that offers 0-RTT and then always refuses it.
     ///
     /// For the conformance suite's `q-zero-rtt-reject`, which needs a client to
-    /// genuinely attempt early data and genuinely have it rejected. Both halves
-    /// have to be arranged, and they pull in opposite directions.
+    /// genuinely attempt early data and genuinely have it rejected, and nothing
+    /// else: see [`zero_rtt_reject_server_config`].
     ///
-    /// **Offering it.** A client only sends early data if a previous session
-    /// ticket said it could, and rustls issues no tickets at all without a
-    /// ticketer. The production configuration sets `max_early_data_size` to zero
-    /// unless 0-RTT is explicitly enabled — a sound default, and one that would
-    /// make this test permanently unexercisable. Here it is opened up.
-    ///
-    /// **Refusing it.** Not by rejecting the early data after the fact, but by
-    /// making acceptance impossible: the accepted key-exchange groups are cut
-    /// down to ones no client puts in its speculative first key share, so the
-    /// server must answer with a HelloRetryRequest. RFC 8446 §4.2.10 has any
-    /// 0-RTT rejected whenever a HelloRetryRequest is sent, so the rejection is
-    /// structural rather than conditional — it does not depend on getting a
-    /// decision right at the moment the early data arrives.
-    ///
-    /// The groups left in are ones every TLS 1.3 implementation supports and
-    /// almost none key-shares first, so the handshake always completes, one
-    /// round trip later than it would have.
-    ///
-    /// Not for production traffic: it costs every visitor an extra round trip
-    /// and permits early data on a proxy that does not deduplicate replays.
+    /// Not for production traffic: it permits early data on a proxy that does
+    /// not deduplicate replays.
     pub fn build_zero_rtt_reject_config(
         &self,
     ) -> anyhow::Result<Arc<quinn::crypto::rustls::QuicServerConfig>> {
         zero_rtt_reject_server_config(self.resolver.clone())
+    }
+
+    /// The retrying counterpart, for `q-zero-rtt-hrr`: see
+    /// [`zero_rtt_hello_retry_server_config`].
+    pub fn build_zero_rtt_hello_retry_config(
+        &self,
+    ) -> anyhow::Result<Arc<quinn::crypto::rustls::QuicServerConfig>> {
+        zero_rtt_hello_retry_server_config(self.resolver.clone())
     }
 
     /// The accepting counterpart, for `q-zero-rtt-replay`.
