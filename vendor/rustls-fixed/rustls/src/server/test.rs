@@ -380,6 +380,23 @@ mod tests {
     /// Offer a resumable PSK at `index` (preceded by unknown identities) along with an
     /// early data request, returning the selected PSK index and whether early data was accepted.
     fn resume_with_early_data(index: usize) -> (Option<u16>, bool) {
+        let config = resumable_config(false);
+        let ch = resuming_hello(index);
+        let mut conn = ServerConnection::new(config.into()).unwrap();
+        conn.read_tls(&mut ch.into_wire_bytes().as_slice())
+            .unwrap();
+        conn.process_new_packets().unwrap();
+
+        let selected = server_hello_psk(&server_flight(&mut conn)).expect("expected ServerHello");
+        (selected, conn.early_data().is_some())
+    }
+
+    const RESUMABLE_TICKET: &[u8] = b"resumable ticket";
+    const RESUMABLE_SECRET: [u8; 32] = [0x42u8; 32];
+
+    /// A TLS 1.3 server holding one resumable session, taking early data, and
+    /// retrying every resumption with a cookie when `retry` is set
+    fn resumable_config(retry: bool) -> ServerConfig {
         // ensures X25519 is offered irrespective of cfg(feature = "fips"), to match
         // `minimal_client_hello()`
         let provider = CryptoProvider {
@@ -393,20 +410,13 @@ mod tests {
             .with_single_cert(server_cert(), server_key())
             .unwrap();
         config.max_early_data_size = 1024;
+        config.hello_retry_on_resumption = retry;
 
-        let SupportedCipherSuite::Tls13(suite) =
-            super::provider::cipher_suite::TLS13_AES_128_GCM_SHA256
-        else {
-            unreachable!();
-        };
-
-        let secret = [0x42u8; 32];
-        let ticket = b"resumable ticket";
         let session = persist::ServerSessionValue::new(
             None,
             ProtocolVersion::TLSv1_3,
-            suite.common.suite,
-            &secret,
+            resumable_suite().common.suite,
+            &RESUMABLE_SECRET,
             None,
             None,
             vec![],
@@ -416,12 +426,27 @@ mod tests {
         assert!(
             config
                 .session_storage
-                .put(ticket.to_vec(), session.get_encoding())
+                .put(RESUMABLE_TICKET.to_vec(), session.get_encoding())
         );
+        config
+    }
 
+    fn resumable_suite() -> &'static Tls13CipherSuite {
+        let SupportedCipherSuite::Tls13(suite) =
+            super::provider::cipher_suite::TLS13_AES_128_GCM_SHA256
+        else {
+            unreachable!();
+        };
+        suite
+    }
+
+    /// A ClientHello resuming the stored session at PSK `index` (preceded by unknown
+    /// identities), with a genuine binder, a key share for X25519 and an early data request
+    fn resuming_hello(index: usize) -> Message<'static> {
+        let suite = resumable_suite();
         let binder_len = suite.common.hash_provider.output_len();
         let mut identities = vec![PresharedKeyIdentity::new(b"unknown ticket".to_vec(), 0); index];
-        identities.push(PresharedKeyIdentity::new(ticket.to_vec(), 0));
+        identities.push(PresharedKeyIdentity::new(RESUMABLE_TICKET.to_vec(), 0));
         let binders = vec![PresharedKeyBinder::from(vec![0u8; binder_len]); identities.len()];
 
         let mut ch = minimal_client_hello();
@@ -438,7 +463,7 @@ mod tests {
         let mut hmp = HandshakeMessagePayload(HandshakePayload::ClientHello(ch));
 
         // compute a genuine binder for the resumable PSK over the final ClientHello
-        let key_schedule = KeyScheduleEarly::new(suite, &secret);
+        let key_schedule = KeyScheduleEarly::new(suite, &RESUMABLE_SECRET);
         let handshake_hash = suite
             .common
             .hash_provider
@@ -452,28 +477,141 @@ mod tests {
             .unwrap()
             .binders[index] = PresharedKeyBinder::from(binder.as_ref().to_vec());
 
-        let ch = Message {
+        Message {
             version: ProtocolVersion::TLSv1_3,
             payload: MessagePayload::handshake(hmp),
-        };
+        }
+    }
+
+    /// The server's next flight, as written
+    fn server_flight(conn: &mut ServerConnection) -> Vec<u8> {
+        let mut flight = vec![];
+        conn.write_tls(&mut flight).unwrap();
+        flight
+    }
+
+    /// The PSK a ServerHello opening `flight` selected; `None` if it opens with another message
+    fn server_hello_psk(flight: &[u8]) -> Option<Option<u16>> {
+        let mut r = Reader::init(&flight[HEADER_SIZE..]);
+        match HandshakeMessagePayload::read(&mut r).unwrap().0 {
+            HandshakePayload::ServerHello(server_hello) => Some(server_hello.extensions.preshared_key),
+            _ => None,
+        }
+    }
+
+    /// The group and cookie a HelloRetryRequest opening `flight` carried; `None` if it
+    /// opens with another message
+    fn retry_request(flight: &[u8]) -> Option<(Option<NamedGroup>, Option<Vec<u8>>)> {
+        let mut r = Reader::init(&flight[HEADER_SIZE..]);
+        match HandshakeMessagePayload::read(&mut r).unwrap().0 {
+            HandshakePayload::HelloRetryRequest(retry) => Some((
+                retry.extensions.key_share,
+                retry
+                    .extensions
+                    .cookie
+                    .as_ref()
+                    .map(|cookie| cookie.0.clone()),
+            )),
+            _ => None,
+        }
+    }
+
+    fn client_hello_bytes(hello: ClientHelloPayload) -> Vec<u8> {
+        Message {
+            version: ProtocolVersion::TLSv1_3,
+            payload: MessagePayload::handshake(HandshakeMessagePayload(
+                HandshakePayload::ClientHello(hello),
+            )),
+        }
+        .into_wire_bytes()
+    }
+
+    /// A server retrying every resumption, after the resuming hello: the cookie its
+    /// HelloRetryRequest carried, and the connection awaiting the second hello
+    fn after_cookie_retry() -> (ServerConnection, Vec<u8>) {
+        let config = resumable_config(true);
+        let ch = resuming_hello(0);
         let mut conn = ServerConnection::new(config.into()).unwrap();
         conn.read_tls(&mut ch.into_wire_bytes().as_slice())
             .unwrap();
         conn.process_new_packets().unwrap();
+        assert!(
+            conn.early_data().is_none(),
+            "early data is never accepted on a HelloRetryRequest"
+        );
 
-        let mut flight = vec![];
-        conn.write_tls(&mut flight).unwrap();
-        let mut r = Reader::init(&flight[HEADER_SIZE..]);
-        let HandshakeMessagePayload(HandshakePayload::ServerHello(server_hello)) =
-            HandshakeMessagePayload::read(&mut r).unwrap()
-        else {
-            panic!("expected ServerHello");
-        };
+        let (group, cookie) = retry_request(&server_flight(&mut conn))
+            .expect("a resuming hello on a server retrying every resumption draws a HelloRetryRequest");
+        // the client sent a share for X25519, the only group, so it is asked for the
+        // cookie alone: naming a group it sent a share for would have it abort
+        // (RFC 8446 section 4.1.4)
+        assert_eq!(group, None);
+        let cookie = cookie.expect("the HelloRetryRequest carries a cookie");
+        assert_eq!(cookie.len(), 32);
+        (conn, cookie)
+    }
 
-        (
-            server_hello.extensions.preshared_key,
-            conn.early_data().is_some(),
-        )
+    #[test]
+    fn resuming_hello_draws_a_cookie_retry() {
+        after_cookie_retry();
+    }
+
+    #[test]
+    fn second_hello_returning_the_cookie_is_answered() {
+        let (mut conn, cookie) = after_cookie_retry();
+        let mut second = minimal_client_hello();
+        second.cipher_suites = vec![resumable_suite().common.suite];
+        second.extensions.cookie = Some(PayloadU16::new(cookie));
+        conn.read_tls(&mut client_hello_bytes(second).as_slice())
+            .unwrap();
+        conn.process_new_packets().unwrap();
+        assert!(server_hello_psk(&server_flight(&mut conn)).is_some());
+    }
+
+    #[test]
+    fn second_hello_must_return_the_cookie() {
+        // RFC 8446 section 4.2.2: the client copies the cookie into its second hello
+        for returned in [None, Some(vec![0u8; 32])] {
+            let (mut conn, _cookie) = after_cookie_retry();
+            let mut second = minimal_client_hello();
+            second.cipher_suites = vec![resumable_suite().common.suite];
+            second.extensions.cookie = returned.map(PayloadU16::new);
+            conn.read_tls(&mut client_hello_bytes(second).as_slice())
+                .unwrap();
+            assert_eq!(
+                conn.process_new_packets().unwrap_err(),
+                PeerMisbehaved::HelloRetryRequestCookieNotReturned.into(),
+            );
+        }
+    }
+
+    #[test]
+    fn second_hello_keeping_early_data_after_a_cookie_retry_is_refused() {
+        // RFC 8446 section 4.1.2: early data is not permitted after a HelloRetryRequest,
+        // so the second hello removes "early_data"
+        let (mut conn, cookie) = after_cookie_retry();
+        let mut second = minimal_client_hello();
+        second.cipher_suites = vec![resumable_suite().common.suite];
+        second.extensions.cookie = Some(PayloadU16::new(cookie));
+        second.extensions.early_data_request = Some(());
+        conn.read_tls(&mut client_hello_bytes(second).as_slice())
+            .unwrap();
+        assert_eq!(
+            conn.process_new_packets().unwrap_err(),
+            PeerMisbehaved::EarlyDataAttemptedInSecondClientHello.into(),
+        );
+    }
+
+    #[test]
+    fn a_fresh_hello_is_not_retried() {
+        // only a resumption is retried: a hello offering no PSK is answered as ever
+        let mut conn = ServerConnection::new(resumable_config(true).into()).unwrap();
+        let mut hello = minimal_client_hello();
+        hello.cipher_suites = vec![resumable_suite().common.suite];
+        conn.read_tls(&mut client_hello_bytes(hello).as_slice())
+            .unwrap();
+        conn.process_new_packets().unwrap();
+        assert!(server_hello_psk(&server_flight(&mut conn)).is_some());
     }
 
     static TLS13_AES_128_GCM_SHA256_ALT: SupportedCipherSuite =

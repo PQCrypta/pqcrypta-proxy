@@ -1346,7 +1346,11 @@ impl Session {
         // "resumes but offers none" became an informative verdict, the retry
         // overwrote the refusal it was recovering from, and our client read
         // as never sending early data on the one port that had refused it.
-        if matches!(test.id, "q-zero-rtt-reject" | "q-zero-rtt-replay") && !ev.met_early_data() {
+        if matches!(
+            test.id,
+            "q-zero-rtt-reject" | "q-zero-rtt-hrr" | "q-zero-rtt-replay"
+        ) && !ev.met_early_data()
+        {
             if let Some(existing) = self.evidence.get(test.id) {
                 if existing.met_early_data() {
                     tracing::info!(
@@ -1378,8 +1382,10 @@ impl Session {
         // except on the 0-RTT ports, where the connection carrying early data
         // is the measurement however it ended, and the one before it only
         // fetched the ticket.
-        let zero_rtt_measurement =
-            matches!(test.id, "q-zero-rtt-reject" | "q-zero-rtt-replay") && ev.met_early_data();
+        let zero_rtt_measurement = matches!(
+            test.id,
+            "q-zero-rtt-reject" | "q-zero-rtt-hrr" | "q-zero-rtt-replay"
+        ) && ev.met_early_data();
         if !ev.shows_an_ending() && !zero_rtt_measurement {
             if let Some(existing) = self.evidence.get(test.id) {
                 if existing.shows_an_ending() {

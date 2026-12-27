@@ -702,6 +702,9 @@ impl ExpectClientHello {
 
 pub(super) struct PreviousClientHello {
     pub(super) suite: CipherSuite,
+    /// The cookie the `HelloRetryRequest` carried, which the second
+    /// `ClientHello` must return unchanged (RFC 8446 section 4.2.2).
+    pub(super) cookie: Option<Vec<u8>>,
 }
 
 impl ExpectClientHello {

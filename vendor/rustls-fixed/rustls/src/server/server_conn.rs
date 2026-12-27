@@ -521,6 +521,25 @@ pub struct ServerConfig {
     /// path below is a no-op unless it is set.
     pub key_share_impairment: Option<KeyShareImpairment>,
 
+    /// Answer a resuming TLS 1.3 `ClientHello` with a `HelloRetryRequest`
+    /// carrying a cookie (RFC 8446 section 4.2.2), once per handshake.
+    ///
+    /// Like [`ServerConfig::key_share_impairment`], this exists for a
+    /// client-conformance suite and has no place in a serving deployment: it
+    /// costs every resuming client a round trip. What it buys is a
+    /// `HelloRetryRequest` any client can follow -- a cookie asks nothing of
+    /// the key exchange, so a client that already sent a share for the group
+    /// this server chooses is asked only to return the cookie -- and with it
+    /// the one situation where a client that offered early data must take the
+    /// offer back: RFC 8446 section 4.1.2 has the second `ClientHello` remove
+    /// "early_data", since early data is not permitted after a
+    /// `HelloRetryRequest`.
+    ///
+    /// The second `ClientHello` must return the cookie unchanged, and one that
+    /// does not is refused with `illegal_parameter`. `false`, the default, is
+    /// ordinary behaviour.
+    pub hello_retry_on_resumption: bool,
+
     /// The TLS 1.3 suite that protects QUIC Initial packets, where the
     /// provider's suites, which a handshake agrees from, leave
     /// `TLS13_AES_128_GCM_SHA256` out (a CNSA 2.0 endpoint's AES-256-GCM and

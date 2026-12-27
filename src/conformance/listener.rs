@@ -159,6 +159,12 @@ impl TestListener {
             tls_provider
                 .build_zero_rtt_reject_config()
                 .with_context(|| format!("building the TLS config for {}", test.id))?
+        } else if test.id == "q-zero-rtt-hrr" {
+            // Refuses early data with a HelloRetryRequest, so the client's
+            // second ClientHello is what is measured.
+            tls_provider
+                .build_zero_rtt_hello_retry_config()
+                .with_context(|| format!("building the TLS config for {}", test.id))?
         } else if test.id == "q-zero-rtt-replay" {
             // The only port that lets early data through. Everything this test
             // measures happens above it.
@@ -1183,7 +1189,9 @@ async fn run_one(
                              none was observed. A close that was sent and lost cannot be \
                              told apart from one that was never sent"
                             ))
-                        } else if test.id == "q-zero-rtt-reject" && since.zero_rtt_in() > 0 {
+                        } else if matches!(test.id, "q-zero-rtt-reject" | "q-zero-rtt-hrr")
+                            && since.zero_rtt_in() > 0
+                        {
                             // This test's anomaly is in the handshake: the early
                             // data is refused there. It arrived, so the client
                             // met the refusal, and abandoning the handshake instead
@@ -2164,7 +2172,7 @@ async fn accept_connection(
         };
     }
 
-    if test.id == "q-zero-rtt-reject" && test.implemented {
+    if matches!(test.id, "q-zero-rtt-reject" | "q-zero-rtt-hrr") && test.implemented {
         return match connecting.into_0rtt() {
             Ok((connection, established)) => {
                 let emitted = emit(&connection, test).await;
@@ -3942,7 +3950,7 @@ fn quic_observation(
         // require retransmission — that is the application's concern, not
         // QUIC's — so the test is whether the client comes back and completes
         // the request on the 1-RTT keys, not how it got there.
-        "q-zero-rtt-reject" => Some(if counters.zero_rtt_in() > 0 {
+        "q-zero-rtt-reject" | "q-zero-rtt-hrr" => Some(if counters.zero_rtt_in() > 0 {
             // Whatever the liveness result was, it was reached after a genuine
             // rejection. Left to the generic path, which scores a completed
             // follow-up request as recovery and a stall or a give-up as failure.
@@ -5484,13 +5492,16 @@ fn classify_error(err: &quinn::ConnectionError) -> Observation {
         Ce::ApplicationClosed(app) => Observation::ClosedWith {
             code: app.error_code.into_inner(),
         },
-        // A QUIC-layer close. The client objected but at the transport layer,
-        // so there is no HTTP/3 error code to compare against — say what it was
-        // rather than flattening it to "silently", which reads as though the
-        // client said nothing at all.
-        Ce::TransportError(e) => {
-            Observation::ObjectedAtTransport(format!("closed at the QUIC layer: {}", e.code))
-        }
+        // A close this endpoint made. noq raises `TransportError` when it found
+        // the client in breach of the protocol ("The peer violated the QUIC
+        // specification as understood by this implementation"), and the
+        // CONNECTION_CLOSE on the wire was this endpoint's, not the client's.
+        //
+        // It was read as the client objecting until 2026-12-27, which credited
+        // quico and xquic with rejecting q-max-streams-credit's anomaly: each
+        // had opened its request stream before any credit was granted, and this
+        // endpoint closed with the STREAM_LIMIT_ERROR RFC 9000 §4.6 requires.
+        Ce::TransportError(e) => closed_by_this_endpoint(e),
         // The common case in practice. curl/ngtcp2 rejects an HTTP/3 violation
         // by closing at the transport layer rather than with an application
         // close, so the discriminator is the code: NO_ERROR is a client that
@@ -5517,6 +5528,47 @@ fn classify_error(err: &quinn::ConnectionError) -> Observation {
             debug!("conformance: unclassified close reason: {other}");
             Observation::ClosedSilently
         }
+    }
+}
+
+/// What a close this endpoint made says about the client.
+///
+/// A code naming something the peer did wrong (RFC 9000 §20.1) is the
+/// client's violation, quoted with the reason this endpoint gave. A TLS alert
+/// is one only where it names a malformed or forbidden message (RFC 8446
+/// §6.2); one saying the two sides could not agree -- handshake_failure,
+/// insufficient_security, protocol_version, no_application_protocol -- is a
+/// mismatch rather than a violation, and this endpoint's own internal error
+/// is neither. Those are left for the test to read as it reads any outcome
+/// it cannot score.
+fn closed_by_this_endpoint(e: &quinn_proto::TransportError) -> Observation {
+    let code = u64::from(e.code);
+    let violation = match code {
+        // FLOW_CONTROL_ERROR through PROTOCOL_VIOLATION, INVALID_TOKEN,
+        // CRYPTO_BUFFER_EXCEEDED and KEY_UPDATE_ERROR
+        0x3..=0xB | 0xD | 0xE => true,
+        // unexpected_message, bad_record_mac, record_overflow,
+        // illegal_parameter, decode_error, decrypt_error, missing_extension,
+        // unsupported_extension
+        0x100..=0x1FF => matches!(code & 0xFF, 10 | 20 | 22 | 47 | 50 | 51 | 109 | 110),
+        _ => false,
+    };
+    let why = if e.reason.is_empty() {
+        String::new()
+    } else {
+        format!(" (\"{}\")", e.reason)
+    };
+    if violation {
+        Observation::Violated(format!(
+            "broke the protocol, and this endpoint closed the connection: {}{why}",
+            e.code
+        ))
+    } else {
+        Observation::Ambiguous(format!(
+            "this endpoint closed the connection ({}{why}), which says the two sides could \
+             not go on, not that the client broke a rule",
+            e.code
+        ))
     }
 }
 

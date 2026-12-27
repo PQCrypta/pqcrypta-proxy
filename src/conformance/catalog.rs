@@ -334,6 +334,7 @@ pub struct Test {
 /// | `h-*` (the nineteen from RFC 9114/9204) | RFC 9114, RFC 9204 | RFC text |
 /// | `q-version-negotiation` | RFC 9000 §6.2 | RFC text |
 /// | `q-zero-rtt-reject` | RFC 9001 §4.6.2 | RFC text |
+/// | `q-zero-rtt-hrr` | RFC 8446 §4.1.2, §4.2.10 | RFC text |
 /// | `q-reserved-frame` | RFC 9000 §12.4 | RFC text |
 /// | `q-reserved-transport-param` | RFC 9000 §18.1 | RFC text |
 /// | `q-stateless-reset` | RFC 9000 §10.3.1 | RFC text |
@@ -560,6 +561,26 @@ pub const CATALOG: &[Test] = &[
                       itself completes normally.",
         implemented: true,
         port_offset: Some(11),
+    },
+    Test {
+        id: "q-zero-rtt-hrr",
+        title: "0-RTT refused by a HelloRetryRequest",
+        spec: "RFC 8446 §4.1.2, §4.2.10",
+        class: Class::Resilience,
+        requirement: Requirement::Must,
+        tier: Tier::Quic,
+        expectation: "Send the second ClientHello without \"early_data\" and complete the \
+                      request on the 1-RTT keys. A HelloRetryRequest rejects any early data \
+                      (RFC 8446 §4.2.10), and §4.1.2 lists removing the extension among the \
+                      changes the second ClientHello makes: \"Early data is not permitted \
+                      after a HelloRetryRequest.\" It must also return the retry's cookie \
+                      unchanged (§4.2.2).\n\nThis port issues tickets that advertise early \
+                      data and answers every resumption with a HelloRetryRequest carrying a \
+                      cookie and nothing else, so any client can follow it. A second \
+                      ClientHello that still offers early data is refused with \
+                      illegal_parameter.",
+        implemented: true,
+        port_offset: Some(59),
     },
     Test {
         id: "q-multipath",
@@ -1507,7 +1528,7 @@ pub fn reaction_opportunity(test: &Test) -> ReactionOpportunity {
         }
 
         // The duty begins when the client learns of the rejection.
-        "q-zero-rtt-reject" => ReactionOpportunity::HandshakeEarlyDataRejected,
+        "q-zero-rtt-reject" | "q-zero-rtt-hrr" => ReactionOpportunity::HandshakeEarlyDataRejected,
 
         // Triggered by receipt of something written to a server-opened
         // stream, so consumption of that stream is the opportunity.
@@ -1655,6 +1676,7 @@ mod tests {
             ("t-grease-group", 56),
             ("t-hybrid-share-length", 57),
             ("t-cert-compression-pq", 58),
+            ("q-zero-rtt-hrr", 59),
         ];
 
         for (id, offset) in pinned {

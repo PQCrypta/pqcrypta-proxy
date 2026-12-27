@@ -250,6 +250,7 @@ pub enum PeerMisbehaved {
     DuplicateServerHelloExtensions,
     DuplicateServerNameTypes,
     EarlyDataAttemptedInSecondClientHello,
+    HelloRetryRequestCookieNotReturned,
     EarlyDataExtensionWithoutResumption,
     EarlyDataOfferedWithVariedCipherSuite,
     EchAcceptanceVariedAfterRetry,

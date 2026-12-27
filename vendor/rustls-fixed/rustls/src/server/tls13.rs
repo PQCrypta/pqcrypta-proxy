@@ -50,7 +50,7 @@ mod client_hello {
     use crate::compress::CertCompressor;
     use crate::crypto::SupportedKxGroup;
     use crate::enums::SignatureScheme;
-    use crate::msgs::base::{Payload, PayloadU8};
+    use crate::msgs::base::{Payload, PayloadU8, PayloadU16};
     use crate::msgs::ccs::ChangeCipherSpecPayload;
     use crate::msgs::enums::{Compression, NamedGroup};
     use crate::msgs::handshake::{
@@ -211,10 +211,39 @@ mod client_hello {
                 });
             }
 
+            // RFC 8446 section 4.2.2: the second ClientHello returns the cookie
+            // the HelloRetryRequest carried, unchanged
+            if let Some(PreviousClientHello {
+                cookie: Some(sent), ..
+            }) = &self.previous_hello
+            {
+                let returned = client_hello
+                    .cookie
+                    .as_ref()
+                    .map(|cookie| cookie.0.as_slice());
+                if returned != Some(sent.as_slice()) {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::IllegalParameter,
+                        PeerMisbehaved::HelloRetryRequestCookieNotReturned,
+                    ));
+                }
+            }
+
+            // A server that retries every resumption takes no share from a
+            // resuming first ClientHello, whatever it sent, so it is answered
+            // with the HelloRetryRequest below, carrying a cookie
+            // (`ServerConfig::hello_retry_on_resumption`)
+            let retry_with_cookie = self.config.hello_retry_on_resumption
+                && self.previous_hello.is_none()
+                && client_hello
+                    .preshared_key_offer
+                    .is_some();
+
             // See if there is a KeyShare for the selected kx group.
-            let chosen_share_and_kxg = shares_ext.iter().find_map(|share| {
+            let shared_selected = shares_ext.iter().find_map(|share| {
                 (share.group == selected_kxg.name()).then_some((share, selected_kxg))
             });
+            let chosen_share_and_kxg = shared_selected.filter(|_| !retry_with_cookie);
 
             let Some(chosen_share_and_kxg) = chosen_share_and_kxg else {
                 // We don't have a suitable key share.  Send a HelloRetryRequest
@@ -237,12 +266,24 @@ mod client_hello {
                     } => Some(client_hello_inner_random),
                     _ => None,
                 };
+                // A client that already sent a share for the chosen group is
+                // asked only for the cookie: naming a group it sent a share
+                // for would have it abort (RFC 8446 section 4.1.4)
+                let retry_group = match shared_selected {
+                    Some(_) => None,
+                    None => Some(selected_kxg.name()),
+                };
+                let cookie = match retry_with_cookie {
+                    true => Some(rand::random_vec(self.config.provider.secure_random, 32)?),
+                    false => None,
+                };
                 emit_hello_retry_request(
                     &mut self.transcript,
                     self.suite,
                     client_hello.session_id,
                     cx.common,
-                    selected_kxg.name(),
+                    retry_group,
+                    cookie.clone(),
                     ech_inner_random,
                 );
                 emit_fake_ccs(cx.common);
@@ -258,6 +299,7 @@ mod client_hello {
                     using_ems: false,
                     previous_hello: Some(PreviousClientHello {
                         suite: self.suite.common.suite,
+                        cookie,
                     }),
                     send_tickets: self.send_tickets,
                     extra_exts: self.extra_exts,
@@ -734,7 +776,8 @@ mod client_hello {
         suite: &'static Tls13CipherSuite,
         session_id: SessionId,
         common: &mut CommonState,
-        group: NamedGroup,
+        group: Option<NamedGroup>,
+        cookie: Option<Vec<u8>>,
         ech_inner_random: Option<[u8; 32]>,
     ) {
         let mut req = HelloRetryRequest {
@@ -742,7 +785,8 @@ mod client_hello {
             session_id,
             cipher_suite: suite.common.suite,
             extensions: HelloRetryRequestExtensions {
-                key_share: Some(group),
+                key_share: group,
+                cookie: cookie.map(PayloadU16::new),
                 supported_versions: Some(ProtocolVersion::TLSv1_3),
                 ..Default::default()
             },
