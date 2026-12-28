@@ -61,16 +61,14 @@ skip = [
     { name = "base64", reason = "0.23 via reqwest 0.13; 0.22 via jsonwebtoken/pem/hyper-util/instant-acme/opentelemetry-proto; awaiting upstream" },
     # tower-http — the proxy is on 0.7; reqwest 0.13 still depends on 0.6.
     { name = "tower-http", reason = "0.7 direct; 0.6 via reqwest 0.13; resolves when reqwest moves to 0.7" },
-    # core-foundation — macOS SDK binding versions split across Apple platform crates
-    { name = "core-foundation", reason = "macOS transitive dep; version split from separate Apple-platform crate trees" },
-    # RustCrypto ecosystem mid-migration — the older traits crates and the newer
-    # hash crates disagree on these two, and nothing here can force convergence
-    # without pinning one half to versions the other half will not accept.
-    { name = "cpufeatures", reason = "0.2 pulled by aes/polyval; 0.3 by sha1/sha2/chacha20; RustCrypto migration ongoing" },
     # rustls-platform-verifier — hyper-rustls 0.27 pins 0.6, the vendored noq-proto
     # (multipath QUIC fork) pins 0.7. Resolves when hyper-rustls moves to 0.7.
     # windows-* — cross-compilation targets; 0.52 vs 0.x splits from indirect Windows crates
     { name = "windows-sys", reason = "multiple versions from Windows-platform crate tree; harmless on Linux" },
+    # windows-link — Windows and Android targets only: 0.2 via jiff, libloading,
+    # parking_lot_core and windows-sys 0.61; 0.100 via jni 0.22 (the platform
+    # verifier's Android half); 0.101 via tokio 1.55 and the windows 0.101 crates
+    { name = "windows-link", reason = "0.2 via jiff/libloading/parking_lot_core/windows-sys 0.61; 0.100 via jni 0.22; 0.101 via tokio 1.55 and windows 0.101; none built for Linux" },
 ]
 
 [sources]

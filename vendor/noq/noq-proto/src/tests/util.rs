@@ -567,9 +567,11 @@ impl Default for ConnPairBuilder {
 
 /// An endpoint configuration whose random choices (connection IDs, each
 /// connection's key update interval) are the same on every run, so a test
-/// that passes once passes every time. A test that wants other draws sets its
-/// own with [`ConnPairBuilder::with_server_endpoint_cfg`] or seeds its own.
-fn seeded_endpoint_cfg(seed: u8) -> EndpointConfig {
+/// that passes once passes every time. A test that changes a field of the
+/// server's starts from this one and hands it to
+/// [`ConnPairBuilder::with_server_endpoint_cfg`]; one built from
+/// `EndpointConfig::default()` draws afresh on every run.
+pub(super) fn seeded_endpoint_cfg(seed: u8) -> EndpointConfig {
     let mut cfg = EndpointConfig::default();
     cfg.rng_seed(Some([seed; 32]));
     cfg
