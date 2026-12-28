@@ -45,6 +45,7 @@ The README covers getting started. Everything else is in [`docs/`](docs/):
 - [Observability](docs/OBSERVABILITY.md): Metrics and OpenTelemetry tracing.
 - [Deployment](docs/DEPLOYMENT.md): Deploying the proxy and tuning it.
 - [Configuration reference](docs/CONFIG.md): every key, its default and what it does.
+- [Upstream](docs/UPSTREAM.md): What the vendored forks change, and where each change stands upstream.
 - [Cryptography](docs/CRYPTOGRAPHY.md), [Secure design](docs/SECURE-DESIGN.md), [Assurance case](docs/ASSURANCE-CASE.md), [Media over QUIC](docs/MOQ.md), [Security policy](docs/SECURITY.md).
 
 ## Quick Start

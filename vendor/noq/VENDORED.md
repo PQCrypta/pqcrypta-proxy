@@ -34,12 +34,15 @@ when the proxy builds noq as a dependency.
   post-quantum key share makes most ClientHellos this size) says so with
   CONNECTION_CLOSE too, on the path the connection began on, within the
   anti-amplification limit, and again for each Initial the client sends
-  again there while the Initial keys exist (the first close was lost);
-  upstream n0-computer/noq#892.
+  again there while the Initial keys exist (the first close was lost).
+  Upstream fixed n0-computer/noq#892 its own way (b9ef07ce, 2026-12-04, in
+  the base), sending the close once: at the next merge, keep only the repeat.
 - A handshake is confirmed once both the Initial and the Handshake keys are
   gone. A connection that closed in the Initial space never had Handshake
   keys, so it no longer counts as confirmed, and does not take probing or
-  migrating packets; upstream n0-computer/noq#920.
+  migrating packets; n0-computer/noq#920, fixed upstream by our #931
+  (merged 2026-12-17, after the base): upstream's copy replaces this one at
+  the next merge.
 - RESET_STREAM_AT (draft-ietf-quic-reliable-stream-reset): the
   `reset_stream_at` transport parameter (on by default), the frame both ways,
   and `SendStream::reset_at`. This is a port of n0-computer/noq#843 onto this
@@ -60,7 +63,8 @@ when the proxy builds noq as a dependency.
 - A NEW_TOKEN for a client's new address after it migrates.
 - Before the first RTT sample, the pacer's burst may be the initial window
   (RFC 9002 section 7.7), so a two-datagram post-quantum ClientHello and a
-  server's first flight are not split by the initial RTT. (The handshake
+  server's first flight are not split by the initial RTT. Upstream since our
+  n0-computer/noq#922 (merged 2026-12-08, in the base). (The handshake
   snapshot test counts one more server packet than upstream for this: the
   NEW_CONNECTION_IDs leave as 0.5-RTT data instead of waiting for
   HANDSHAKE_DONE's packet.)

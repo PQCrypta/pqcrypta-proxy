@@ -31,8 +31,9 @@ least every quarter.
 
 **Upstream**
 - Return the changes the vendored forks carry (noq, h3, hyper, rustls,
-  wtransport) to their projects, and drop each fork once its upstream
-  release has them.
+  wtransport, n0-qlog, zentinel-modsec) to their projects, and drop each fork
+  once its upstream release has them: [docs/UPSTREAM.md](docs/UPSTREAM.md)
+  lists each change and where it stands.
 
 **Operators**
 - Localisable end-user pages (the challenge page), with the operator's own
