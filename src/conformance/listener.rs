@@ -1982,10 +1982,10 @@ fn tls_handshake_observation(
             )),
         },
 
-        // ── §3.1.2: a share whose length does not match its group ──
+        // ── RFC 10024 §4.2: a share whose length does not match its group ──
         //
         // Judged exactly as `t-group-not-offered` is, and for the same reason:
-        // the draft names illegal_parameter, RFC 9001 §4.8 lets a QUIC endpoint
+        // RFC 10024 names illegal_parameter, RFC 9001 §4.8 lets a QUIC endpoint
         // replace it, so the abort is the requirement and the code is reported.
         //
         // The distinction worth drawing here is that failing is not by itself
@@ -1993,19 +1993,19 @@ fn tls_handshake_observation(
         // shared secret needs the half we removed -- so a client that never
         // looks at the length still fails, just later and over something else.
         // An alert naming illegal_parameter is the one outcome that shows the
-        // length was checked where the draft asks for it; anything else is an
+        // length was checked where RFC 10024 asks for it; anything else is an
         // abort we can confirm but cannot attribute, and it is reported that
         // way rather than being counted as proof.
         "t-hybrid-share-length" => match abort {
             TlsAbort::Alert(47) => Observation::Signalled(
                 "aborted with illegal_parameter (alert 47) over a server share of the wrong \
-                 length for X25519MLKEM768, which is the check §3.1.2 asks the client to make \
+                 length for X25519MLKEM768, which is the check RFC 10024 §4.2 asks the client to make \
                  and the code it names"
                     .to_string(),
             ),
             TlsAbort::Alert(code) => Observation::Signalled(format!(
                 "aborted the handshake with TLS alert {code} rather than illegal_parameter. \
-                 §3.1.2 requires the abort and RFC 9001 §4.8 permits replacing the alert over \
+                 RFC 10024 §4.2 requires the abort and RFC 9001 §4.8 permits replacing the alert over \
                  QUIC, so the code is reported and not judged -- though note that a truncated \
                  share also breaks the key schedule, so this abort does not on its own show \
                  the length was what the client objected to"
@@ -2013,13 +2013,13 @@ fn tls_handshake_observation(
             // Measured on picoquic: CONNECTION_CLOSE with INTERNAL_ERROR.
             TlsAbort::GenericClose(code) => Observation::Signalled(format!(
                 "aborted the handshake with CONNECTION_CLOSE 0x{code:x}, a transport error code, \
-                 rather than the illegal_parameter alert. §3.1.2 requires the abort and RFC 9000 \
+                 rather than the illegal_parameter alert. RFC 10024 §4.2 requires the abort and RFC 9000 \
                  §11 lets a generic code stand in for a specific one, so the code is reported \
                  and not judged -- though a truncated share also breaks the key schedule, so \
                  this abort does not on its own show the length was what the client objected to"
             )),
             TlsAbort::Silent if same_host => Observation::Violated(
-                "abandoned the handshake without any alert. §3.1.2 requires the abort to carry \
+                "abandoned the handshake without any alert. RFC 10024 §4.2 requires the abort to carry \
                  illegal_parameter, and RFC 9001 §4.8 delivers an alert -- a generic one is \
                  permitted -- in a CONNECTION_CLOSE. None was sent: this client runs on the \
                  endpoint's own host, where nothing is lost in transit"

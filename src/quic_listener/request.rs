@@ -275,8 +275,21 @@ where
     let mut sent = 0usize;
     let mut frames = 0usize;
     while let Some(frame_result) = resp_body.frame().await {
-        let frame =
-            frame_result.map_err(|e| anyhow::anyhow!("HTTP/3 response body stream failed: {e}"))?;
+        let frame = match frame_result {
+            Ok(frame) => frame,
+            Err(e) => {
+                // The head is out, and perhaps part of the body. Returning the
+                // error dropped the stream, and a send stream dropped unfinished
+                // is finished: the client read a FIN, and a response cut short
+                // as one that was complete. A response abandoned after partial
+                // processing is reset with H3_REQUEST_CANCELLED (RFC 9114
+                // section 4.1.1).
+                stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                return Err(anyhow::anyhow!(
+                    "HTTP/3 response body stream failed after {sent} bytes: {e}"
+                ));
+            }
+        };
         if let Some(data) = frame.data_ref() {
             if !data.is_empty() {
                 sent += data.len();
@@ -2595,8 +2608,13 @@ impl QuicListener {
             }
             if sse_complete {
                 backend_lease.release();
+                stream.finish().await?;
+            } else {
+                // The event stream failed part-way: a FIN would tell the client
+                // it had ended. Reset with H3_REQUEST_CANCELLED, as a response
+                // abandoned after partial processing (RFC 9114 section 4.1.1)
+                stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
             }
-            stream.finish().await?;
 
             metrics.requests.request_end_full(
                 stream_status.as_u16(),
