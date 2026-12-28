@@ -1336,13 +1336,14 @@ pub const CATALOG: &[Test] = &[
     Test {
         id: "t-hybrid-share-length",
         title: "Hybrid key share whose length does not match the group named with it",
-        spec: "draft-kwiatkowski-tls-ecdhe-mlkem §3.1.2, RFC 8446 §6.2, RFC 9001 §4.8",
+        spec: "RFC 10024 §4.2, RFC 8446 §6.2, RFC 9001 §4.8",
         class: Class::Correctness,
         requirement: Requirement::Must,
         tier: Tier::Tls,
-        expectation: "Abort rather than proceed. §3.1.2 is explicit: \"For all groups, the \
-                      client MUST check if the ciphertext length matches the selected group, \
-                      and abort with an illegal_parameter alert if it fails.\"\n\nThe port \
+        expectation: "Abort rather than proceed. RFC 10024 §4.2 is explicit: \"For all \
+                      groups, the client MUST check if the ciphertext length matches the \
+                      selected group and abort with an illegal_parameter alert if it \
+                      fails.\"\n\nThe port \
                       sends 1,088 bytes where X25519MLKEM768 fixes the server share at 1,120 \
                       — the ML-KEM ciphertext whole and the 32-byte X25519 tail removed. It \
                       parses cleanly as an opaque vector, so the only thing wrong with it is \
