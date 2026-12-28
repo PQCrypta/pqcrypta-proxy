@@ -21,7 +21,7 @@ use crate::{
 
 use super::util::{
     ConnPair, ManyToManyRouting, Pair, SimpleFirewallRouting, client_config, min_opt,
-    server_config, subscribe,
+    seeded_endpoint_cfg, server_config, subscribe,
 };
 
 const MAX_PATHS: u32 = 3;
@@ -188,13 +188,16 @@ fn multipath_cid_rotation() {
     let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
         || Box::new(*RandomConnectionIdGenerator::new(8).set_lifetime(CID_TIMEOUT));
 
-    // Only test cid rotation on server side to have a clear output trace
+    // Only test cid rotation on server side to have a clear output trace.
+    //
+    // From the pair's own seeded configuration, not `..Default::default()`,
+    // which left the server's draws to chance: about one run in eighty took a
+    // path whose last step landed after the next rotation was due (below).
+    let mut server_cfg = seeded_endpoint_cfg(1);
+    server_cfg.connection_id_generator_factory = Arc::new(cid_generator_factory);
     let mut pair = ConnPair::builder()
         .enable_multipath()
-        .with_server_endpoint_cfg(EndpointConfig {
-            connection_id_generator_factory: Arc::new(cid_generator_factory),
-            ..Default::default()
-        })
+        .with_server_endpoint_cfg(server_cfg)
         .connect();
 
     let mut round: u64 = 1;
@@ -227,7 +230,13 @@ fn multipath_cid_rotation() {
         round += 1;
         left_bound += active_cid_num;
         right_bound += active_cid_num;
-        pair.drive_server();
+        // Between rounds only. A step jumps to the next wakeup, so the last
+        // one can land past `end`, at the moment the next rotation is due:
+        // driving the server there sends that rotation's CIDs, which the
+        // count below does not include, as the test stops at `end`.
+        if pair.time < end {
+            pair.drive_server();
+        }
     }
 
     let stats = pair.stats(Server);
