@@ -515,6 +515,10 @@ pub struct ClientQpackLimits {
     /// unlike the two above, an omitted value is not zero but unlimited
     /// (RFC 9114 section 4.2.2), so it cannot share their representation.
     pub max_field_section_size: Option<u64>,
+    /// `SETTINGS_H3_DATAGRAM` as the client sent it, or None when it sent
+    /// none. A client that implements HTTP Datagrams knows the setting (RFC
+    /// 9297 section 2.1.1); for one that sends none it is an unknown setting.
+    pub h3_datagram: Option<u64>,
 }
 
 /// Pull the QPACK limits out of a control stream's bytes.
@@ -542,6 +546,7 @@ pub fn parse_client_qpack_limits(control: &[u8]) -> Option<ClientQpackLimits> {
                 capacity: 0,
                 blocked_streams: 0,
                 max_field_section_size: None,
+                h3_datagram: None,
             };
             // Each identifier and value is read from within the frame: a pair
             // cut off by the frame's end was completed from the next frame's
@@ -557,6 +562,7 @@ pub fn parse_client_qpack_limits(control: &[u8]) -> Option<ClientQpackLimits> {
                     setting::QPACK_MAX_TABLE_CAPACITY => limits.capacity = value,
                     setting::QPACK_BLOCKED_STREAMS => limits.blocked_streams = value,
                     setting::MAX_FIELD_SECTION_SIZE => limits.max_field_section_size = Some(value),
+                    setting::H3_DATAGRAM => limits.h3_datagram = Some(value),
                     _ => {}
                 }
             }
@@ -842,6 +848,24 @@ mod tests {
             limits.max_field_section_size, None,
             "omitted is unlimited, not zero"
         );
+    }
+
+    #[test]
+    fn the_datagram_setting_is_read_whatever_its_value() {
+        // h-datagram-setting-invalid applies to a client that knows the
+        // setting, which one that sends it does, at 0 as at 1.
+        for value in [0, 1] {
+            let mut stream = BytesMut::new();
+            stream.extend_from_slice(&uni_stream_header(stream_type::CONTROL));
+            stream.extend_from_slice(&settings(&[(setting::H3_DATAGRAM, value)]));
+            let limits = parse_client_qpack_limits(&stream).expect("SETTINGS arrived");
+            assert_eq!(limits.h3_datagram, Some(value));
+        }
+        let mut stream = BytesMut::new();
+        stream.extend_from_slice(&uni_stream_header(stream_type::CONTROL));
+        stream.extend_from_slice(&settings(&[(setting::MAX_FIELD_SECTION_SIZE, 65_536)]));
+        let limits = parse_client_qpack_limits(&stream).expect("SETTINGS arrived");
+        assert_eq!(limits.h3_datagram, None, "not sent is not known");
     }
 
     #[test]

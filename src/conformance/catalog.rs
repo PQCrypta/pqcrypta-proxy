@@ -1091,7 +1091,10 @@ pub const CATALOG: &[Test] = &[
                       MUST terminate the connection with error H3_SETTINGS_ERROR\".\n\n\
                       This is the setting that gates HTTP Datagrams and so WebTransport, \
                       which means a client that implements either has real parsing behind \
-                      it rather than an ignored identifier.",
+                      it rather than an ignored identifier. A client that advertises no \
+                      SETTINGS_H3_DATAGRAM of its own does not implement HTTP Datagrams: \
+                      for it the setting is unknown and ignored (RFC 9114 §7.2.4.1), and \
+                      carrying on is not applicable rather than a failure.",
         implemented: true,
         port_offset: Some(41),
     },

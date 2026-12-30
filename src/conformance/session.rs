@@ -1129,7 +1129,15 @@ impl Evidence {
 /// that pass assumes. Chromium, on trailers, decoded the trailing section,
 /// failed the body read with ERR_CONNECTION_CLOSED and never loaded the page;
 /// its cell read "Decoded it and completed the request" (2026-11-04).
-pub const ORACLE_VERSION: &str = "reaction-opportunity/4";
+///
+/// `/5` judges `h-datagram-setting-invalid` only for a client that
+/// implements HTTP Datagrams: one whose SETTINGS carried no
+/// SETTINGS_H3_DATAGRAM must ignore the setting as an unknown one (RFC 9114
+/// §7.2.4.1), and its carrying on is not applicable rather than a failure.
+/// lsquic 4.14.0's client, which writes the setting only as a WebTransport
+/// server and reads no peer's, was failed under `/4` for doing what RFC 9114
+/// requires of it. Every other cell is scored as `/4` scores it.
+pub const ORACLE_VERSION: &str = "reaction-opportunity/5";
 
 /// One client's walk through the catalogue.
 pub struct Session {
