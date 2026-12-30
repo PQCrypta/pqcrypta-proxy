@@ -68,6 +68,7 @@ async fn serve(client: impl AsyncFnOnce(quinn::Connection)) -> Served {
             capacity: 0,
             blocked_streams: 0,
             max_field_section_size: Some(LIMIT),
+            h3_datagram: None,
         });
 
         let (mut send, mut recv) = connection

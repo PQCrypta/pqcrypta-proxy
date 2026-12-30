@@ -1537,6 +1537,11 @@ async fn run_one(
         }
         _ => observation,
     };
+    let observation = if test.id == "h-datagram-setting-invalid" {
+        datagram_setting_observation(observation, qpack.h3_datagram_advertised())
+    } else {
+        observation
+    };
 
     // Some QUIC-layer tests are judged on what the connection did rather than
     // on whether a request arrived, so the transport's own account of it
@@ -3024,6 +3029,9 @@ pub(super) struct QpackLimits {
     /// Whether the client advertised a field section limit at all: without
     /// one it accepts any size (RFC 9114 section 4.2.2), which is not a zero.
     section_limit_sent: std::sync::atomic::AtomicBool,
+    /// Whether the client's SETTINGS carried SETTINGS_H3_DATAGRAM, whatever
+    /// its value: only an implementation of HTTP Datagrams knows the setting.
+    h3_datagram_sent: std::sync::atomic::AtomicBool,
     /// Whether the client's SETTINGS frame has actually been parsed.
     ///
     /// Zero and "not yet known" were the same value, and everything that read
@@ -3045,6 +3053,8 @@ impl QpackLimits {
             .store(limits.max_field_section_size.unwrap_or(0), Relaxed);
         self.section_limit_sent
             .store(limits.max_field_section_size.is_some(), Relaxed);
+        self.h3_datagram_sent
+            .store(limits.h3_datagram.is_some(), Relaxed);
         self.seen.store(true, Release);
         self.settled.notify_waiters();
     }
@@ -3072,6 +3082,15 @@ impl QpackLimits {
     fn blocked_streams(&self) -> u64 {
         self.blocked_streams
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the client's SETTINGS carried SETTINGS_H3_DATAGRAM, or None
+    /// while they have not been read.
+    fn h3_datagram_advertised(&self) -> Option<bool> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        self.seen
+            .load(Acquire)
+            .then(|| self.h3_datagram_sent.load(Relaxed))
     }
 
     /// The field section limit the client advertised, or None for unlimited
@@ -3798,6 +3817,29 @@ fn multipath_verdict(
             "offered multipath only under {drafts}'s provisional codepoint ({name}, {codepoint:#x}), which a server following RFC 10069 does not negotiate; it stayed on one path, which is conformant"
         ),
         None => "did not take up multipath and stayed on one path, which is conformant".to_string(),
+    }
+}
+
+/// `h-datagram-setting-invalid` for a client that carried on: RFC 9297's rule
+/// for the setting binds an implementation of HTTP Datagrams, and a client
+/// whose SETTINGS carried no SETTINGS_H3_DATAGRAM does not implement them.
+/// For it the identifier is an unknown setting, which RFC 9114 section
+/// 7.2.4.1 requires it to ignore, so carrying on is what it must do and the
+/// test does not apply. One that advertised the setting and carried on
+/// accepted the violation; one that closed with H3_SETTINGS_ERROR applied
+/// the rule whether it advertised the setting or not, and either is judged
+/// as before, as is a client whose SETTINGS were not read.
+fn datagram_setting_observation(observation: Observation, advertised: Option<bool>) -> Observation {
+    match (observation, advertised) {
+        (Observation::SurvivedAndContinued | Observation::ReadThenSilent(_), Some(false)) => {
+            Observation::Unsupported(
+                "advertised no SETTINGS_H3_DATAGRAM of its own, so it does not implement HTTP \
+                 Datagrams (RFC 9297 §2.1.1): for it the setting is an unknown one, which RFC \
+                 9114 §7.2.4.1 requires it to ignore, and carrying on is what it must do"
+                    .to_string(),
+            )
+        }
+        (observation, _) => observation,
     }
 }
 
@@ -5677,6 +5719,48 @@ pub fn catalog_json(conformance: &Conformance) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// h-datagram-setting-invalid: a client that carried on is failed only
+    /// where it advertised SETTINGS_H3_DATAGRAM. Without one it does not
+    /// implement HTTP Datagrams and must ignore the setting as an unknown
+    /// one (RFC 9114 section 7.2.4.1): lsquic 4.14.0's client, which writes
+    /// the setting only as a WebTransport server, was failed for doing so.
+    #[test]
+    fn the_datagram_setting_applies_to_a_client_that_advertised_it() {
+        use super::{datagram_setting_observation, Observation};
+        let carried_on =
+            || Observation::ReadThenSilent("extended flow-control credit on it".into());
+        assert!(matches!(
+            datagram_setting_observation(carried_on(), Some(false)),
+            Observation::Unsupported(ref why) if why.contains("RFC 9114 §7.2.4.1")
+        ));
+        assert!(matches!(
+            datagram_setting_observation(Observation::SurvivedAndContinued, Some(false)),
+            Observation::Unsupported(_)
+        ));
+        // Advertised and carried on: the violation was accepted, as before
+        assert!(matches!(
+            datagram_setting_observation(carried_on(), Some(true)),
+            Observation::ReadThenSilent(_)
+        ));
+        // The rule applied, advertised or not: judged as before
+        for advertised in [Some(false), Some(true), None] {
+            assert!(matches!(
+                datagram_setting_observation(Observation::ClosedWith { code: 0x109 }, advertised),
+                Observation::ClosedWith { code: 0x109 }
+            ));
+        }
+        // SETTINGS not read: nothing is known, judged as before
+        assert!(matches!(
+            datagram_setting_observation(carried_on(), None),
+            Observation::ReadThenSilent(_)
+        ));
+        // A close nobody saw may have been the rejection: left as it was
+        assert!(matches!(
+            datagram_setting_observation(Observation::NoCloseObserved, Some(false)),
+            Observation::NoCloseObserved
+        ));
+    }
+
     /// The dynamic-table tests need a table both their entries fit in
     #[test]
     fn a_table_too_small_for_both_entries_is_not_used() {
@@ -5693,6 +5777,7 @@ mod tests {
                 capacity,
                 blocked_streams: 1,
                 max_field_section_size: None,
+                h3_datagram: None,
             });
             assert_eq!(limits.dynamic_table_usable(), usable, "{capacity}");
             if !usable {

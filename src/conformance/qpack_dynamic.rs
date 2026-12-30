@@ -56,6 +56,7 @@ const CLIENT_LIMITS: f::ClientQpackLimits = f::ClientQpackLimits {
     capacity: 4096,
     blocked_streams: 16,
     max_field_section_size: None,
+    h3_datagram: None,
 };
 
 /// What one run of a test put on the wire.
