@@ -896,11 +896,11 @@ async fn run() -> anyhow::Result<()> {
     // certificate — the SNI resolver reads it per host as keys come in.
     pqcrypta_proxy::tls::set_ml_dsa_signing_enabled(config.pqc.enable_signatures);
     info!(
-        "ML-DSA-87 certificate signatures: {}",
+        "ML-DSA certificate signatures: {}",
         if config.pqc.enable_signatures {
             "enabled"
         } else {
-            "disabled — ML-DSA keys will be rejected"
+            "disabled — an ML-DSA key of any parameter set is refused on every listener"
         }
     );
 

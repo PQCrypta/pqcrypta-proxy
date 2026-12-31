@@ -906,6 +906,25 @@ impl rustls::server::ResolvesServerCert for MultiDomainCertResolver {
     }
 }
 
+/// The ML-DSA (FIPS 204) parameter set a PKCS#8 private key is for, read from
+/// its AlgorithmIdentifier: 44, 65 or 87, and None for any other key. The OIDs
+/// are id-ml-dsa-44, -65 and -87 (2.16.840.1.101.3.4.3.17, .18 and .19), the
+/// last arc compared whole, so SLH-DSA's and HashML-DSA's neighbours in the
+/// same arc are none of them. The identifier sits inside PKCS#8's fixed-size
+/// header, as `mldsa::is_ml_dsa_87_pkcs8` reads it.
+pub(crate) fn ml_dsa_level_pkcs8(der: &[u8]) -> Option<u16> {
+    const ARC: [u8; 10] = [0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
+    der[..der.len().min(32)]
+        .windows(ARC.len() + 1)
+        .find(|w| w[..ARC.len()] == ARC)
+        .and_then(|w| match w[ARC.len()] {
+            0x11 => Some(44),
+            0x12 => Some(65),
+            0x13 => Some(87),
+            _ => None,
+        })
+}
+
 /// Load a `CertifiedKey` from PEM cert and key files.
 pub fn load_certified_key(
     cert_path: &Path,
@@ -940,6 +959,25 @@ pub fn load_certified_key(
         }
     };
 
+    // `pqc.enable_signatures` off refuses an ML-DSA key of every parameter
+    // set, on every listener this loader serves (QUIC and the rustls TCP
+    // listeners), as the OpenSSL listener refuses one. ML-DSA-44 and -65 keys
+    // go through the provider's own loader below, which takes them: refusing
+    // ML-DSA-87 alone served those with the setting off.
+    if let PrivateKeyDer::Pkcs8(ref k) = private_key {
+        if let Some(level) = ml_dsa_level_pkcs8(k.secret_pkcs8_der()) {
+            if !ml_dsa_signing_enabled() {
+                return Err(anyhow::anyhow!(
+                    "{:?} is an ML-DSA-{} key but pqc.enable_signatures is false. \
+                     Set it true to serve post-quantum certificate signatures, or \
+                     point this host at a classical key.",
+                    key_path,
+                    level
+                ));
+            }
+        }
+    }
+
     // ML-DSA-87 keys (FIPS 204) are not handled by the aws-lc-rs provider's
     // key loader — route them through the dedicated PQC signing key instead.
     // FIPS builds included: aws-lc-rs 1.18 has ML-DSA in its stable
@@ -947,14 +985,6 @@ pub fn load_certified_key(
     #[cfg(feature = "pqc-signatures")]
     if let PrivateKeyDer::Pkcs8(ref k) = private_key {
         if mldsa::is_ml_dsa_87_pkcs8(k.secret_pkcs8_der()) {
-            if !ml_dsa_signing_enabled() {
-                return Err(anyhow::anyhow!(
-                    "{:?} is an ML-DSA-87 key but pqc.enable_signatures is false. \
-                     Set it true to serve post-quantum certificate signatures, or \
-                     point this host at a classical key.",
-                    key_path
-                ));
-            }
             let signing_key = Arc::new(mldsa::MlDsa87SigningKey::load(k.secret_pkcs8_der())?);
             info!(
                 "Loaded ML-DSA-87 (FIPS 204) certificate key from {:?}",
@@ -1024,7 +1054,7 @@ pub fn set_ml_dsa_signing_enabled(enabled: bool) {
     ML_DSA_SIGNING_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether ML-DSA-87 certificate keys may be served.
+/// Whether ML-DSA certificate keys, of any parameter set, may be served.
 pub fn ml_dsa_signing_enabled() -> bool {
     ML_DSA_SIGNING_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1948,6 +1978,36 @@ mod delegated_credential_tests {
             let mut server = rustls::ServerConnection::new(Arc::new(server_cfg)).unwrap();
             pump_handshake(&mut client, &mut server).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod ml_dsa_level_tests {
+    use super::ml_dsa_level_pkcs8;
+
+    /// Each parameter set read from a key aws-lc-rs writes, and a classical
+    /// key read as none
+    #[test]
+    fn a_pkcs8_key_names_its_ml_dsa_parameter_set() {
+        use aws_lc_rs::signature::{
+            EcdsaKeyPair, PqdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING, ML_DSA_44_SIGNING,
+            ML_DSA_65_SIGNING, ML_DSA_87_SIGNING,
+        };
+        for (algorithm, level) in [
+            (&ML_DSA_44_SIGNING, 44),
+            (&ML_DSA_65_SIGNING, 65),
+            (&ML_DSA_87_SIGNING, 87),
+        ] {
+            let pkcs8 = PqdsaKeyPair::generate(algorithm)
+                .and_then(|pair| pair.to_pkcs8v1())
+                .expect("ML-DSA key");
+            assert_eq!(ml_dsa_level_pkcs8(pkcs8.as_ref()), Some(level));
+        }
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let p256 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).expect("P-256 key");
+        assert_eq!(ml_dsa_level_pkcs8(p256.as_ref()), None);
+        assert_eq!(ml_dsa_level_pkcs8(&[]), None);
     }
 }
 
