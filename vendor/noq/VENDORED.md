@@ -61,6 +61,15 @@ when the proxy builds noq as a dependency.
   at once; runs of PADDING decoded in one step; transmits coalesced.
 - ECN given up where UDP GRO is on.
 - A NEW_TOKEN for a client's new address after it migrates.
+- A server that has not validated an address sends it no byte past three
+  times what it received (RFC 9000 section 8.1), a probe timeout's included
+  (RFC 9002 section 6.2.2.1): a datagram starts only where the smallest it may
+  be fits what is left of the budget (an ack-eliciting Initial's 1200 bytes,
+  else a packet's room) and no larger than that, and its padding stops at its
+  size (RFC 9000 section 8.2.1). Upstream allowed a full MTU wherever any
+  budget was left (quinn-rs/quinn#1082), up to one datagram past the limit.
+  The probe timer is armed only where a probe of its space fits.
+  `server_sends_no_byte_past_three_times_what_it_received` holds it.
 - Before the first RTT sample, the pacer's burst may be the initial window
   (RFC 9002 section 7.7), so a two-datagram post-quantum ClientHello and a
   server's first flight are not split by the initial RTT. Upstream since our

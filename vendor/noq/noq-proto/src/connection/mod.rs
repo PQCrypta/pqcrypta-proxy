@@ -1724,6 +1724,7 @@ impl Connection {
                     };
                 }
 
+                let amplification_left = self.anti_amplification_budget(path_id, transmit);
                 if needs_loss_probe {
                     // Ensure we have something to send for a tail-loss probe.
                     let request_immediate_ack =
@@ -1738,11 +1739,17 @@ impl Connection {
 
                     // Clamp the datagram to at most the minimum MTU to ensure that loss
                     // probes can get through and enable recovery even if the path MTU
-                    // has shrank unexpectedly.
+                    // has shrank unexpectedly, and to the anti-amplification budget.
                     transmit.start_new_datagram_with_size(cmp::min(
-                        usize::from(INITIAL_MTU),
-                        transmit.segment_size(),
+                        cmp::min(usize::from(INITIAL_MTU), transmit.segment_size()),
+                        amplification_left.unwrap_or(usize::MAX),
                     ));
+                } else if let Some(left) =
+                    amplification_left.filter(|left| *left < transmit.segment_size())
+                {
+                    // No larger than what is left of the anti-amplification budget, which
+                    // path_congestion_check found holds the smallest datagram it may send
+                    transmit.start_new_datagram_with_size(left);
                 } else {
                     transmit.start_new_datagram();
                 }
@@ -2087,6 +2094,22 @@ impl Connection {
         false
     }
 
+    /// What is left of a server's anti-amplification budget on a path whose address it
+    /// has not validated, past the datagrams already in `transmit` (which `total_sent`
+    /// counts only once they are sent): None where nothing limits it
+    fn anti_amplification_budget(
+        &self,
+        path_id: PathId,
+        transmit: &TransmitBuf<'_>,
+    ) -> Option<usize> {
+        let path = self.path_data(path_id);
+        (self.side().is_server() && !path.validated).then(|| {
+            let left =
+                (path.total_recvd * 3).saturating_sub(path.total_sent + transmit.len() as u64);
+            usize::try_from(left).unwrap_or(usize::MAX)
+        })
+    }
+
     /// Checks if creating a new datagram would be blocked by congestion control
     fn path_congestion_check(
         &mut self,
@@ -2096,18 +2119,26 @@ impl Connection {
         can_send: &SendableFrames,
         now: Instant,
     ) -> PathBlocked {
-        // Anti-amplification is only based on `total_sent`, which gets updated after
-        // the transmit is sent. Therefore we pass the amount of bytes for datagrams
-        // that are already created, as well as 1 byte for starting another datagram. If
-        // there is any anti-amplification budget left, we always allow a full MTU to be
-        // sent (see https://github.com/quinn-rs/quinn/issues/1082).
-        if self.side().is_server()
-            && self
-                .path_data(path_id)
-                .anti_amplification_blocked(transmit.len() as u64 + 1)
-        {
-            trace!(?space_id, %path_id, "blocked by anti-amplification");
-            return PathBlocked::AntiAmplification;
+        // A server that has not validated the address sends no byte past three times what
+        // it received from it (RFC 9000 section 8.1), a probe timeout's included (RFC 9002
+        // section 6.2.2.1). A datagram is started only where the smallest it may be fits
+        // what is left of the budget, and no larger than that (`poll_transmit_path_space`):
+        // an ack-eliciting Initial is padded to 1200 bytes (RFC 9000 section 14.1), anything
+        // else needs a packet's room. Upstream allowed a full MTU wherever any budget was
+        // left (https://github.com/quinn-rs/quinn/issues/1082), up to a datagram past the
+        // limit.
+        if let Some(left) = self.anti_amplification_budget(path_id, transmit) {
+            let loss_probe = self.spaces[space_id].for_path(path_id).loss_probes > 0;
+            let padded_initial =
+                space_id == SpaceId::Initial && (can_send.is_ack_eliciting() || loss_probe);
+            let least = match padded_initial {
+                true => usize::from(MIN_INITIAL_SIZE),
+                false => MIN_PACKET_SPACE,
+            };
+            if left < least {
+                trace!(?space_id, %path_id, left, "blocked by anti-amplification");
+                return PathBlocked::AntiAmplification;
+            }
         }
 
         // Congestion control check.
@@ -2407,7 +2438,7 @@ impl Connection {
 
                 let was_anti_amplification_blocked = self
                     .path(path_id)
-                    .map(|path| path.anti_amplification_blocked(1))
+                    .map(|path| path.anti_amplification_blocked(u64::from(MIN_INITIAL_SIZE)))
                     // We never tried to send on an non-existing (new) path so have not been
                     // anti-amplification blocked for it previously.
                     .unwrap_or(false);
@@ -3929,8 +3960,13 @@ impl Connection {
             // doesn't fire before the response has had time to arrive.
             let pto = last_ack_eliciting + duration;
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
-                if path.anti_amplification_blocked(1) {
-                    // Nothing would be able to be sent.
+                // Nothing would be able to be sent: not even the smallest datagram a probe
+                // of this space may be (an Initial's is padded to 1200 bytes) fits
+                let least = match space {
+                    SpaceId::Initial => u64::from(MIN_INITIAL_SIZE),
+                    _ => MIN_PACKET_SPACE as u64,
+                };
+                if path.anti_amplification_blocked(least) {
                     continue;
                 }
                 if path.in_flight.ack_eliciting == 0 {
