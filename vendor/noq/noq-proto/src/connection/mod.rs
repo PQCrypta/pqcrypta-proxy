@@ -2438,7 +2438,7 @@ impl Connection {
 
                 let was_anti_amplification_blocked = self
                     .path(path_id)
-                    .map(|path| path.anti_amplification_blocked(u64::from(MIN_INITIAL_SIZE)))
+                    .map(|path| path.anti_amplification_blocked(path.probe_datagram_size()))
                     // We never tried to send on an non-existing (new) path so have not been
                     // anti-amplification blocked for it previously.
                     .unwrap_or(false);
@@ -3537,6 +3537,15 @@ impl Connection {
             debug!(%path_id, "PTO expired while unset");
             return;
         };
+        // A server whose anti-amplification budget no longer holds a probe's datagram sends
+        // none, and arms no timer (RFC 9002 section 6.2.2.1): the timer may have been armed
+        // while a transmit was still being built, which `total_sent` counts only once it is
+        // sent. A datagram from the client, adding to the budget, re-arms it.
+        let path = self.path_data(path_id);
+        if self.side().is_server() && path.anti_amplification_blocked(path.probe_datagram_size()) {
+            trace!(%path_id, "PTO fired, but no probe fits the anti-amplification budget");
+            return;
+        }
         trace!(
             in_flight = self.path_data(path_id).in_flight.bytes,
             count = self.path_data(path_id).pto_count,
@@ -3960,13 +3969,13 @@ impl Connection {
             // doesn't fire before the response has had time to arrive.
             let pto = last_ack_eliciting + duration;
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
-                // Nothing would be able to be sent: not even the smallest datagram a probe
-                // of this space may be (an Initial's is padded to 1200 bytes) fits
-                let least = match space {
-                    SpaceId::Initial => u64::from(MIN_INITIAL_SIZE),
-                    _ => MIN_PACKET_SPACE as u64,
-                };
-                if path.anti_amplification_blocked(least) {
+                // A probe timeout sends a tail-loss probe's datagram, INITIAL_MTU at most. A
+                // server whose anti-amplification budget cannot hold one stops probing the
+                // address: it arms no timer, and a datagram from the client re-arms it (the
+                // client's own probe timeout unblocks the server, RFC 9002 section 6.2.2.1).
+                // Probing with what little was left kept sending to an address that had not
+                // answered, a datagram at a time, each timeout twice as late as the last.
+                if path.anti_amplification_blocked(path.probe_datagram_size()) {
                     continue;
                 }
                 if path.in_flight.ack_eliciting == 0 {
