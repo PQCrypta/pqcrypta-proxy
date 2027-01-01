@@ -202,9 +202,15 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         // The datagram might already have a larger minimum size than the caller is requesting, if
         // e.g. we're coalescing packets and have populated more than `min_size` bytes with packets
         // already.
+        // No further than the datagram holds: one started smaller, to keep to the
+        // anti-amplification limit, is padded only that far (RFC 9000 section 8.2.1 allows a
+        // PATH_CHALLENGE's so), and its start made sure an Initial's 1200 bytes fit
         self.min_size = Ord::max(
             self.min_size,
-            self.buf.datagram_start_offset() + (min_size as usize) - self.tag_len,
+            Ord::min(
+                self.buf.datagram_start_offset() + (min_size as usize),
+                self.buf.datagram_max_offset(),
+            ) - self.tag_len,
         );
     }
 

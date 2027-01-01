@@ -3515,6 +3515,53 @@ fn handshake_anti_deadlock_probe() {
     );
 }
 
+/// RFC 9000 section 8.1: a server sends an address it has not validated no byte past three
+/// times what it received from it, its retransmissions on probe timeout included (RFC 9002
+/// section 6.2.2.1). With an initial MTU of 1300 its datagrams are 1233 bytes, and six do not
+/// fit three times the client's two Initial datagrams (7200 bytes): upstream sent a sixth
+/// whole one (7398 bytes), where the sixth is started no larger than the 1035 bytes left. The
+/// client stays silent through the server's probe timeouts, which send nothing more.
+#[test]
+fn server_sends_no_byte_past_three_times_what_it_received() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.initial_mtu(1300);
+    let (cert, key) = big_cert_and_key();
+    let mut server = server_config_with_cert(cert.clone(), key);
+    server.transport_config(Arc::new(transport));
+    let client = client_config_with_certs(vec![cert]);
+    let mut pair = Pair::new(Default::default(), server);
+
+    pair.begin_connect(client);
+    // The client's Initial, and nothing after it
+    pair.drive_client();
+    let inbound: Vec<_> = pair.server.inbound.drain().collect();
+    let received: usize = inbound.iter().map(|(_, i)| i.packet.len()).sum();
+    for (at, i) in inbound {
+        pair.server.inbound.push(at, i);
+    }
+    assert!(received >= 1200, "received {received}");
+    let mut sent = 0;
+    let mut datagrams = 0;
+    // The first flight, then each probe timeout, the client never answering
+    for _ in 0..8 {
+        pair.drive_server();
+        for (_, i) in pair.client.inbound.drain() {
+            sent += i.packet.len();
+            datagrams += 1;
+        }
+        assert!(
+            sent <= 3 * received,
+            "{sent} bytes in {datagrams} datagrams for {received} received"
+        );
+        match pair.server.next_wakeup() {
+            Some(t) => pair.time = pair.time.max(t),
+            None => break,
+        }
+    }
+    assert!(sent > 0, "the server sent nothing");
+}
+
 /// Ensures that the server can respond with 3 initial packets during the handshake
 /// before the anti-amplification limit kicks in when MTUs are similar.
 #[test]
