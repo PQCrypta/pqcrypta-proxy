@@ -12,8 +12,8 @@ use super::{
     spaces::{PacketNumberSpace, SentPacket},
 };
 use crate::{
-    ConnectionId, Duration, FourTuple, Instant, IntMap, TIMER_GRANULARITY, TransportConfig,
-    TransportErrorCode, VarInt,
+    ConnectionId, Duration, FourTuple, INITIAL_MTU, Instant, IntMap, TIMER_GRANULARITY,
+    TransportConfig, TransportErrorCode, VarInt,
     coding::{self, Decodable, Encodable},
     congestion,
     connection::{MAX_BACKOFF_EXPONENT, MAX_PTO_INTERVAL},
@@ -428,6 +428,13 @@ impl PathData {
     /// received enough data from the peer to permit sending `bytes_to_send` additional bytes
     pub(super) fn anti_amplification_blocked(&self, bytes_to_send: u64) -> bool {
         !self.validated && self.total_recvd * 3 < self.total_sent + bytes_to_send
+    }
+
+    /// The size of a tail-loss probe's datagram, which `poll_transmit` clamps to at most
+    /// [`INITIAL_MTU`]: a probe timer is armed only where the anti-amplification budget
+    /// holds one
+    pub(super) fn probe_datagram_size(&self) -> u64 {
+        u64::from(cmp::min(INITIAL_MTU, self.current_mtu()))
     }
 
     /// Returns the path's current MTU

@@ -68,8 +68,13 @@ when the proxy builds noq as a dependency.
   else a packet's room) and no larger than that, and its padding stops at its
   size (RFC 9000 section 8.2.1). Upstream allowed a full MTU wherever any
   budget was left (quinn-rs/quinn#1082), up to one datagram past the limit.
-  The probe timer is armed only where a probe of its space fits.
-  `server_sends_no_byte_past_three_times_what_it_received` holds it.
+  A probe timeout probes only where the budget holds a whole probe's datagram
+  (1200 bytes), checked when the timer is armed and again when it fires: the
+  timer can be armed while a transmit is still being built, before it is
+  counted. A server that can no longer send one stops probing the address
+  until the client is heard from, where it kept sending what little was left,
+  a datagram at a time. `server_sends_no_byte_past_three_times_what_it_received`
+  and `server_probes_an_unvalidated_address_only_where_a_probe_fits` hold it.
 - Before the first RTT sample, the pacer's burst may be the initial window
   (RFC 9002 section 7.7), so a two-datagram post-quantum ClientHello and a
   server's first flight are not split by the initial RTT. Upstream since our

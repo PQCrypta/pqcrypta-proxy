@@ -3562,6 +3562,65 @@ fn server_sends_no_byte_past_three_times_what_it_received() {
     assert!(sent > 0, "the server sent nothing");
 }
 
+/// A server probes an address it has not validated only where its anti-amplification budget
+/// holds a tail-loss probe's datagram (1200 bytes). With the client silent, a batch that comes
+/// a probe timeout after the one before (the first flight's paced datagrams come within a few
+/// milliseconds) starts with at least that much of the budget left, and the server sends no
+/// byte past the limit.
+#[test]
+fn server_probes_an_unvalidated_address_only_where_a_probe_fits() {
+    let _guard = subscribe();
+    let server = server_config();
+    let client = client_config();
+    let mut pair = Pair::new(Default::default(), server);
+
+    pair.begin_connect(client);
+    pair.drive_client();
+    let inbound: Vec<_> = pair.server.inbound.drain().collect();
+    let received: usize = inbound.iter().map(|(_, i)| i.packet.len()).sum();
+    for (at, i) in inbound {
+        pair.server.inbound.push(at, i);
+    }
+    let limit = 3 * received;
+    let mut sent = 0;
+    let mut last: Option<Instant> = None;
+    let mut probes = 0;
+    for _ in 0..40 {
+        let before = sent;
+        pair.drive_server();
+        let batch: usize = pair
+            .client
+            .inbound
+            .drain()
+            .map(|(_, i)| i.packet.len())
+            .sum();
+        if batch > 0 {
+            if let Some(last) = last
+                && pair.time.duration_since(last) >= Duration::from_millis(250)
+            {
+                assert!(
+                    limit - before >= 1200,
+                    "a probe timeout {:?} after the last batch sent {batch} bytes with {} of the budget left",
+                    pair.time.duration_since(last),
+                    limit - before
+                );
+                probes += 1;
+            }
+            last = Some(pair.time);
+        }
+        sent += batch;
+        assert!(sent <= limit, "{sent} bytes for {received} received");
+        match pair.server.next_wakeup() {
+            Some(t) => pair.time = pair.time.max(t),
+            None => break,
+        }
+    }
+    assert!(
+        probes > 0,
+        "no probe timeout sent anything: nothing was tested"
+    );
+}
+
 /// Ensures that the server can respond with 3 initial packets during the handshake
 /// before the anti-amplification limit kicks in when MTUs are similar.
 #[test]
